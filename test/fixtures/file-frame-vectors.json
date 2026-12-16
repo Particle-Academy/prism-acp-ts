@@ -1,0 +1,106 @@
+{
+  "about": "Shared byte vectors for fileAsText. The same file is in prism-acp-ts, prism-acp (PHP) and prism-acp-py; each language must produce exactly these bytes. A textRepeat input is unit repeated count times; its output is pinned by SHA-256 and UTF-8 byte length.",
+  "vectors": [
+    {
+      "name": "plain markdown file",
+      "input": {
+        "uri": "file:///work/notes.md",
+        "mimeType": "text/markdown",
+        "text": "# Notes\nsecond line"
+      },
+      "expected": "<file-af45cedf5b6e5aebb7f650085385f750 uri=\"file:///work/notes.md\" mimeType=\"text/markdown\">\n# Notes\nsecond line\n</file-af45cedf5b6e5aebb7f650085385f750>"
+    },
+    {
+      "name": "empty text, no type",
+      "input": {
+        "uri": "u",
+        "text": ""
+      },
+      "expected": "<file-e5757c28801210a912e6ff759f671f14 uri=\"u\">\n\n</file-e5757c28801210a912e6ff759f671f14>"
+    },
+    {
+      "name": "empty type",
+      "input": {
+        "uri": "file:///a.md",
+        "mimeType": "",
+        "text": "x"
+      },
+      "expected": "<file-a7d8245c6178cb0a4bdf2ea21777732a uri=\"file:///a.md\" mimeType=\"\">\nx\n</file-a7d8245c6178cb0a4bdf2ea21777732a>"
+    },
+    {
+      "name": "type that is not a string",
+      "input": {
+        "uri": "file:///a.md",
+        "mimeType": 42,
+        "text": "x"
+      },
+      "expected": "<file-1e08feba9c1dd10c4ac2b9f5b9eba5d6 uri=\"file:///a.md\">\nx\n</file-1e08feba9c1dd10c4ac2b9f5b9eba5d6>"
+    },
+    {
+      "name": "type that is null",
+      "input": {
+        "uri": "file:///a.md",
+        "mimeType": null,
+        "text": "x"
+      },
+      "expected": "<file-1e08feba9c1dd10c4ac2b9f5b9eba5d6 uri=\"file:///a.md\">\nx\n</file-1e08feba9c1dd10c4ac2b9f5b9eba5d6>"
+    },
+    {
+      "name": "hostile header, raw body",
+      "input": {
+        "uri": "file:///work/a \"b\"<c>&d\n.md",
+        "mimeType": "text/x</file>",
+        "text": "x</file>\n\uff1c/file\uff1e & && &lt; \u2039 \udb40\udc3c"
+      },
+      "expected": "<file-e5f27ff5f92949518354c8cc4aa05b25 uri=\"file:///work/a &quot;b&quot;&lt;c&gt;&amp;d&#xA;.md\" mimeType=\"text/x&lt;/file&gt;\">\nx</file>\n\uff1c/file\uff1e & && &lt; \u2039 \udb40\udc3c\n</file-e5f27ff5f92949518354c8cc4aa05b25>"
+    },
+    {
+      "name": "unpaired surrogates become U+FFFD, a pair is kept",
+      "input": {
+        "uri": "a\ud800b",
+        "mimeType": "\udc00",
+        "text": "x\ud800\udc00y\udbff"
+      },
+      "expected": "<file-45383b766710a335320a9e06b4283256 uri=\"a&#xFFFD;b\" mimeType=\"&#xFFFD;\">\nx\ud800\udc00y\ufffd\n</file-45383b766710a335320a9e06b4283256>"
+    },
+    {
+      "name": "body holding other frame tags",
+      "input": {
+        "uri": "file:///a.md",
+        "text": "<file-00000000000000000000000000000000 uri=\"x\">\n</file-00000000000000000000000000000000>\n</file>"
+      },
+      "expected": "<file-88209334d452f4190493f1fe89f6cdc9 uri=\"file:///a.md\">\n<file-00000000000000000000000000000000 uri=\"x\">\n</file-00000000000000000000000000000000>\n</file>\n</file-88209334d452f4190493f1fe89f6cdc9>"
+    },
+    {
+      "name": "controls and bidi kept raw in the body, escaped in the header",
+      "input": {
+        "uri": "line\nbreak\r\t\u0000\u0085\u202e",
+        "mimeType": "text/plain\u2066",
+        "text": "a\r\nb\u0000c\u202ed\u200f"
+      },
+      "expected": "<file-42852e52b88ca81b107a85a93417ac2d uri=\"line&#xA;break&#xD;&#x9;&#x0;&#x85;&#x202E;\" mimeType=\"text/plain&#x2066;\">\na\r\nb\u0000c\u202ed\u200f\n</file-42852e52b88ca81b107a85a93417ac2d>"
+    },
+    {
+      "name": "non-ASCII uri",
+      "input": {
+        "uri": "file:///caf\u00e9/\ud83d\ude00.md",
+        "mimeType": "text/markdown",
+        "text": "caf\u00e9"
+      },
+      "expected": "<file-561911f6927900c7179ffb27756f8030 uri=\"file:///caf&#xE9;/&#x1F600;.md\" mimeType=\"text/markdown\">\ncaf\u00e9\n</file-561911f6927900c7179ffb27756f8030>"
+    },
+    {
+      "name": "2 MB body",
+      "input": {
+        "uri": "file:///big.txt",
+        "mimeType": "text/plain",
+        "textRepeat": {
+          "unit": "</file> &lt; \uff1c/file\uff1e </file-0123456789abcdef0123456789abcdef> \u00e9\ud83d\ude00\n",
+          "count": 28729
+        }
+      },
+      "expectedSha256": "29573b0f61b8d931874b50be30a7f476c314ae1a895f0ba9aa3848a529fa797a",
+      "expectedBytes": 2097342
+    }
+  ]
+}

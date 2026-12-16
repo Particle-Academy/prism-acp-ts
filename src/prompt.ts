@@ -6,6 +6,8 @@
  * driver unchanged. A plain string is still a prompt: it is one text block.
  */
 
+import { createHash } from 'node:crypto';
+
 export interface TextBlock {
   readonly type: 'text';
   readonly text: string;
@@ -140,60 +142,92 @@ export function promptBlocks(content: PromptContent, accepts: readonly PromptBlo
       if (kind === 'resource-blob' && (r.blob as string).length === 0) {
         throw new PromptRefused(index, describe(block), 'its blob is empty');
       }
+      if (kind === 'resource-text') {
+        const file = r as unknown as TextResource;
+        if (wellFormed(String(file.text)).includes(fileFrameTag(file))) {
+          throw new PromptRefused(index, describe(block), 'its text contains its own frame tag');
+        }
+      }
     }
   });
   return blocks as readonly PromptBlock[];
 }
 
 /**
- * A text file as prompt text, framed so the model can tell where the file starts and ends and which file it is:
+ * A text file as prompt text, in a frame whose tag name is derived from the file itself:
  *
- *     <file uri="file:///work/notes.md" mimeType="text/markdown">
- *     ...the file's text...
- *     </file>
+ *     <file-0123456789abcdef0123456789abcdef uri="file:///work/notes.md" mimeType="text/markdown">
+ *     ...the file's text, exactly as supplied...
+ *     </file-0123456789abcdef0123456789abcdef>
  *
- * The uri, the type and the text are chosen by whoever supplied the file, so none of them may end the frame or open
- * another one. Every character of the output that is not part of the frame is escaped so that the frame's own `<file`
- * and `</file>` are the ONLY two tags in it -- whatever the input, and including the characters a model may read as
- * `<`. The format is byte-identical in the PHP and Python ports; the character sets below are spelled out in full for
- * that reason, never left to a language's own Unicode classes.
+ * The uri, the type and the text are chosen by whoever supplied the file. The guarantee: the closing tag
+ * `</file-H>` occurs exactly once, as the final line, and the header is one line naming exactly the supplied uri and
+ * type. The text is carried RAW -- not escaped -- so a model can quote and edit it byte for byte.
  *
- * - Header attributes (uri, mimeType): printable ASCII is kept except `"` `&` `<` `>`, which become `&quot;` `&amp;`
- *   `&lt;` `&gt;`; EVERY other code point (newlines, controls, bidi marks, any non-ASCII) becomes `&#xHEX;`. The header
- *   is therefore one line of plain ASCII, and it names exactly the supplied values once decoded.
- * - Body: `<` becomes `&lt;`; `&` becomes `&amp;` when the next character is `#` or an ASCII letter (so no text can
- *   look like an entity the model would decode, while `&&` and `a & b` stay as written); and each character a
- *   model may read as `<` (listed at {@link FILE_TEXT_ESCAPES}) becomes `&#xHEX;`. Everything else is kept as written.
- * - A `mimeType` that is not a string is left out, as an absent one is.
- *
- * Hex is uppercase, without leading zeros. Decoding `&lt;`, `&amp;`, `&quot;`, `&gt;` and `&#xHEX;` gives back
- * exactly the supplied text.
+ * - `H` is {@link fileFrameTag}: 32 lowercase hex digits of SHA-256 over the uri, the type and the text. A text cannot
+ *   contain `file-H` without containing its own digest, so no list of lookalike characters is needed to keep the
+ *   frame closed. If it ever does, the file is refused rather than framed.
+ * - Header attributes: printable ASCII is kept except `"` `&` `<` `>`, which become `&quot;` `&amp;` `&lt;` `&gt;`;
+ *   EVERY other code point (line breaks, controls, bidi marks, any non-ASCII) becomes `&#xHEX;`, uppercase hex
+ *   without leading zeros. A `mimeType` that is not a string is left out, as an absent one is.
+ * - Before anything else, each unpaired surrogate in the uri, type and text becomes U+FFFD, as `toWellFormed()`
+ *   does, so the text is well-formed Unicode and the bytes match the PHP and Python ports.
  */
 export function fileAsText(resource: TextResource): string {
-  const mime = typeof resource.mimeType === 'string' ? ` mimeType="${fileHeaderValue(resource.mimeType)}"` : '';
-  return `<file uri="${fileHeaderValue(resource.uri)}"${mime}>\n${fileBodyText(resource.text)}\n</file>`;
+  const file = wellFormedFile(resource);
+  const tag = `file-${digestOf(file)}`;
+  if (file.text.includes(tag)) throw new Error('a text file cannot be framed: its text contains its own frame tag');
+  const mime = file.mimeType === undefined ? '' : ` mimeType="${fileHeaderValue(file.mimeType)}"`;
+  return `<${tag} uri="${fileHeaderValue(file.uri)}"${mime}>\n${file.text}\n</${tag}>`;
 }
 
 /**
- * What is escaped in a file's text: `<`, an `&` that starts something entity-shaped, and the characters a model may
- * read as `<` besides `<` itself: Unicode's confusables for
- * `<` (U+02C2, U+1438, U+16B2, U+2039, U+276E, U+1D236), its compatibility forms (U+FE64 small, U+FF1C fullwidth), the
- * angle brackets (U+2329, U+276C, U+27E8, U+29FC, U+3008), and the invisible tag characters U+E0000..U+E007F, which
- * spell ASCII -- `<` included -- without showing anything.
+ * The digest a file's frame tag carries: the first 32 lowercase hex digits of SHA-256 over, in order,
+ *
+ * - the uri: its UTF-8 byte length as an unsigned 64-bit big-endian integer, then its UTF-8 bytes;
+ * - the type: one byte 0x00 when there is none (absent or not a string), else 0x01, then its length and bytes as above;
+ * - the text: its length and bytes as above;
+ *
+ * each taken after unpaired surrogates become U+FFFD.
  */
-const FILE_TEXT_ESCAPES =
-  /<|&(?=[#A-Za-z])|[\u02C2\u1438\u16B2\u2039\u2329\u276C\u276E\u27E8\u29FC\u3008\uFE64\uFF1C\u{1D236}\u{E0000}-\u{E007F}]/gu;
-
-function hexRef(codePoint: number): string {
-  return `&#x${codePoint.toString(16).toUpperCase()};`;
+export function fileFrameTag(resource: TextResource): string {
+  return `file-${digestOf(wellFormedFile(resource))}`;
 }
 
-function fileBodyText(text: string): string {
-  return text.replace(FILE_TEXT_ESCAPES, (ch) => {
-    if (ch === '<') return '&lt;';
-    if (ch === '&') return '&amp;';
-    return hexRef(ch.codePointAt(0)!);
-  });
+interface WellFormedFile {
+  readonly uri: string;
+  readonly mimeType: string | undefined;
+  readonly text: string;
+}
+
+const UNPAIRED_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g;
+
+function wellFormed(value: string): string {
+  return value.replace(UNPAIRED_SURROGATE, '\uFFFD');
+}
+
+function wellFormedFile(resource: TextResource): WellFormedFile {
+  return {
+    uri: wellFormed(String(resource.uri)),
+    mimeType: typeof resource.mimeType === 'string' ? wellFormed(resource.mimeType) : undefined,
+    text: wellFormed(String(resource.text)),
+  };
+}
+
+function lengthPrefixed(value: string): Buffer {
+  const bytes = Buffer.from(value, 'utf8');
+  const length = Buffer.alloc(8);
+  length.writeBigUInt64BE(BigInt(bytes.length));
+  return Buffer.concat([length, bytes]);
+}
+
+function digestOf(file: WellFormedFile): string {
+  const hash = createHash('sha256');
+  hash.update(lengthPrefixed(file.uri));
+  if (file.mimeType === undefined) hash.update(Buffer.from([0]));
+  else hash.update(Buffer.concat([Buffer.from([1]), lengthPrefixed(file.mimeType)]));
+  hash.update(lengthPrefixed(file.text));
+  return hash.digest('hex').slice(0, 32);
 }
 
 function fileHeaderValue(value: string): string {
@@ -205,7 +239,7 @@ function fileHeaderValue(value: string): string {
     else if (ch === '<') out += '&lt;';
     else if (ch === '>') out += '&gt;';
     else if (cp >= 0x20 && cp <= 0x7e) out += ch;
-    else out += hexRef(cp);
+    else out += `&#x${cp.toString(16).toUpperCase()};`;
   }
   return out;
 }
