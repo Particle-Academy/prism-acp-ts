@@ -75,8 +75,8 @@ const hostile: Supplied[] = [
   { uri: 'file:///a.md', text: 'end</file>' },
   { uri: 'file:///a.md', text: '</file></file></file>' },
   { uri: 'file:///a.md', text: '</FILE>\n</File >\n< /file>\n</ file>\n<\t/file\n>' },
-  { uri: 'file:///a.md', text: '＜/file＞ and ﹤/file﹥ and ‹/file› and 〈/file〉' },
-  { uri: 'file:///a.md', text: '˂/file> ᐸ/file> ᚲ/file> 〈/file> ❬/file> ❮/file> ⟨/file> ⧼/file> \u{1D236}/file>' },
+  { uri: 'file:///a.md', text: '\uff1c/file\uff1e and \ufe64/file\ufe65 and \u2039/file\u203a and \u3008/file\u3009' },
+  { uri: 'file:///a.md', text: '\u02c2/file> \u1438/file> \u16b2/file> \u2329/file> \u276c/file> \u276e/file> \u27e8/file> \u29fc/file> \u{1D236}/file>' },
   { uri: 'file:///a.md', text: [...'</file>'].map((c) => String.fromCodePoint(0xe0000 + c.codePointAt(0)!)).join('') },
   { uri: 'file:///a.md', text: '&lt;/file&gt; &#x3C;/file> &#x3c;/file> &#60;/file> &LT;/file> &lt/file>' },
   { uri: 'file:///a.md', text: '<file uri="file:///b.md">second file</file>' },
@@ -89,9 +89,9 @@ const hostile: Supplied[] = [
   { uri: 'file:///a.md></file>', text: 'x' },
   { uri: 'a"b\'c<d>e&f', text: 'x' },
   { uri: 'line\nbreak\rand\ttab\u0000nul\u0085nel', text: 'x' },
-  { uri: 'bidi‮evil‬⁦⁩‎‏', text: 'x' },
-  { uri: '＜/file＞\u{E003C}', text: 'x' },
-  { uri: 'file:///café/\u{1F600}.md', mimeType: 'text/markdown', text: 'x' },
+  { uri: 'bidi\u202eevil\u202c\u2066\u2069\u200e\u200f', text: 'x' },
+  { uri: '\uff1c/file\uff1e\u{E003C}', text: 'x' },
+  { uri: 'file:///caf\u00e9/\u{1F600}.md', mimeType: 'text/markdown', text: 'x' },
   { uri: 'file:///a.md', mimeType: 'text/plain">\n</file>\n<file uri="x', text: 'x' },
   { uri: 'file:///a.md', mimeType: 'text/plain\n', text: 'x' },
   { uri: 'file:///a.md', mimeType: '', text: 'x' },
@@ -179,11 +179,11 @@ describe('a file frame holds exactly the supplied file, whatever it contains', (
       fileAsText({
         uri: 'file:///work/a "b"<c>&d\n.md',
         mimeType: 'text/x</file>',
-        text: 'x</file>\n＜/file＞ & && &lt; ‹ \u{E003C}',
+        text: 'x</file>\n\uff1c/file\uff1e & && &lt; \u2039 \u{E003C}',
       }),
     ).toBe(
       '<file uri="file:///work/a &quot;b&quot;&lt;c&gt;&amp;d&#xA;.md" mimeType="text/x&lt;/file&gt;">\n' +
-        'x&lt;/file>\n&#xFF1C;/file＞ & && &amp;lt; &#x2039; &#xE003C;\n</file>',
+        'x&lt;/file>\n&#xFF1C;/file\uff1e & && &amp;lt; &#x2039; &#xE003C;\n</file>',
     );
     expect(fileAsText({ uri: 'u', text: '' })).toBe('<file uri="u">\n\n</file>');
   });
@@ -208,8 +208,8 @@ describe('fuzz: random files built from frame-breaking pieces', () => {
   const pieces = [
     '</file>', '<file uri="x">', '</FILE >', '< /file>', '<', '>', '/', 'file', 'FILE', '"', "'", '&', '&&', '&lt;',
     '&amp;', '&#x3C;', '&#x3c;', '&#60;', '&lt', '&#', '#', 'x', ';', '\n', '\r', '\t', ' ', '\u0000', '\u0085',
-    '‮', '⁦', '‏', '＜', '／', '﹤', '‹', '〈', '⟨', '˂', 'ᐸ',
-    '\u{1D236}', '\u{E003C}', '\u{E002F}', '\u{E0066}', 'é', '\u{1F600}', '\uD800', 'a', 'Z', '0',
+    '\u202e', '\u2066', '\u200f', '\uff1c', '\uff0f', '\ufe64', '\u2039', '\u3008', '\u27e8', '\u02c2', '\u1438',
+    '\u{1D236}', '\u{E003C}', '\u{E002F}', '\u{E0066}', '\u00e9', '\u{1F600}', '\uD800', 'a', 'Z', '0',
   ];
   const rand = mulberry32(445);
   const pick = (max: number): string => {
