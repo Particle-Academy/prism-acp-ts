@@ -3,6 +3,12 @@
 Speak the [Agent Client Protocol](https://agentclientprotocol.com) to a
 coding-agent CLI **the user has already authenticated**.
 
+Prism ACP is one package in several languages. This TypeScript package is the
+reference implementation. A PHP port is published as
+[`particle-academy/prism-acp`](https://packagist.org/packages/particle-academy/prism-acp)
+([prism-acp](https://github.com/Particle-Academy/prism-acp)). A Python port is
+in progress.
+
 A client — an editor, a terminal UI, an orchestrator — gets structured state
 from an agent instead of guessing it from bytes on a pseudo-terminal: session
 state, streaming assistant output with thought content separable, tool calls
