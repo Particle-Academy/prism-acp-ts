@@ -146,10 +146,66 @@ export function promptBlocks(content: PromptContent, accepts: readonly PromptBlo
 }
 
 /**
- * A text file as prompt text: its uri and type on an opening line, then its text, then a closing line, so the model
- * can tell where the file starts and ends and which file it is.
+ * A text file as prompt text, framed so the model can tell where the file starts and ends and which file it is:
+ *
+ *     <file uri="file:///work/notes.md" mimeType="text/markdown">
+ *     ...the file's text...
+ *     </file>
+ *
+ * The uri, the type and the text are chosen by whoever supplied the file, so none of them may end the frame or open
+ * another one. Every character of the output that is not part of the frame is escaped so that the frame's own `<file`
+ * and `</file>` are the ONLY two tags in it -- whatever the input, and including the characters a model may read as
+ * `<`. The format is byte-identical in the PHP and Python ports; the character sets below are spelled out in full for
+ * that reason, never left to a language's own Unicode classes.
+ *
+ * - Header attributes (uri, mimeType): printable ASCII is kept except `"` `&` `<` `>`, which become `&quot;` `&amp;`
+ *   `&lt;` `&gt;`; EVERY other code point (newlines, controls, bidi marks, any non-ASCII) becomes `&#xHEX;`. The header
+ *   is therefore one line of plain ASCII, and it names exactly the supplied values once decoded.
+ * - Body: `<` becomes `&lt;`; `&` becomes `&amp;` when the next character is `#` or an ASCII letter (so no text can
+ *   look like an entity the model would decode, while `&&` and `a & b` stay as written); and each character a
+ *   model may read as `<` (listed at {@link FILE_TEXT_ESCAPES}) becomes `&#xHEX;`. Everything else is kept as written.
+ * - A `mimeType` that is not a string is left out, as an absent one is.
+ *
+ * Hex is uppercase, without leading zeros. Decoding `&lt;`, `&amp;`, `&quot;`, `&gt;` and `&#xHEX;` gives back
+ * exactly the supplied text.
  */
 export function fileAsText(resource: TextResource): string {
-  const mime = resource.mimeType === undefined ? '' : ` (${resource.mimeType})`;
-  return `<file ${resource.uri}${mime}>\n${resource.text}\n</file>`;
+  const mime = typeof resource.mimeType === 'string' ? ` mimeType="${fileHeaderValue(resource.mimeType)}"` : '';
+  return `<file uri="${fileHeaderValue(resource.uri)}"${mime}>\n${fileBodyText(resource.text)}\n</file>`;
+}
+
+/**
+ * What is escaped in a file's text: `<`, an `&` that starts something entity-shaped, and the characters a model may
+ * read as `<` besides `<` itself: Unicode's confusables for
+ * `<` (U+02C2, U+1438, U+16B2, U+2039, U+276E, U+1D236), its compatibility forms (U+FE64 small, U+FF1C fullwidth), the
+ * angle brackets (U+2329, U+276C, U+27E8, U+29FC, U+3008), and the invisible tag characters U+E0000..U+E007F, which
+ * spell ASCII -- `<` included -- without showing anything.
+ */
+const FILE_TEXT_ESCAPES =
+  /<|&(?=[#A-Za-z])|[\u02C2\u1438\u16B2\u2039\u2329\u276C\u276E\u27E8\u29FC\u3008\uFE64\uFF1C\u{1D236}\u{E0000}-\u{E007F}]/gu;
+
+function hexRef(codePoint: number): string {
+  return `&#x${codePoint.toString(16).toUpperCase()};`;
+}
+
+function fileBodyText(text: string): string {
+  return text.replace(FILE_TEXT_ESCAPES, (ch) => {
+    if (ch === '<') return '&lt;';
+    if (ch === '&') return '&amp;';
+    return hexRef(ch.codePointAt(0)!);
+  });
+}
+
+function fileHeaderValue(value: string): string {
+  let out = '';
+  for (const ch of value) {
+    const cp = ch.codePointAt(0)!;
+    if (ch === '"') out += '&quot;';
+    else if (ch === '&') out += '&amp;';
+    else if (ch === '<') out += '&lt;';
+    else if (ch === '>') out += '&gt;';
+    else if (cp >= 0x20 && cp <= 0x7e) out += ch;
+    else out += hexRef(cp);
+  }
+  return out;
 }
