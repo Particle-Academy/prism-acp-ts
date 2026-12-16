@@ -101,7 +101,8 @@ function describe(block: unknown): string {
   const r = asRecord(b.resource);
   const mime = typeof b.mimeType === 'string' ? b.mimeType : typeof r?.mimeType === 'string' ? r.mimeType : undefined;
   const type = typeof b.type === 'string' ? b.type : 'untyped';
-  return mime === undefined ? type : `${type} ${mime}`;
+  // Both are the sender's words: written as the frame header writes them, so a refusal is one line of plain ASCII.
+  return mime === undefined ? fileHeaderValue(type) : `${fileHeaderValue(type)} ${fileHeaderValue(mime)}`;
 }
 
 /** A label a person would recognise for each kind, in a refusal. */
@@ -115,7 +116,9 @@ const KIND_LABEL: Record<PromptBlockKind, string> = {
 /**
  * Check a prompt against what a driver takes and return its blocks. Throws {@link PromptRefused} for the FIRST block
  * it will not send -- an unknown type, a kind outside `accepts`, an image of an undocumented type, or a block whose
- * required fields are missing or empty -- so nothing is written for a prompt that would arrive incomplete.
+ * required fields are missing or empty, or a text (a text block's or a file's) that contains the frame tag of any text
+ * file in the same prompt -- so nothing is written for a prompt that would arrive incomplete or with a frame that
+ * could be closed early. Each file's tag is computed once here, before any text is checked.
  */
 export function promptBlocks(content: PromptContent, accepts: readonly PromptBlockKind[]): readonly PromptBlock[] {
   const blocks: readonly unknown[] = typeof content === 'string' ? [{ type: 'text', text: content }] : content;
@@ -142,12 +145,19 @@ export function promptBlocks(content: PromptContent, accepts: readonly PromptBlo
       if (kind === 'resource-blob' && (r.blob as string).length === 0) {
         throw new PromptRefused(index, describe(block), 'its blob is empty');
       }
-      if (kind === 'resource-text') {
-        const file = r as unknown as TextResource;
-        if (wellFormed(String(file.text)).includes(fileFrameTag(file))) {
-          throw new PromptRefused(index, describe(block), 'its text contains its own frame tag');
-        }
-      }
+    }
+  });
+  // Every file's frame tag, then every text in the prompt against all of them: a text holding any tag of this prompt
+  // -- its own or another file's -- could close that frame early, so the prompt is refused instead.
+  const tags = blocks
+    .filter((block) => promptBlockKind(block) === 'resource-text')
+    .map((block) => fileFrameTag((block as { resource: TextResource }).resource));
+  blocks.forEach((block, index) => {
+    const kind = promptBlockKind(block);
+    const b = block as Record<string, unknown>;
+    const text = kind === 'text' ? b.text : kind === 'resource-text' ? (b.resource as Record<string, unknown>).text : undefined;
+    if (typeof text === 'string' && tags.some((tag) => text.includes(tag))) {
+      throw new PromptRefused(index, describe(block), 'its text contains a file frame tag of this prompt');
     }
   });
   return blocks as readonly PromptBlock[];
@@ -167,6 +177,9 @@ export function promptBlocks(content: PromptContent, accepts: readonly PromptBlo
  * - `H` is {@link fileFrameTag}: 32 lowercase hex digits of SHA-256 over the uri, the type and the text. A text cannot
  *   contain `file-H` without containing its own digest, so no list of lookalike characters is needed to keep the
  *   frame closed. If it ever does, the file is refused rather than framed.
+ * - Across a prompt, {@link promptBlocks} refuses any text block or file whose text contains the frame tag of ANY file
+ *   in the same prompt, so each `</file-H>` the model reads occurs exactly once, as the last line of its own frame.
+ * - A uri or text that is not a string is taken as empty; neither is ever converted with `toString`.
  * - Header attributes: printable ASCII is kept except `"` `&` `<` `>`, which become `&quot;` `&amp;` `&lt;` `&gt;`;
  *   EVERY other code point (line breaks, controls, bidi marks, any non-ASCII) becomes `&#xHEX;`, uppercase hex
  *   without leading zeros. A `mimeType` that is not a string is left out, as an absent one is.
@@ -208,9 +221,9 @@ function wellFormed(value: string): string {
 
 function wellFormedFile(resource: TextResource): WellFormedFile {
   return {
-    uri: wellFormed(String(resource.uri)),
+    uri: typeof resource.uri === 'string' ? wellFormed(resource.uri) : '',
     mimeType: typeof resource.mimeType === 'string' ? wellFormed(resource.mimeType) : undefined,
-    text: wellFormed(String(resource.text)),
+    text: typeof resource.text === 'string' ? wellFormed(resource.text) : '',
   };
 }
 
