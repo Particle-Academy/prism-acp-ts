@@ -35,7 +35,7 @@ import { ProcessTreeError, launchProvider, windowsApprovalAdapter, createWindows
 import { type AcpUpdate, ClaudeToAcp } from './to-acp.js';
 import type { DriverCapabilities } from '../acp/agent.js';
 import { observeStopVerdict, stopVerdictSnapshot } from '../stop-verdict.js';
-import { fileAsText, promptBlocks, type PromptBlock, type PromptContent } from '../prompt.js';
+import { preparePrompt, type PreparedBlock, type PromptContent } from '../prompt.js';
 import { LivenessGate, pingTimeoutMs, type PingOptions } from '../liveness.js';
 import { assertNoRemoteControlArgs, claudeFeatureFlagEnv, claudeForcedSettingsJson, claudeLaunchSettings } from '../remote-control.js';
 
@@ -342,28 +342,28 @@ function restrictedInitMatches(frame: Record<string, unknown>, servers: readonly
  * The CLI expects the same message envelope it emits, not a bare string. Its content is the documented user-message
  * content of the Agent SDK's streaming input (https://code.claude.com/docs/en/agent-sdk/streaming-vs-single-mode,
  * "Streaming Input Mode"): `text` blocks, and an image as `{ type: 'image', source: { type: 'base64', media_type,
- * data } }`. A text file becomes a text block that names it ({@link fileAsText}). Anything else is refused by
- * {@link promptBlocks} before a byte is written, naming the block.
+ * data } }`. A text file becomes a text block holding its frame. Everything sent comes from {@link preparePrompt},
+ * which reads each block once and refuses -- before a byte is written, naming the block -- anything else.
  */
 export function promptLine(content: PromptContent): string {
   return encodeLine(promptMessage(content));
 }
 
 function promptMessage(content: PromptContent): Record<string, unknown> {
-  const blocks = promptBlocks(content, CLAUDE_DRIVER_CAPABILITIES.promptBlocks);
+  const blocks = preparePrompt(content, CLAUDE_DRIVER_CAPABILITIES.promptBlocks);
   return {
     type: 'user',
     message: { role: 'user', content: blocks.map(claudeContent) },
   };
 }
 
-function claudeContent(block: PromptBlock): Record<string, unknown> {
-  if (block.type === 'text') return { type: 'text', text: block.text };
+function claudeContent(block: PreparedBlock): Record<string, unknown> {
+  if (block.type === 'text' || block.type === 'file') return { type: 'text', text: block.text };
   if (block.type === 'image') {
     return { type: 'image', source: { type: 'base64', media_type: block.mimeType, data: block.data } };
   }
-  // promptBlocks admitted only a text resource here.
-  return { type: 'text', text: fileAsText(block.resource as { uri: string; mimeType?: string; text: string }) };
+  // preparePrompt admits no binary file for this driver.
+  throw new Error('a binary file reached the Claude prompt line');
 }
 
 /** ACP's five stop reasons. No sixth, and no "unknown". */

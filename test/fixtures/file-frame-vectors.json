@@ -1,5 +1,5 @@
 {
-  "about": "Shared byte vectors for fileAsText. The same file is in prism-acp-ts, prism-acp (PHP) and prism-acp-py; each language must produce exactly these bytes. A textRepeat input is unit repeated count times; its output is pinned by SHA-256 and UTF-8 byte length.",
+  "about": "Shared byte vectors for fileAsText. The same file is in prism-acp-ts, prism-acp (PHP) and prism-acp-py; each language must produce exactly these bytes, or refuse where \"refused\" is true. A textRepeat input is unit repeated count times; its output is pinned by SHA-256 and UTF-8 byte length.",
   "vectors": [
     {
       "name": "plain markdown file",
@@ -64,12 +64,20 @@
       "expected": "<file-45383b766710a335320a9e06b4283256 uri=\"a&#xFFFD;b\" mimeType=\"&#xFFFD;\">\nx\ud800\udc00y\ufffd\n</file-45383b766710a335320a9e06b4283256>"
     },
     {
-      "name": "body holding other frame tags",
+      "name": "body naming a frame tag that is not its own is refused",
       "input": {
         "uri": "file:///a.md",
         "text": "<file-00000000000000000000000000000000 uri=\"x\">\n</file-00000000000000000000000000000000>\n</file>"
       },
-      "expected": "<file-88209334d452f4190493f1fe89f6cdc9 uri=\"file:///a.md\">\n<file-00000000000000000000000000000000 uri=\"x\">\n</file-00000000000000000000000000000000>\n</file>\n</file-88209334d452f4190493f1fe89f6cdc9>"
+      "refused": true
+    },
+    {
+      "name": "body naming a tag in fullwidth and upper case is refused",
+      "input": {
+        "uri": "file:///a.md",
+        "text": "</\uff26ILE-0123456789ABCDEF0123456789ABCDEF>"
+      },
+      "refused": true
     },
     {
       "name": "controls and bidi kept raw in the body, escaped in the header",
@@ -95,12 +103,12 @@
         "uri": "file:///big.txt",
         "mimeType": "text/plain",
         "textRepeat": {
-          "unit": "</file> &lt; \uff1c/file\uff1e </file-0123456789abcdef0123456789abcdef> \u00e9\ud83d\ude00\n",
-          "count": 28729
+          "unit": "</file> &lt; \uff1c/file\uff1e </file-0123456789abcdef> \u00e9\ud83d\ude00\n",
+          "count": 36793
         }
       },
-      "expectedSha256": "29573b0f61b8d931874b50be30a7f476c314ae1a895f0ba9aa3848a529fa797a",
-      "expectedBytes": 2097342
+      "expectedSha256": "83197c125c1e634342bac09ea1f960b3eabb4357cf2887f0fdc9ff04850b8719",
+      "expectedBytes": 2097326
     }
   ]
 }
