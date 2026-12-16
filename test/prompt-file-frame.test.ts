@@ -56,7 +56,7 @@ function readFrame(output: string): { tag: string; uri: string; mimeType: string
   const header = output.slice(0, output.indexOf('\n'));
   if (!/^[\x20-\x7e]*$/.test(header)) throw new Error('the header is not one line of printable ASCII');
   const close = `</${tag}>`;
-  if (output.indexOf(close) !== output.length - close.length) throw new Error('the closing tag occurs before the end');
+  if (count(output, close) !== 1 || !output.endsWith(close)) throw new Error('the closing tag occurs before the end');
   for (const form of ['NFKC', 'NFD'] as const) {
     const n = count(output.normalize(form), tag);
     if (n !== 2) throw new Error(`${form}: the tag name appears ${n} times, not twice`);
