@@ -136,9 +136,24 @@ export function promptBlockKind(block: unknown): PromptBlockKind | null {
   return kindOf(snapshot(block));
 }
 
-/** The sender's words in a refusal: well-formed, then written as the frame header writes them -- one ASCII line. */
+/** The most code points of a sender's type or mimeType a refusal quotes; past it, the quote ends in an ellipsis. */
+const REFUSAL_QUOTE_LIMIT = 64;
+
+/**
+ * The sender's words in a refusal: well-formed, cut to {@link REFUSAL_QUOTE_LIMIT} code points plus U+2026 when
+ * longer, then written as the frame header writes them -- one ASCII line. The cut comes BEFORE the escaping, so a
+ * refusal's size is bounded whatever the sender wrote, and escaping cannot multiply it.
+ */
 function oneLine(value: string): string {
-  return fileHeaderValue(wellFormed(value));
+  const whole = wellFormed(value);
+  let units = 0;
+  let count = 0;
+  for (const ch of whole) {
+    if (count === REFUSAL_QUOTE_LIMIT) return fileHeaderValue(`${whole.slice(0, units)}…`);
+    count += 1;
+    units += ch.length;
+  }
+  return fileHeaderValue(whole);
 }
 
 /** What a block is, for a refusal message: its MIME type where it has one, else its ACP type. */
@@ -383,12 +398,15 @@ function frameProblem(projected: string, allowed: ReadonlyMap<string, number>, k
  * keyed hash under a key drawn fresh for this prompt and never sent, so no one who writes a text, a uri or a type
  * can know any digest of the prompt it lands in, in any spelling. This check is a fail-closed guard against the
  * accidents that remain -- a text that happens to hold a digest, or a frame pasted from an earlier prompt -- and it
- * is NOT a security boundary. The second rule over-refuses, by design: `file: <sha256>`, `Dockerfile <sha1>` or
+ * is NOT a security boundary. The check runs only when the prompt frames a file: with no frame there is nothing a
+ * tag-like text could end or be mistaken for, and the next prompt draws a fresh key, so no text can name a digest of
+ * it either. Where a file IS framed, the second rule over-refuses by design: `file: <sha256>`, `Dockerfile <sha1>` or
  * `"profile": "<uuid>"` read as `file` followed by hex digits, and such a prompt is refused. Code points this runtime
  * does not assign were already refused. A refusal names the first block that is wrong on its own, else the prompt;
  * each block is checked against only the digests found in it and its own, so that pass is linear as well.
  */
 function checkPromptFrames(prepared: readonly PreparedBlock[]): { index: number; reason: string } | null {
+  if (!prepared.some((block) => block.type === 'file')) return null;
   const copies = new Map<string, number>();
   const segments: Array<{ index: number; projected: string; own: string | undefined }> = [];
   for (const block of prepared) {
