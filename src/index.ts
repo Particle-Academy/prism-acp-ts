@@ -66,12 +66,23 @@ export {
   withMeta,
 } from './meta.js';
 
-export { PROMPT_IMAGE_TYPES, PromptRefused, fileAsText, promptBlockKind, promptBlocks } from './prompt.js';
+export {
+  MAX_PROMPT_BLOCKS,
+  MAX_PROMPT_TEXT_BYTES,
+  PROMPT_IMAGE_TYPES,
+  PromptRefused,
+  FILE_FRAME_RULE,
+  fileAsText,
+  preparePrompt,
+  promptBlockKind,
+  promptBlocks,
+} from './prompt.js';
 export { CommandUnsupported } from './codex/commands.js';
 export type { CodexCommand, CommandRefusal } from './codex/commands.js';
 export type {
   BlobResource,
   ImageBlock,
+  PreparedBlock,
   PromptBlock,
   PromptBlockKind,
   PromptContent,

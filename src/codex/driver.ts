@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { childEnv } from '../env.js';
 import { apiKeyEnvironment, apiKeyHome, type ProviderCredentials } from '../credentials.js';
 import { codexRateLimitReading, unreadableRateLimitReading, unsupportedRateLimitReading } from '../rate-limit-reading.js';
-import { fileAsText, promptBlocks, type PromptBlock, type PromptContent } from '../prompt.js';
+import { preparePrompt, type PreparedBlock, type PromptContent } from '../prompt.js';
 import { codexFailureOf } from '../turn-failure.js';
 import { codexMcpConfig, codexMcpSessionConfig, codexMcpShellPolicy, codexMcpDisabledConfig, readDisabledMcpServers, readMcpServers, type McpServer, type McpToolApproval } from '../mcp.js';
 import { isValidCliSessionId } from '../session-id.js';
@@ -437,7 +437,7 @@ export class CodexDriver implements AgentDriver {
     if (!this.#started || this.#closed) throw new Error('driver is not started, or has exited');
     if (this.#turnInFlight || this.#queuedPrompt !== null) throw new Error('Codex turn already in flight');
     // Checked before anything changes: a refused prompt starts no turn and leaves the session promptable.
-    const blocks = promptBlocks(content, CODEX_DRIVER_CAPABILITIES.promptBlocks);
+    const blocks = preparePrompt(content, CODEX_DRIVER_CAPABILITIES.promptBlocks);
     const input = this.#inputItems(blocks);
     this.#turnInFlight = true;
     this.#turnGeneration++;
@@ -535,7 +535,7 @@ export class CodexDriver implements AgentDriver {
     const capacity = this.#steers.refusal(id);
     if (capacity !== null) return refuse(capacity);
     let input: readonly InputItem[];
-    try { input = this.#inputItems(promptBlocks(content, CODEX_DRIVER_CAPABILITIES.promptBlocks)); }
+    try { input = this.#inputItems(preparePrompt(content, CODEX_DRIVER_CAPABILITIES.promptBlocks)); }
     catch { return refuse('invalid_input'); }
     // Validation/conversion can invoke host getters. Never let that retarget a queued update.
     if (this.#closed || this.#threadId !== threadId || this.#activeTurn !== turnId || !this.#turnInFlight) return refuse('turn_mismatch');
@@ -596,9 +596,9 @@ export class CodexDriver implements AgentDriver {
    * a localImage: the schema documents a path, not a data URL, so the bytes go into a file in a private directory
    * (mkdtemp, 0700; the file 0600) that is removed when the session ends. A text file is a text item naming it.
    */
-  #inputItems(blocks: readonly PromptBlock[]): InputItem[] {
+  #inputItems(blocks: readonly PreparedBlock[]): InputItem[] {
     return blocks.map((block): InputItem => {
-      if (block.type === 'text') return { type: 'text', text: block.text };
+      if (block.type === 'text' || block.type === 'file') return { type: 'text', text: block.text };
       if (block.type === 'image') {
         this.#imageDir ??= mkdtempSync(join(tmpdir(), 'prism-acp-codex-'));
         this.#imageSequence += 1;
@@ -606,8 +606,8 @@ export class CodexDriver implements AgentDriver {
         writeFileSync(path, Buffer.from(block.data, 'base64'), { mode: 0o600 });
         return { type: 'localImage', path };
       }
-      // promptBlocks admitted only a text resource here.
-      return { type: 'text', text: fileAsText(block.resource as { uri: string; mimeType?: string; text: string }) };
+      // preparePrompt admits no binary file for this driver.
+      throw new Error('a binary file reached the Codex input items');
     });
   }
 
