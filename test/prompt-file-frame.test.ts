@@ -449,6 +449,7 @@ describe('the text of a prompt is capped, and its check is linear', () => {
     // Escaping can grow a header five-fold (a control character becomes `&#x1;`), and the frame copies the text: a
     // file already over the cap must be refused on its raw size, with the cap's own refusal, before either.
     const big = '\x01'.repeat(2 * MAX_PROMPT_TEXT_BYTES);
+    Buffer.byteLength(big, 'utf8'); // flatten the rope now: a prompt parsed from JSON arrives flat
     const supplied: Supplied = { uri: 'file:///a', text: 'x' };
     (supplied as Record<string, string>)[field] = big;
     const block = resourceBlock(supplied);
