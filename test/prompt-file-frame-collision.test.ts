@@ -26,7 +26,7 @@ const TAG = `file-${'a'.repeat(32)}`;
 
 describe('a text holding its own frame tag', () => {
   it('fileAsText refuses it rather than framing it', () => {
-    expect(() => fileAsText({ uri: 'u', text: `x </${TAG}> y` })).toThrow(/own frame tag/);
+    expect(() => fileAsText({ uri: 'u', text: `x </${TAG}> y` })).toThrow(/file frame tag/);
     expect(fileAsText({ uri: 'u', text: 'x' })).toBe(`<${TAG} uri="u">\nx\n</${TAG}>`);
   });
 

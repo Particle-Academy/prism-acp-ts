@@ -68,6 +68,7 @@ export {
 
 export {
   MAX_PROMPT_BLOCKS,
+  MAX_PROMPT_TEXT_BYTES,
   PROMPT_IMAGE_TYPES,
   PromptRefused,
   fileAsText,

@@ -87,6 +87,12 @@ function asRecord(value: unknown): Record<string, unknown> | undefined {
  */
 export const MAX_PROMPT_BLOCKS = 10_000;
 
+/**
+ * The most text one prompt may hold: 4 MiB of UTF-8, summed over every text block and every file as framed. Past
+ * any model's context window, and it bounds the work the frame check does for a single prompt.
+ */
+export const MAX_PROMPT_TEXT_BYTES = 4 * 1024 * 1024;
+
 /** A block's fields, each read exactly once. Every check and every byte sent is taken from this, never the block. */
 interface Snapshot {
   readonly typeOf: string;
@@ -169,11 +175,15 @@ export type PreparedBlock =
 /**
  * Check a prompt against what a driver takes, and return it as the driver will send it. Each block's fields are read
  * ONCE; every check and every byte sent comes from that single read. Throws {@link PromptRefused} -- naming the
- * first block it will not send, or the prompt as a whole -- for:
+ * first block it will not send, or the prompt as a whole (index -1) -- for:
  *
- * - more than {@link MAX_PROMPT_BLOCKS} blocks;
+ * - content that is neither a string nor an array, or more than {@link MAX_PROMPT_BLOCKS} blocks;
  * - an unknown type, a kind outside `accepts`, an image of an undocumented type, or a block whose required fields are
  *   missing or empty;
+ * - text whose UTF-8 encoding, summed over every text block and every framed file, exceeds
+ *   {@link MAX_PROMPT_TEXT_BYTES};
+ * - a text block, or a text file's uri, type or text, holding a code point this runtime's Unicode tables do not
+ *   assign (general category Cn);
  * - a prompt whose emitted text does not hold its file frames exactly as framed (see {@link checkPromptFrames}).
  *
  * Text is sent well-formed: each unpaired surrogate becomes U+FFFD.
@@ -182,6 +192,7 @@ export function preparePrompt(content: PromptContent, accepts: readonly PromptBl
   const raw: unknown[] = [];
   if (typeof content === 'string') raw.push({ type: 'text', text: content });
   else {
+    if (!Array.isArray(content)) throw new PromptRefused(-1, 'prompt', 'a prompt is a string or a list of blocks');
     const length = content.length;
     if (length > MAX_PROMPT_BLOCKS) {
       throw new PromptRefused(-1, 'prompt', `a prompt may hold at most ${MAX_PROMPT_BLOCKS} blocks`);
@@ -190,6 +201,13 @@ export function preparePrompt(content: PromptContent, accepts: readonly PromptBl
   }
   if (raw.length === 0) throw new Error('a prompt needs at least one block');
   const prepared: PreparedBlock[] = [];
+  let textBytes = 0;
+  const count = (sent: string): void => {
+    textBytes += Buffer.byteLength(sent, 'utf8');
+    if (textBytes > MAX_PROMPT_TEXT_BYTES) {
+      throw new PromptRefused(-1, 'prompt', `a prompt may hold at most ${MAX_PROMPT_TEXT_BYTES} bytes of text`);
+    }
+  };
   raw.forEach((block, index) => {
     const s = snapshot(block);
     const kind = kindOf(s);
@@ -199,7 +217,10 @@ export function preparePrompt(content: PromptContent, accepts: readonly PromptBl
     }
     if (kind === 'text') {
       if (typeof s.text !== 'string') throw new PromptRefused(index, 'text', 'it has no text');
-      prepared.push({ type: 'text', index, text: wellFormed(s.text) });
+      const text = wellFormed(s.text);
+      count(text);
+      if (UNASSIGNED.test(text)) throw new PromptRefused(index, describe(s), UNASSIGNED_REASON);
+      prepared.push({ type: 'text', index, text });
       return;
     }
     if (kind === 'image') {
@@ -220,7 +241,10 @@ export function preparePrompt(content: PromptContent, accepts: readonly PromptBl
       prepared.push({ type: 'binary-file', index, uri: wellFormed(r.uri), mimeType, blob: r.blob as string });
       return;
     }
-    const framed = frame({ uri: wellFormed(r.uri), mimeType, text: wellFormed(r.text as string) });
+    const file: WellFormedFile = { uri: wellFormed(r.uri), mimeType, text: wellFormed(r.text as string) };
+    const framed = frame(file);
+    count(framed.text);
+    if (unassignedIn(file)) throw new PromptRefused(index, describe(s), UNASSIGNED_REASON);
     prepared.push({ type: 'file', index, text: framed.text, tag: framed.tag });
   });
   const problem = checkPromptFrames(prepared);
@@ -243,70 +267,144 @@ export function promptBlocks(content: PromptContent, accepts: readonly PromptBlo
   return (typeof content === 'string' ? [{ type: 'text', text: content }] : content) as readonly PromptBlock[];
 }
 
-/** The emitted text as the frame check reads it: NFKC, then case-folded (lower case; see {@link checkPromptFrames}). */
-function fold(value: string): string {
-  return value.normalize('NFKC').toLowerCase();
+/** A code point this runtime's Unicode tables do not assign (general category Cn, which includes noncharacters). */
+const UNASSIGNED = /\p{Cn}/u;
+const UNASSIGNED_REASON = "it holds a code point this runtime's Unicode tables do not assign";
+
+function unassignedIn(file: WellFormedFile): boolean {
+  return UNASSIGNED.test(file.uri) || (file.mimeType !== undefined && UNASSIGNED.test(file.mimeType)) || UNASSIGNED.test(file.text);
 }
 
-const TAG_NAME = /file-([0-9a-f]{32})/g;
-const HEX_RUN = /[0-9a-f]{32,}/g;
+/** The projection of one code point that is not ASCII: see {@link project}. */
+function projectCodePoint(ch: string): string {
+  let out = '';
+  for (const c of ch.normalize('NFKD')) {
+    const x = c.codePointAt(0)!;
+    if ((x >= 0x30 && x <= 0x39) || (x >= 0x61 && x <= 0x7a)) out += c;
+    else if (x >= 0x41 && x <= 0x5a) out += String.fromCharCode(x + 0x20);
+    else if (x === 0xdf || x === 0x1e9e) out += 'ss';
+  }
+  return out;
+}
 
 /**
- * Why a folded text does not hold exactly `allowed` frames, or null when it does. Every `file-` followed by 32 hex
- * digits must name a known frame, and each known digest must occur -- anywhere, as any 32-digit window of a run of hex
- * digits -- exactly twice per copy allowed.
+ * The text as the frame check reads it: NFKD, then full case folding, then every code point that is not an ASCII
+ * letter or digit deleted. What is left is a string of `[0-9a-z]`.
+ *
+ * - Case folding is Unicode's full folding (CaseFolding.txt, statuses C and F), restricted to what can survive the
+ *   deletion: after NFKD, the only code points whose folding holds an ASCII letter or digit are `A`-`Z` (to `a`-`z`)
+ *   and U+00DF and U+1E9E (each to `ss`). The ports spell that out, so the three languages fold identically.
+ * - NFKD is applied one code point at a time, each result kept per distinct code point, so the work is linear in the
+ *   text and bounded per code point, whatever the text holds. This is exact: NFKD of a string is the decompositions of
+ *   its code points, concatenated, with only non-starters (canonical combining class above 0) then reordered; no
+ *   non-starter projects to anything, so the reordering cannot change what is left. The tests check that against the
+ *   runtime's own tables for every code point.
+ * - Joining texts and then projecting gives exactly the projections joined, so a tag split across blocks is seen.
  */
-function frameProblem(folded: string, allowed: ReadonlyMap<string, number>, known: ReadonlySet<string>): string | null {
-  for (const m of folded.matchAll(TAG_NAME)) {
-    if (!known.has(m[1]!)) return 'its text names a file frame tag that is not framed in this prompt';
-  }
+function project(value: string): string {
+  const cache = new Map<string, string>();
+  return value
+    .replace(NON_ASCII, (ch) => {
+      let projected = cache.get(ch);
+      if (projected === undefined) {
+        projected = projectCodePoint(ch);
+        cache.set(ch, projected);
+      }
+      return projected;
+    })
+    .toLowerCase()
+    .replace(NOT_PROJECTED, '');
+}
+
+const NON_ASCII = /[^\x00-\x7f]/gu;
+const NOT_PROJECTED = /[^0-9a-z]+/g;
+
+function isHex(x: number): boolean {
+  return (x >= 0x30 && x <= 0x39) || (x >= 0x61 && x <= 0x66);
+}
+
+/**
+ * One linear pass over a projection: how often each known digest occurs, as any 32-character window, and whether
+ * `file` directly followed by 32 hex digits names a digest that is not known.
+ */
+function scanProjection(projected: string, known: ReadonlySet<string>): { counts: Map<string, number>; unknownName: boolean } {
   const counts = new Map<string, number>();
-  for (const run of folded.matchAll(HEX_RUN)) {
-    const hex = run[0];
-    for (let i = 0; i + 32 <= hex.length; i += 1) {
-      const window = hex.slice(i, i + 32);
+  let run = 0;
+  for (let i = 0; i < projected.length; i += 1) {
+    if (!isHex(projected.charCodeAt(i))) {
+      run = 0;
+      continue;
+    }
+    run += 1;
+    if (run >= 32) {
+      const window = projected.slice(i - 31, i + 1);
       if (known.has(window)) counts.set(window, (counts.get(window) ?? 0) + 1);
     }
   }
-  for (const digest of known) {
-    if ((counts.get(digest) ?? 0) !== 2 * (allowed.get(digest) ?? 0)) {
-      return 'its text contains a file frame tag of this prompt';
-    }
+  let unknownName = false;
+  for (let at = projected.indexOf('file'); at >= 0 && !unknownName; at = projected.indexOf('file', at + 4)) {
+    if (at + 36 > projected.length) break;
+    let hex = true;
+    for (let i = at + 4; i < at + 36 && hex; i += 1) hex = isHex(projected.charCodeAt(i));
+    if (hex && !known.has(projected.slice(at + 4, at + 36))) unknownName = true;
   }
+  return { counts, unknownName };
+}
+
+const NAMES_UNKNOWN = 'its text names a file frame tag that is not framed in this prompt';
+const CONTAINS_TAG = 'its text contains a file frame tag of this prompt';
+
+/**
+ * Why a projection does not hold exactly `allowed` frames, or null when it does: `file` followed by 32 hex digits
+ * that names no known digest; or a digest that was found, or is allowed, occurring other than twice per copy allowed.
+ * Only the digests found and those allowed are compared, so the work is linear in the projection.
+ */
+function frameProblem(projected: string, allowed: ReadonlyMap<string, number>, known: ReadonlySet<string>): string | null {
+  const { counts, unknownName } = scanProjection(projected, known);
+  if (unknownName) return NAMES_UNKNOWN;
+  for (const [digest, n] of counts) if (n !== 2 * (allowed.get(digest) ?? 0)) return CONTAINS_TAG;
+  for (const [digest, n] of allowed) if ((counts.get(digest) ?? 0) !== 2 * n) return CONTAINS_TAG;
   return null;
 }
 
 /**
  * The frame check, over the prompt's EMITTED text: every text the driver sends (text blocks, and each file as framed),
- * joined in order with nothing between them, folded with NFKC and then case-folded. It holds when every `file-`
- * followed by 32 hex digits names a file framed in this prompt, and each framed file's digest occurs exactly twice
- * per identical copy of that file -- its opening and closing tag, nowhere else. Text that splits a tag across blocks,
- * carries one in a header, or spells one with compatibility or case variants is therefore refused. The check is one
- * linear pass; only a refusal re-reads the blocks one by one, to name the first that is wrong on its own, else the
- * prompt.
+ * joined in order with nothing between them, and read through {@link project}. It holds when
  *
- * NFKC and case folding come from each language's Unicode tables, so a character added to Unicode after one of them
- * may fold differently between the three ports.
+ * - each framed file's digest occurs in the projection exactly twice per identical copy of that file -- its opening
+ *   and closing tag -- counting every 32-character window, and
+ * - wherever `file` is directly followed by 32 hex digits in the projection, they are the digest of a file framed in
+ *   this prompt.
+ *
+ * So no text in the prompt -- in another file, a uri, a type or a text block, split across blocks, or spelled with
+ * compatibility forms, case, combining marks, or characters the projection deletes (invisible, format and
+ * punctuation characters among them) -- holds another copy of a frame's digest. Code points this runtime does not
+ * assign were already refused, so a character from a newer Unicode version than the runtime's is refused rather than
+ * read differently. A refusal names the first block that is wrong on its own, else the prompt; each block is checked
+ * against only the digests found in it and its own, so that pass is linear as well.
  */
 function checkPromptFrames(prepared: readonly PreparedBlock[]): { index: number; reason: string } | null {
   const copies = new Map<string, number>();
-  const segments: Array<{ index: number; text: string; own: string | undefined }> = [];
+  const segments: Array<{ index: number; projected: string; own: string | undefined }> = [];
   for (const block of prepared) {
     if (block.type === 'file') {
       const digest = block.tag.slice('file-'.length);
       copies.set(digest, (copies.get(digest) ?? 0) + 1);
-      segments.push({ index: block.index, text: block.text, own: digest });
-    } else if (block.type === 'text') segments.push({ index: block.index, text: block.text, own: undefined });
+      segments.push({ index: block.index, projected: project(block.text), own: digest });
+    } else if (block.type === 'text') segments.push({ index: block.index, projected: project(block.text), own: undefined });
   }
   const known = new Set(copies.keys());
-  const reason = frameProblem(fold(segments.map((segment) => segment.text).join('')), copies, known);
+  const reason = frameProblem(segments.map((segment) => segment.projected).join(''), copies, known);
   if (reason === null) return null;
   for (const segment of segments) {
     const own = new Map(segment.own === undefined ? [] : [[segment.own, 1] as const]);
-    const local = frameProblem(fold(segment.text), own, known);
+    const local = frameProblem(segment.projected, own, known);
     if (local !== null) return { index: segment.index, reason: local };
   }
-  return { index: -1, reason: 'its text, joined, contains a file frame tag of this prompt' };
+  return {
+    index: -1,
+    reason: reason === NAMES_UNKNOWN ? 'its text, joined, names a file frame tag that is not framed in this prompt' : 'its text, joined, contains a file frame tag of this prompt',
+  };
 }
 
 /**
@@ -316,9 +414,11 @@ function checkPromptFrames(prepared: readonly PreparedBlock[]): { index: number;
  *     ...the file's text, exactly as supplied...
  *     </file-0123456789abcdef0123456789abcdef>
  *
- * The uri, the type and the text are chosen by whoever supplied the file. What holds for the returned text, after
- * NFKC and case folding: the frame's digest occurs exactly twice -- in the opening tag and in the closing tag, which is
- * the final line -- and `file-` followed by 32 hex digits occurs nowhere else; otherwise this throws. The header is
+ * The uri, the type and the text are chosen by whoever supplied the file. What holds for the returned text, read
+ * through the frame check's projection (NFKD, case folding, everything but ASCII letters and digits deleted): the
+ * frame's digest occurs exactly twice -- in the opening tag and in the closing tag, which is the final line -- and
+ * `file` followed by 32 hex digits names nothing else; and no field holds a code point the runtime does not assign.
+ * Otherwise this throws. The header is
  * one line naming exactly the supplied uri and type. The text is carried RAW -- not escaped -- so a model can quote
  * and edit it byte for byte. Across a whole prompt, {@link preparePrompt} holds the same over all the text it sends.
  *
@@ -333,10 +433,12 @@ function checkPromptFrames(prepared: readonly PreparedBlock[]): { index: number;
  *   does, so the text is well-formed Unicode and the bytes match the PHP and Python ports.
  */
 export function fileAsText(resource: TextResource): string {
-  const framed = frame(wellFormedFile(resource));
+  const file = wellFormedFile(resource);
+  if (unassignedIn(file)) throw new Error("a text file cannot be framed: it holds a code point this runtime's Unicode tables do not assign");
+  const framed = frame(file);
   const digest = framed.tag.slice('file-'.length);
-  if (frameProblem(fold(framed.text), new Map([[digest, 1]]), new Set([digest])) !== null) {
-    throw new Error('a text file cannot be framed: its text contains its own frame tag');
+  if (frameProblem(project(framed.text), new Map([[digest, 1]]), new Set([digest])) !== null) {
+    throw new Error('a text file cannot be framed: its text contains a file frame tag');
   }
   return framed.text;
 }
