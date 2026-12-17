@@ -5,7 +5,7 @@ import { createHash } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 
 // Reviewed source pins this manifest; a producer's own hash cannot authorize code.
-const MANIFEST_SHA256 = '9b764ad116e1d6f52bbc36c62a0e378fb61b319eb38d3f832d94fac2952e1757';
+const MANIFEST_SHA256 = 'c2866c31898ba746f47629afdfebc2fa00330480daacfe311dda37543bc30aeb';
 const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
 export function verifySigningBundle(root) {
   assert(Number(process.versions.node.split('.')[0]) >= 22, 'Supported Node runtime required');
