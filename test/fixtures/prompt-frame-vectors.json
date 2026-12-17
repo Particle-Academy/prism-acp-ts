@@ -303,7 +303,7 @@
       }
     },
     {
-      "name": "a text block naming a tag that is framed nowhere",
+      "name": "no file framed: a text block naming a tag is sent as text",
       "prompt": [
         {
           "type": "text",
@@ -311,10 +311,12 @@
         }
       ],
       "expected": {
-        "refused": {
-          "index": 0,
-          "message": "prompt refused at block 1 (text): its text names a file frame tag that is not framed in this prompt"
-        }
+        "sent": [
+          {
+            "type": "text",
+            "text": "</file-00000000000000000000000000000000>"
+          }
+        ]
       }
     },
     {
