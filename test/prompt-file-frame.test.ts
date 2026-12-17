@@ -445,6 +445,29 @@ describe('the text of a prompt is capped, and its check is linear', () => {
     expect(claudeTexts([text('a'.repeat(MAX_PROMPT_TEXT_BYTES))])).toHaveLength(1);
   });
 
+  it.each(['uri', 'mimeType', 'text'] as const)('a file over the cap (in its %s) is refused before its header is escaped or its frame built', (field) => {
+    // Escaping can grow a header five-fold (a control character becomes `&#x1;`), and the frame copies the text: a
+    // file already over the cap must be refused on its raw size, with the cap's own refusal, before either.
+    const big = '\x01'.repeat(2 * MAX_PROMPT_TEXT_BYTES);
+    Buffer.byteLength(big, 'utf8'); // flatten the rope now: a prompt parsed from JSON arrives flat
+    const supplied: Supplied = { uri: 'file:///a', text: 'x' };
+    (supplied as Record<string, string>)[field] = big;
+    const block = resourceBlock(supplied);
+    const before = process.memoryUsage().heapUsed;
+    const start = performance.now();
+    let refusal: [number, string] | null = null;
+    try {
+      promptLine([text('see'), block]);
+    } catch (error) {
+      if (!(error instanceof PromptRefused)) throw error;
+      refusal = [error.index, error.message];
+    }
+    const grown = process.memoryUsage().heapUsed - before;
+    expect(refusal).toEqual([-1, `prompt refused (prompt): a prompt may hold at most ${MAX_PROMPT_TEXT_BYTES} bytes of text`]);
+    expect(grown).toBeLessThan(big.length / 2);
+    expect(performance.now() - start).toBeLessThan(500);
+  });
+
   it('U+FDFA 200,000 times, beside a file, is checked in under a second', () => {
     const start = performance.now();
     expect(claudeTexts([resourceBlock({ uri: 'file:///a', text: 'x' }), text('\uFDFA'.repeat(200_000))])).toHaveLength(2);

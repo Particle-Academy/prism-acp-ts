@@ -220,11 +220,10 @@ export function preparePrompt(content: PromptContent, accepts: readonly PromptBl
   const key = newFrameKey();
   const prepared: PreparedBlock[] = [];
   let textBytes = 0;
+  const overCap = (): PromptRefused => new PromptRefused(-1, 'prompt', `a prompt may hold at most ${MAX_PROMPT_TEXT_BYTES} bytes of text`);
   const count = (sent: string): void => {
     textBytes += Buffer.byteLength(sent, 'utf8');
-    if (textBytes > MAX_PROMPT_TEXT_BYTES) {
-      throw new PromptRefused(-1, 'prompt', `a prompt may hold at most ${MAX_PROMPT_TEXT_BYTES} bytes of text`);
-    }
+    if (textBytes > MAX_PROMPT_TEXT_BYTES) throw overCap();
   };
   raw.forEach((block, index) => {
     const s = snapshot(block);
@@ -253,13 +252,20 @@ export function preparePrompt(content: PromptContent, accepts: readonly PromptBl
     }
     const r = s.resource!;
     if (typeof r.uri !== 'string' || r.uri.length === 0) throw new PromptRefused(index, describe(s), 'it has no uri');
-    const mimeType = typeof r.mimeType === 'string' ? wellFormed(r.mimeType) : undefined;
+    const wellFormedMime = (): string | undefined => (typeof r.mimeType === 'string' ? wellFormed(r.mimeType) : undefined);
     if (kind === 'resource-blob') {
+      const mimeType = wellFormedMime();
       if ((r.blob as string).length === 0) throw new PromptRefused(index, describe(s), 'its blob is empty');
       prepared.push({ type: 'binary-file', index, uri: wellFormed(r.uri), mimeType, blob: r.blob as string });
       return;
     }
-    const file: WellFormedFile = { uri: wellFormed(r.uri), mimeType, text: wellFormed(r.text as string) };
+    // The frame only grows a file (escaping, the rule line, the tags), and a lone surrogate counts three bytes before
+    // and after it is replaced, so a file whose raw fields already break the cap gets the cap's refusal here, before
+    // it is copied, hashed, escaped or framed.
+    const rawBytes = Buffer.byteLength(r.uri, 'utf8') + (typeof r.mimeType === 'string' ? Buffer.byteLength(r.mimeType, 'utf8') : 0)
+      + Buffer.byteLength(r.text as string, 'utf8');
+    if (textBytes + rawBytes > MAX_PROMPT_TEXT_BYTES) throw overCap();
+    const file: WellFormedFile = { uri: wellFormed(r.uri), mimeType: wellFormedMime(), text: wellFormed(r.text as string) };
     const framed = frame(file, key);
     count(framed.text);
     if (unassignedIn(file)) throw new PromptRefused(index, describe(s), UNASSIGNED_REASON);
