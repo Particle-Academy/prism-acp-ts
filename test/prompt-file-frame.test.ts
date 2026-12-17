@@ -593,6 +593,16 @@ describe('the frame key: no one who writes content can know a digest', () => {
     expect(refusedAt(() => promptLine([text(fileAsText(agents as never)), resourceBlock(agents)]))).toBe(0);
   });
 
+  it('the package draws each key fresh from the CSPRNG: 32 bytes, never repeated', async () => {
+    const real = await vi.importActual<typeof import('../src/prompt-key.js')>('../src/prompt-key.js');
+    const keys = new Set(Array.from({ length: 64 }, () => {
+      const key = real.newFrameKey();
+      expect(key).toHaveLength(32);
+      return key.toString('hex');
+    }));
+    expect(keys.size).toBe(64);
+  });
+
   it('the rule line names no digest, and cannot extend a hex run next to it', () => {
     expect(FILE_FRAME_RULE).toBe(RULE);
     expect(projection(RULE)).not.toMatch(/[0-9a-f]{32}/);
