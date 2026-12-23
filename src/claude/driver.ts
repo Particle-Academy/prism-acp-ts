@@ -13,7 +13,7 @@
  */
 import type { ChildProcess } from 'node:child_process';
 import { mkdtempSync, writeFileSync, unlinkSync, rmdirSync, statSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
 import { childEnv } from '../env.js';
 import { apiKeyEnvironment, apiKeyHome, type ProviderCredentials } from '../credentials.js';
@@ -22,22 +22,49 @@ import { restrictToCurrentUser } from '../private-directory.js';
 import { SecretRedactor } from '../redact.js';
 import { claudeMcpConfig, readDisabledMcpServers, readMcpServers, type McpServer } from '../mcp.js';
 import { claudeMcpServers, type McpServerReport } from '../mcp-status.js';
-import { assertModel } from '../meta.js';
+import { META_INPUT_TOO_LONG, assertModel } from '../meta.js';
 import { ClaudeTurnFailures, type TurnFailure } from '../turn-failure.js';
 import { isValidCliSessionId } from '../session-id.js';
 import { randomBytes, randomUUID } from 'node:crypto';
-import type { PermissionOutcome, PermissionRequest, ProblemDetail } from '../acp/agent.js';
-export type { ProblemDetail } from '../acp/agent.js';
-import { ApprovalServer, approvalCliVersion, approvalHookScript, approvalSettings, permissionRequestFor } from './approvals.js';
+import type { PermissionOutcome, PermissionRequest, ProblemDetail, StartFailure } from '../acp/agent.js';
+export type { ProblemDetail, StartFailure } from '../acp/agent.js';
+import { APPROVAL_CLAUDE_VERSION, ClaudeApprovals, ShellLinesError, approvalCliVersion, approvalHooks, approvalSettingsRequest, approvalShellLines, approvalTools, approvalWaitSeconds, approvalWithheldTools, type ShellLines } from './approvals.js';
 import { NdjsonFramer, encodeLine } from '../ndjson.js';
 import { ModelListError, claudeModelsOf, type SessionModelState } from '../models.js';
-import { ProcessTreeError, launchProvider, windowsApprovalAdapter, createWindowsPrivateDirectory, type ProcessTree, type ProcessTreeOptions, type ProviderIo, type ProviderProcess, type StopOptions, type StopVerdict } from '../process-tree.js';
+import { ShellLinesSwitch } from './shell-lines.js';
+import { pluginGuard, PluginGuardError, pluginPermissions, pluginPolicyJson, pluginLaunchSettings, pluginProblem, policyState, refuseDevMods, type DroppedMarketplace, type PluginGuard, type PluginPermissions, type PluginProblem } from './plugin-guard.js';
+import { SPAWN_FAILED, neverStarted } from '../never-started.js';
+import { ProcessTreeError, launchProvider, createWindowsPrivateDirectory, type ProcessTree, type ProcessTreeOptions, type ProviderIo, type ProviderProcess, type StopOptions, type StopVerdict } from '../process-tree.js';
 import { type AcpUpdate, ClaudeToAcp } from './to-acp.js';
 import type { DriverCapabilities } from '../acp/agent.js';
-import { observeStopVerdict, stopVerdictSnapshot } from '../stop-verdict.js';
+import { nothingStartedVerdict, observeStopVerdict, stopVerdictSnapshot, unknownStopVerdict } from '../stop-verdict.js';
 import { preparePrompt, type PreparedBlock, type PromptContent } from '../prompt.js';
 import { LivenessGate, pingTimeoutMs, type PingOptions } from '../liveness.js';
 import { assertNoRemoteControlArgs, claudeFeatureFlagEnv, claudeForcedSettingsJson, claudeLaunchSettings } from '../remote-control.js';
+
+const SETTINGS_ID = 'prism-acp-settings-';
+
+/**
+ * The CLI's answer about its effective settings holds everything the person has set, environment values included. This
+ * replaces it by two yes/no values in the step that parses the line, before any other code sees the frame, so that
+ * nothing can keep, show or report the rest. An answer that is broken or comes too late is replaced as well.
+ */
+function settingsTaken(frame: ReturnType<NdjsonFramer['push']>[number]): typeof frame {
+  if (!frame.ok) return frame;
+  if (!isObject(frame.value) || typeof frame.value.type !== 'string') return { ok: true, value: { type: 'control_response' } };
+  if (frame.value.type !== 'control_response') return frame;
+  const answer = isObject(frame.value.response) ? frame.value.response : {};
+  const id = answer.request_id;
+  if (typeof id !== 'string') return { ok: true, value: { type: 'control_response' } };
+  if (!id.startsWith(SETTINGS_ID)) return frame;
+  const effective = isObject(answer.response) && isObject(answer.response.effective) ? answer.response.effective : {};
+  const blocked = effective.disableSkillShellExecution === true;
+  const asks = isObject(effective.sandbox) && effective.sandbox.autoAllowBashIfSandboxed === false;
+  return { ok: true, value: { type: 'control_response', response: { subtype: answer.subtype === 'success' ? 'success' : 'error', request_id: id, response: { blocked, asks } } } };
+}
+
+/** How long the CLI may take to list its rules or its effective settings. */
+const POLICY_ANSWER_MS = 10_000;
 
 /**
  * Claude driver's behavior claim, published by initialize for clients.
@@ -106,16 +133,29 @@ export interface ClaudeDriverOptions {
   readonly model?: string;
   /**
    * Ask a person before these tools run (issue #1): each matching call raises `onRequestPermission`, the same request
-   * CodexDriver raises, and runs only on an explicit "allow once". Supplied as a PreToolUse hook for this invocation
-   * (`--settings`), over a private socket; anything but an explicit allow denies. Tool names are single identifiers
-   * (`Bash`, `WebFetch`, `Write`, ...).
+   * CodexDriver raises, and runs only on an explicit "allow once", with the input the request carried. The
+   * questions travel on the CLI's own control stream; anything but an explicit allow denies. Tool names are single
+   * identifiers (`Bash`, `WebFetch`, `Write`, ...). Requires Claude Code 2.1.310 or later.
    */
   readonly permissionPrompts?: {
     readonly tools: readonly string[];
-    /** Trusted absolute Node executable override; default is this process's runtime, including Electron's Node mode. */
+    /** @deprecated Accepted and checked for shape, otherwise ignored. */
     readonly nodePath?: string;
     /** Approval deadline in seconds (1–86400); default 86400. Expiry denies the call. */
     readonly timeoutSeconds?: number;
+    /**
+     * Whether shell lines in skills and command files may run. `'block'` (default): Claude Code puts a placeholder in
+     * their place and the rest of the file reaches the model. `'run'`: they run without a question, and the second check
+     * of each approval is off; the README says what that leaves out. {@link ClaudeDriver.setShellLines} changes it later.
+     */
+    readonly shellLines?: ShellLines;
+    /**
+     * Plugins this session may load beside the CLI's own and {@link ClaudeDriverOptions.pluginDirs}; default none. Take
+     * both lists from the person's own user settings, never from the workspace. An entry that leads into the workspace
+     * or cannot be resolved is left out; {@link ClaudeDriver.droppedMarketplaces} names the marketplaces. A plugin that
+     * is loaded without being permitted ends the session with `plugin_not_allowed`.
+     */
+    readonly plugins?: PluginPermissions;
   };
   /** CLI auto-allow rules, each passed as an individual value; does not restrict the available tool catalog. */
   readonly allowedTools?: readonly string[];
@@ -165,7 +205,10 @@ export interface ClaudeDriverEvents {
    * of a billing or auth problem into silence followed by a 401.
    */
   readonly onStderr?: (line: string) => void;
-  /** A frame that arrived but could not be framed or parsed. */
+  /**
+   * A frame that arrived but could not be framed or parsed, or a problem that ends the session. When a problem ends the
+   * session the order is fixed: onProtocolError, then onTurnEnd for every open turn, then onExit.
+   */
   readonly onProtocolError?: (problem: string, detail?: ProblemDetail) => void;
   /** Final native facts, once stop settles. Observer failures are isolated; kill() does not wait for a verdict. */
   readonly onStopVerdict?: (verdict: StopVerdict) => void;
@@ -185,6 +228,19 @@ export interface ClaudeDriverEvents {
    */
   readonly onRequestPermission?: (request: PermissionRequest) => Promise<PermissionOutcome>;
 }
+
+/** The control `initialize` request had no answer in time. */
+class InitializeTimeout extends ModelListError {}
+/** The CLI answered `initialize` with a version the session cannot use. */
+class UnsupportedVersion extends ModelListError {
+  constructor(message: string, readonly failure: StartFailure) { super(message); }
+}
+const startFailure = (code: 'initialize_timeout' | 'initialize_failed'): StartFailure => ({ code, noToolRan: true });
+/** Only something that looks like a version is passed on; the CLI's text goes no further. */
+const unsupportedVersion = (requiredVersion: string, answer: unknown): StartFailure => {
+  const reported = isObject(answer) ? answer.claude_code_version : undefined;
+  return { code: 'unsupported_version', noToolRan: true, requiredVersion, reportedVersion: typeof reported === 'string' && /^[0-9]{1,9}([.][0-9]{1,9}){1,3}(-[0-9A-Za-z.-]{1,40})?$/.test(reported) ? reported : null };
+};
 
 /**
  * Build the CLI arguments.
@@ -207,7 +263,7 @@ export interface ClaudeDriverEvents {
 // Remote control is forced off on every argv this returns (G-319): with no settings file, `--settings` carries
 // `{"disableRemoteControl":true}` inline; a settings file passed here MUST already carry it -- build its contents
 // with claudeLaunchSettings(), as ClaudeDriver does. There is exactly one `--settings`, so nothing can follow ours.
-export function claudeArgs(options: ClaudeDriverOptions, mcpConfigPath?: string, settingsPath?: string): string[] {
+export function claudeArgs(options: ClaudeDriverOptions, mcpConfigPath?: string, settingsPath?: string, guard?: PluginGuard, shellLines?: ShellLines): string[] {
   const restricted = nativeToolsDisabled(options);
   const settingSources = claudeSettingSources(options.settingSources);
   assertStrictMcpConfig(options.strictMcpConfig);
@@ -227,7 +283,7 @@ export function claudeArgs(options: ClaudeDriverOptions, mcpConfigPath?: string,
   if (options.permissionMode !== undefined) args.push('--permission-mode', options.permissionMode);
   if (options.model !== undefined) args.push('--model', assertModel(options.model));
   if (appendSystemPromptFile !== undefined) args.push('--append-system-prompt-file', appendSystemPromptFile);
-  for (const plugin of pluginDirs ?? []) args.push('--plugin-dir', plugin);
+  for (const plugin of guard?.pluginDirs ?? pluginDirs ?? []) args.push('--plugin-dir', plugin);
   if (restricted) args.push('--tools', '', '--strict-mcp-config', '--setting-sources', '', '--restricted');
   else {
     if (settingSources !== undefined) args.push('--setting-sources', settingSources.join(','));
@@ -237,14 +293,18 @@ export function claudeArgs(options: ClaudeDriverOptions, mcpConfigPath?: string,
   const disallowedTools = claudeToolRules(options.disallowedTools, 'disallowedTools');
   // Both flags are variadic (<tools...>). Keep caller-supplied rule boundaries rather than adding delimiters.
   if (allowedTools.length > 0) args.push('--allowed-tools', ...allowedTools);
-  if (disallowedTools.length > 0) args.push('--disallowed-tools', ...disallowedTools);
+  // The host answers the CLI's permission requests on the control stream and sees when other hooks start and end.
+  const prompts = options.permissionPrompts;
+  const denied = [...disallowedTools, ...(prompts === undefined ? [] : approvalWithheldTools(prompts.tools))];
+  if (denied.length > 0) args.push('--disallowed-tools', ...denied);
+  if (prompts !== undefined) args.push('--include-hook-events', '--permission-prompt-tool', 'stdio', '--managed-settings', pluginPolicyJson(guard, (shellLines ?? prompts.shellLines) !== 'run'));
   if (((options.mcpServers?.length ?? 0) > 0 || restricted) && mcpConfigPath === undefined) {
     throw new Error('claudeArgs requires an MCP config file path when mcpServers is non-empty');
   }
   // Plain paths on every platform. No shell runs the CLI any more (process-tree.ts quotes the argv itself), so the
   // quotes this once added for cmd.exe would now reach the CLI as part of the path.
   if (mcpConfigPath !== undefined) args.push('--mcp-config', mcpConfigPath);
-  args.push('--settings', settingsPath ?? claudeForcedSettingsJson());
+  args.push('--settings', settingsPath ?? claudeForcedSettingsJson(pluginLaunchSettings(guard)));
 
   return args;
 }
@@ -375,6 +435,14 @@ export interface TurnOutcome {
   readonly isError: boolean;
   /** The CLI's own reason string, kept even when it maps to nothing. */
   readonly raw: string | null;
+  /**
+   * The session was ended because of its plugins, and this turn with it. `noToolRan`: no tool call of the agent had
+   * appeared in this turn when that happened. It is absent as soon as one had, whatever became of it, and on every turn
+   * that ended for another reason. It says nothing about code a plugin ran by itself while it was loaded.
+   */
+  readonly pluginGuard?: PluginProblem & { readonly noToolRan?: true };
+  /** The session ended before it was set up, and no prompt had been written. */
+  readonly startFailure?: StartFailure;
   /** Why a failed turn failed, when the provider said (tynn #791). Absent on a turn that completed. */
   readonly failure?: TurnFailure;
   /** Native operation refusal, separate from provider turn failures. */
@@ -509,12 +577,21 @@ export function cliSessionIdOf(frame: unknown): string | null {
 export class ClaudeCancelStateError extends Error {
   override readonly name = 'ClaudeCancelStateError';
   readonly code = 'claude_cancel_state_uncertain';
-  /** Immutable facts at throw time. Before cleanup settles, verified:false means unknown, not survived. */
+  /** Immutable facts at throw time. Before cleanup settles, treeVerified:false means unknown, not survived. */
   readonly stopVerdict: StopVerdict;
-  constructor(verdict: StopVerdict = { graceful: false, empty: false, survivors: null, verified: false }) {
+  constructor(verdict: StopVerdict = unknownStopVerdict()) {
     super('cancel state uncertain; driver stopped');
     this.stopVerdict = stopVerdictSnapshot(verdict);
   }
+}
+
+/** Whether a frame shows that the agent has made a tool call: the call itself, a question about it or a hook for it. */
+function showsToolCall(frame: Record<string, unknown>): boolean {
+  if (frame.type === 'control_request') return true;
+  if (frame.type === 'system') return frame.hook_event === 'PreToolUse';
+  const block = (value: unknown) => isObject(value) && (value.type === 'tool_use' || value.type === 'tool_result');
+  if (frame.type === 'stream_event') return isObject(frame.event) && block(frame.event.content_block);
+  return isObject(frame.message) && Array.isArray(frame.message.content) && frame.message.content.some(block);
 }
 
 function isObject(value: unknown): value is Record<string, unknown> {
@@ -580,7 +657,7 @@ export class ClaudeDriver {
   #io: ProviderIo | ChildProcess | null = null;
   #provider: ProviderProcess | null = null;
   #stopPromise: Promise<StopVerdict> | null = null;
-  #stopVerdict: StopVerdict = stopVerdictSnapshot({ graceful: false, empty: false, survivors: null, verified: false });
+  #stopVerdict: StopVerdict = stopVerdictSnapshot(unknownStopVerdict());
   #stderr = '';
   #stderrRedactor: SecretRedactor | null = null;
   readonly #pendingOutcomes: TurnOutcome[] = [];
@@ -599,6 +676,7 @@ export class ClaudeDriver {
    * a replay on resume, a stray -- is dropped, as before. Cleared by every accepted result.
    */
   #unsolicitedLive = false;
+  #spawnFailed = false;
   #interrupt: { id: string; targets: Set<string>; received: boolean; timer: ReturnType<typeof setTimeout> } | null = null;
   #controlSequence = 0;
   /** This driver's own control requests awaiting the CLI's control_response, by request_id. */
@@ -612,13 +690,26 @@ export class ClaudeDriver {
   readonly #mcpServers: readonly McpServer[];
   #mcpConfigDirectory: string | null = null;
   #mcpConfigPath: string | null = null;
-  /** The permission-prompt hook's private files and its channel (issue #1); null when not asked for. */
-  #approvalDirectory: string | null = null;
-  #approvalFiles: string[] = [];
-  #approvals: ApprovalServer | null = null;
+  /** The private launch settings file; null when the launch needs none. */
+  #settingsDirectory: string | null = null;
+  #settingsPath: string | null = null;
+  /** The open questions and approvals of this session (issue #1); null without `permissionPrompts`. */
+  #approvals: ClaudeApprovals | null = null;
   #approvalVersion: string | null = null;
   #approvalInitVersion: string | null = null;
+  /** The version is checked and the approval settings are confirmed by the CLI. */
+  #approvalReady = false;
+  /** A tool call has appeared since the last result. */
+  #toolCallSeen = false;
+  /** Which plugins may be loaded (see plugin-guard.ts); null before start() and without `permissionPrompts`. */
+  #plugins: PluginGuard | null = null;
+  /** The shellLines setting (see shell-lines.ts); null without `permissionPrompts`. */
+  readonly #lines: ShellLinesSwitch | null = null;
   #approvalFailure: string | null = null;
+  #pluginProblem: PluginProblem | null = null;
+  #checkingPrompts = false;
+  /** What the CLI listed at the start; 'other' only when the host chose to go on. */
+  #policy: 'listed' | 'other' | null = null;
   #approvalStopped = false;
   #heldPrompts: string[] = [];
   #heldEndInput = false;
@@ -662,12 +753,24 @@ export class ClaudeDriver {
     if (options.permissionPrompts?.nodePath !== undefined && !isAbsolute(options.permissionPrompts.nodePath)) {
       throw new Error('permissionPrompts.nodePath must be an absolute executable path');
     }
+    let plugins: PluginPermissions = {};
+    if (options.permissionPrompts !== undefined) {
+      approvalTools(options.permissionPrompts.tools);
+      approvalWaitSeconds(options.permissionPrompts.timeoutSeconds);
+      plugins = pluginPermissions(options.permissionPrompts.plugins);
+      this.#lines = new ShellLinesSwitch(approvalShellLines(options.permissionPrompts.shellLines), {
+        send: (to, timeoutMs) => this.#sendSettings(to, timeoutMs),
+        settled: () => this.#approvals?.settled() ?? Promise.resolve(),
+        release: () => this.#releaseHeld(),
+        fail: (reason) => this.#refuseApprovals(reason),
+      });
+    }
     if (options.configDir !== undefined) {
       claudeConfigDir(options.configDir);
       if (options.credentials?.mode === 'apiKey') throw new Error('configDir cannot be combined with API-key credentials, which bring their own home');
     }
     this.#mcpServers = readMcpServers(options.mcpServers);
-    this.#options = { ...options, ...(options.binaryArgs === undefined ? {} : { binaryArgs: Object.freeze([...options.binaryArgs]) }), allowedTools, disallowedTools, appendSystemPromptFile, pluginDirs, ...(settingSources === undefined ? {} : { settingSources }), ...(options.permissionPrompts === undefined ? {} : { permissionPrompts: { ...options.permissionPrompts, tools: [...options.permissionPrompts.tools] } }), mcpServers: this.#mcpServers, disabledMcpServers: readDisabledMcpServers(options.disabledMcpServers, this.#mcpServers) };
+    this.#options = { ...options, ...(options.binaryArgs === undefined ? {} : { binaryArgs: Object.freeze([...options.binaryArgs]) }), allowedTools, disallowedTools, appendSystemPromptFile, pluginDirs, ...(settingSources === undefined ? {} : { settingSources }), ...(options.permissionPrompts === undefined ? {} : { permissionPrompts: { ...options.permissionPrompts, tools: [...options.permissionPrompts.tools], plugins } }), mcpServers: this.#mcpServers, disabledMcpServers: readDisabledMcpServers(options.disabledMcpServers, this.#mcpServers) };
     if (options.processTree?.windowsStdio === 'local-pipes' && ((!restricted && this.#mcpServers.length > 0) || options.permissionPrompts !== undefined || this.#options.disabledMcpServers!.length > 0)) {
       throw new ProcessTreeError('LOCAL transport does not support generated Claude MCP configuration or permission hooks');
     }
@@ -678,6 +781,11 @@ export class ClaudeDriver {
   /** Frames the mapper could not place. */
   get unmapped(): readonly unknown[] {
     return this.#mapper.unmapped;
+  }
+
+  /** The marketplaces of `permissionPrompts.plugins` that were left out at start(), and why. */
+  get droppedMarketplaces(): readonly DroppedMarketplace[] {
+    return this.#plugins?.dropped ?? [];
   }
 
   get running(): boolean {
@@ -728,9 +836,8 @@ export class ClaudeDriver {
   start(): void {
     if (this.#child !== null) throw new Error('driver already started');
     this.#stopPromise = null;
-    this.#stopVerdict = stopVerdictSnapshot({ graceful: false, empty: false, survivors: null, verified: false });
+    this.#stopVerdict = stopVerdictSnapshot(unknownStopVerdict());
     // Build/hash verification is a startup prerequisite, before credentials/configuration or any CLI process.
-    if (this.#options.permissionPrompts !== undefined && process.platform === 'win32') windowsApprovalAdapter();
 
     if (this.#options.resumeSessionId !== undefined && !isValidCliSessionId(this.#options.resumeSessionId)) {
       this.#events.onProtocolError?.('invalid resumeSessionId: rejected CLI session id shape');
@@ -758,6 +865,11 @@ export class ClaudeDriver {
     });
     Object.assign(env, claudeFeatureFlagEnv(this.#options.disableFeatureFlags));
     this.withheldCredentials = withheld;
+    if (this.#options.permissionPrompts !== undefined) {
+      const configDir = env.CLAUDE_CONFIG_DIR ?? join((process.platform === 'win32' ? env.USERPROFILE : env.HOME) ?? homedir(), '.claude');
+      if (this.#options.resumeSessionId !== undefined) refuseDevMods(configDir, this.#options.resumeSessionId);
+      this.#plugins = pluginGuard(this.#options.pluginDirs ?? [], this.#options.permissionPrompts.plugins ?? {}, this.#options.cwd, configDir);
+    }
 
     let child: ChildProcess;
     try {
@@ -768,46 +880,35 @@ export class ClaudeDriver {
           { mode: 0o600, flag: 'wx' });
       }
       let settingsPath: string | undefined;
-      if (this.#options.permissionPrompts !== undefined || this.#options.disabledMcpServers!.length > 0) {
-        const directory = privateMcpDirectory();
-        this.#approvalDirectory = directory;
-        const hookPath = join(directory, 'approve.cjs');
-        settingsPath = join(directory, 'settings.json');
-        if (this.#options.permissionPrompts !== undefined) {
-          writeFileSync(hookPath, approvalHookScript(this.#options.permissionPrompts.timeoutSeconds), { mode: 0o600, flag: 'wx' });
-          this.#approvalFiles.push(hookPath);
-        }
+      if (this.#options.disabledMcpServers!.length > 0) {
+        this.#settingsDirectory = privateMcpDirectory();
+        settingsPath = join(this.#settingsDirectory, 'settings.json');
         // disableRemoteControl is merged in LAST (claudeLaunchSettings), so this file can never omit or override it.
-        const settings = claudeLaunchSettings({
-          ...(this.#options.permissionPrompts !== undefined ? approvalSettings(this.#options.permissionPrompts.nodePath ?? process.execPath, hookPath, this.#options.permissionPrompts.tools, {
-            electron: this.#options.permissionPrompts.nodePath === undefined && process.versions.electron !== undefined,
-            timeoutSeconds: this.#options.permissionPrompts.timeoutSeconds,
-          }) : {}),
-          ...(this.#options.disabledMcpServers!.length > 0 ? { deniedMcpServers: this.#options.disabledMcpServers!.map((name) => ({ serverName: name })) } : {}),
-          // Merged in last, no other option replaces it.
-          ...(this.#options.permissionPrompts !== undefined ? { disableAllHooks: false } : {}),
-        });
+        const settings = claudeLaunchSettings({ ...pluginLaunchSettings(this.#plugins), deniedMcpServers: this.#options.disabledMcpServers!.map((name) => ({ serverName: name })) });
         writeFileSync(settingsPath, JSON.stringify(settings), { mode: 0o600, flag: 'wx' });
-        this.#approvalFiles.push(settingsPath);
+        this.#settingsPath = settingsPath;
       }
-      if (this.#options.permissionPrompts !== undefined) {
-        const directory = this.#approvalDirectory!;
-        const socket = process.platform === 'win32' ? `\\\\.\\pipe\\prism-acp-${randomBytes(12).toString('hex')}` : join(directory, 'approve.sock');
-        const ask = this.#events.onRequestPermission;
-        this.#approvals = new ApprovalServer(socket, async (input) => {
-          if (!ask || this.#approvalVersion === null || this.#approvalFailure !== null || this.#approvalStopped) return { outcome: 'cancelled' as const };
-          const outcome = await ask(permissionRequestFor(input));
-          return this.#approvalFailure === null && !this.#approvalStopped ? outcome : { outcome: 'cancelled' as const };
+      const prompts = this.#options.permissionPrompts;
+      if (prompts !== undefined) {
+        this.#approvals = new ClaudeApprovals({
+          tools: prompts.tools,
+          ...(prompts.timeoutSeconds === undefined ? {} : { timeoutSeconds: prompts.timeoutSeconds }),
+          send: (frame) => {
+            const stdin = this.#io?.stdin;
+            if (stdin === null || stdin === undefined || stdin.destroyed || stdin.writableEnded) return;
+            stdin.write(encodeLine(frame));
+          },
+          ask: this.#events.onRequestPermission,
+          strict: () => this.shellLines === 'block',
+          ready: () => this.#approvalReady && this.#approvalInitVersion !== null && this.#approvalFailure === null && !this.#approvalStopped,
+          confirm: () => this.#policyListed(),
+          fault: (reason) => this.#refuseApprovals(reason),
         });
-        const channel = this.#approvals.listen();
-        // The token travels in the environment, never in argv.
-        env.PRISM_ACP_APPROVAL_SOCKET = channel.socket;
-        env.PRISM_ACP_APPROVAL_TOKEN = channel.token;
       }
       // Under a supervisor that owns the whole process tree, and never through a shell (see process-tree.ts).
       this.#provider = launchProvider(this.#options.binary ?? 'claude', [
         ...(this.#options.binaryArgs ?? []),
-        ...claudeArgs(this.#options, this.#mcpConfigPath ?? undefined, settingsPath),
+        ...claudeArgs(this.#options, this.#mcpConfigPath ?? undefined, settingsPath, this.#plugins ?? undefined, this.shellLines),
       ], {
         ...this.#options.processTree,
         cwd: this.#options.cwd,
@@ -816,15 +917,17 @@ export class ClaudeDriver {
       child = this.#provider.child;
     } catch (cause) {
       this.#removeMcpConfig();
-      this.#removeApprovals();
+      this.#endApprovals();
       // Its message names no path, and says why the CLI could not be run.
       if (cause instanceof ProcessTreeError) throw cause;
       // A filesystem/spawn error can contain a sensitive path. Keep the report structural.
       throw new Error('failed to prepare Claude MCP configuration or spawn CLI');
     }
     this.#child = child;
+    this.#lines?.launch();
     const io = this.#provider!.io ?? child;
     this.#io = io;
+    io.stdin?.on('error', () => this.#inputFailed());
 
     io.stdout?.on('data', (chunk: Buffer) => this.#onStdout(chunk));
     io.stderr?.setEncoding('utf8');
@@ -832,20 +935,28 @@ export class ClaudeDriver {
 
     child.on('error', (cause: Error) => {
       this.#removeMcpConfig();
-      this.#removeApprovals();
+      this.#endApprovals();
       // A spawn failure (ENOENT for a missing binary) arrives here and nowhere
       // else. Reported as a protocol error so a caller cannot mistake "the CLI
       // is not installed" for "the agent said nothing".
-      this.#events.onProtocolError?.(`failed to spawn: ${cause.message}`);
+      const reason = `failed to spawn: ${cause.message}`;
+      if (!neverStarted(cause)) { this.#events.onProtocolError?.(reason); return; }
+      if (this.#initializing() && this.#approvalFailure === null) { this.#refuseApprovals(reason, undefined, SPAWN_FAILED); return; }
+      this.#spawnFailed = true;
+      this.#events.onProtocolError?.(reason, { recoverable: false, startFailure: SPAWN_FAILED });
     });
 
     this.#currentModelId = this.#options.model ?? null;
-    this.#models = this.#control({ subtype: 'initialize' }).then((response) => {
+    const prompts = this.#options.permissionPrompts;
+    this.#models = this.#control({
+      subtype: 'initialize',
+      ...(prompts === undefined ? {} : { hooks: approvalHooks(prompts.tools, prompts.timeoutSeconds) }),
+    }).then(async (response) => {
       // The control_response's `response` is the envelope ({ subtype, request_id, response }); the models are inside.
       if (this.#options.nativeTools === 'none' && (this.#approvalFailure !== null || this.#approvalStopped)) throw new ModelListError('restricted Claude initialization has stopped');
       if (response.subtype !== 'success') throw new ModelListError('the Claude CLI refused the initialize request');
       if (this.#options.nativeTools === 'none' && (!isObject(response.response) || response.response.claude_code_version !== RESTRICTED_CLAUDE_VERSION)) {
-        throw new ModelListError('Claude app MCP only requires measured CLI version 2.1.311');
+        throw new UnsupportedVersion('Claude app MCP only requires measured CLI version 2.1.311', unsupportedVersion(RESTRICTED_CLAUDE_VERSION, response.response));
       }
       const availableModels = claudeModelsOf(response.response);
       if (this.#options.nativeTools === 'none') {
@@ -857,44 +968,50 @@ export class ClaudeDriver {
       if (this.#options.permissionPrompts !== undefined) {
         const version = approvalCliVersion(isObject(response.response) ? response.response.claude_code_version : undefined);
         if (version === null || (this.#approvalInitVersion !== null && version !== this.#approvalInitVersion)) {
-          this.#refuseApprovals('Claude permission prompts require an initialize version of 2.1.295 or later, consistent with system/init');
+          this.#refuseApprovals('Claude permission prompts require an initialize version of 2.1.310 or later, consistent with system/init', undefined, unsupportedVersion(APPROVAL_CLAUDE_VERSION, response.response));
           throw new ModelListError('unsupported Claude permission-hook version');
         }
         this.#approvalVersion = version;
-        if (!this.#approvalStopped && this.#approvalFailure === null) {
-          for (const line of this.#heldPrompts.splice(0)) this.#writePrompt(line);
-          if (this.#heldEndInput) this.#io?.stdin?.end();
-        }
+        // The settings go by request, because a launch file could not be taken back. No prompt goes out before the CLI
+        // has confirmed them.
+        if (!await this.#policyListed()) throw new ModelListError('the launch policy is not listed');
+        await this.#lines!.start();
+        this.#approvalReady = true;
+        this.#releaseHeld();
       }
-      if (this.#options.nativeTools === 'none' && this.#options.permissionPrompts === undefined && !this.#approvalStopped && this.#approvalFailure === null) {
-        for (const line of this.#heldPrompts.splice(0)) this.#writePrompt(line);
-        if (this.#heldEndInput) this.#io?.stdin?.end();
-      }
+      if (this.#options.nativeTools === 'none' && this.#options.permissionPrompts === undefined) this.#releaseHeld();
       return availableModels;
     }).catch((cause: unknown) => {
-      if (this.#options.nativeTools === 'none' && !this.#approvalStopped) this.#refuseApprovals('Claude app MCP only refused: initialize failed or reported an unsupported version');
-      if (this.#options.permissionPrompts !== undefined) this.#refuseApprovals('Claude permission prompts refused: initialize failed, timed out or reported an unsupported version');
+      if (cause instanceof InitializeTimeout && (this.#options.nativeTools === 'none' || prompts !== undefined)) {
+        this.#refuseApprovals('Claude did not answer initialize in time; no prompt was sent and the session was ended', undefined, startFailure('initialize_timeout'));
+      }
+      if (this.#options.nativeTools === 'none' && !this.#approvalStopped) this.#refuseApprovals('Claude app MCP only refused: initialize failed or reported an unsupported version', undefined, cause instanceof UnsupportedVersion ? cause.failure : startFailure('initialize_failed'));
+      if (this.#options.permissionPrompts !== undefined) this.#refuseApprovals('Claude permission prompts refused: initialize failed', undefined, startFailure('initialize_failed'));
       throw cause;
     });
     // Nobody may ask for the models; a refusal or an early exit must not become an unhandled rejection.
     this.#models.catch(() => {});
 
+    // Every open turn ends before onExit, and a listener that throws keeps neither the other turns nor onExit back.
     const onClose = (code: number | null, signal: NodeJS.Signals | null) => {
-      if (this.#options.nativeTools === 'none' && !this.#restrictedInitialized && !this.#approvalStopped) this.#refuseApprovals('Claude exited before restricted initialization completed');
-      if (this.#options.permissionPrompts !== undefined && this.#approvalVersion === null) this.#refuseApprovals('Claude exited before permission-hook initialization completed');
+      const thrown: unknown[] = [];
+      const step = (run: () => void) => { try { run(); } catch (cause) { thrown.push(cause); } };
+      if (this.#options.nativeTools === 'none' && !this.#restrictedInitialized && !this.#approvalStopped) step(() => this.#refuseApprovals('Claude exited before restricted initialization completed', undefined, startFailure('initialize_failed')));
+      if (this.#options.permissionPrompts !== undefined && !this.#approvalReady) step(() => this.#refuseApprovals('Claude exited before permission-hook initialization completed', undefined, startFailure('initialize_failed')));
       this.#approvalStopped = true;
       for (const waiter of this.#controlWaiters.values()) waiter.reject(new ModelListError('the Claude CLI exited before answering'));
       this.#controlWaiters.clear();
-      this.#removeMcpConfig();
-      this.#removeApprovals();
+      step(() => this.#removeMcpConfig());
+      step(() => this.#endApprovals());
       // Flush first: a frame can be complete without its trailing newline, and
       // the LAST frame of a turn is the `result` that carries the outcome.
-      this.#emit(this.#noteFrames(this.#framer.end()));
+      step(() => this.#emit(this.#noteFrames(this.#framer.end())));
       this.#clearInterrupt();
-      for (const [id, turn] of this.#turns) if (turn.outcome === null) this.#settleTurn(id, { stopReason: null, isError: true, raw: 'Claude exited before prompt completion' });
-      this.#flushOutcomes();
-      if (this.#stderrRedactor !== null) this.#releaseStderr(this.#stderrRedactor.end());
-      this.#events.onExit?.(code, signal);
+      for (const [id, turn] of this.#turns) if (turn.outcome === null) this.#settleTurn(id, { stopReason: null, isError: true, raw: 'Claude exited before prompt completion', ...(this.#spawnFailed ? { startFailure: SPAWN_FAILED } : {}) });
+      while (this.#pendingOutcomes.length > 0 && !this.#flushingOutcomes) step(() => this.#flushOutcomes());
+      if (this.#stderrRedactor !== null) step(() => this.#releaseStderr(this.#stderrRedactor!.end()));
+      step(() => this.#events.onExit?.(code, signal));
+      if (thrown.length > 0) throw thrown[0];
     };
     if (this.#provider!.closed !== undefined) void this.#provider!.closed.then(() => onClose(child.exitCode, child.signalCode));
     else child.on('close', onClose);
@@ -910,15 +1027,16 @@ export class ClaudeDriver {
     const line = encodeLine({ ...promptMessage(content), uuid: id });
     const stdin = this.#io?.stdin;
     if (this.#cancelFailure) throw new ClaudeCancelStateError(this.#stopVerdict);
+    if (this.#pluginProblem !== null) throw new PluginGuardError(this.#pluginProblem.code, this.#approvalFailure!, this.#pluginProblem);
     if (this.#approvalFailure !== null) throw new Error(this.#approvalFailure);
     if (this.#options.nativeTools === 'none' && this.#approvalStopped) throw new Error('restricted Claude session has stopped');
-    const initializing = (this.#options.permissionPrompts !== undefined && this.#approvalVersion === null) || (this.#options.nativeTools === 'none' && !this.#restrictedInitialized);
+    const initializing = this.#initializing();
     if (initializing && this.#approvalStopped) throw new Error('Claude permission-hook initialization has stopped');
     if (stdin === null || stdin === undefined || stdin.destroyed || stdin.writableEnded || this.#child?.exitCode !== null) {
       throw new Error('driver is not started, or its stdin has closed');
     }
-    if (initializing) {
-      if (this.#options.nativeTools === 'none' && this.#heldPrompts.length >= 1) throw new Error('restricted Claude startup accepts only one pending prompt');
+    if (initializing || this.#lines?.wanted === 'block') {
+      if (initializing && this.#options.nativeTools === 'none' && this.#heldPrompts.length >= 1) throw new Error('restricted Claude startup accepts only one pending prompt');
       this.#heldPrompts.push(line);
     }
     this.#turns.set(id, { outcome: null, started: false, lifecycleCancelled: false });
@@ -926,9 +1044,112 @@ export class ClaudeDriver {
     if (!this.#heldPrompts.includes(line)) {
       try { this.#writePrompt(line); }
       catch (cause) { this.#turns.delete(id); this.#writtenTurns.delete(id); this.#turnsInFlight -= 1; throw cause; }
-    }
+    } else if (!initializing) this.#releaseHeld();
     return id;
   }
+
+  /** Send what waited for the initialization, for a change to 'block' or, with 'block', for the check before a prompt. */
+  #releaseHeld(): void {
+    if (this.#checkingPrompts || (!this.#approvalReady && this.#approvals !== null)) return;
+    if (this.#over || this.#lines?.holding) return;
+    if (this.#lines?.wanted === 'block' && this.#heldPrompts.length > 0) { void this.#checkHeld(); return; }
+    for (const line of this.#heldPrompts.splice(0)) this.#writePrompt(line);
+    if (this.#heldEndInput) this.#io?.stdin?.end();
+  }
+
+  /** A prompt goes out only after a check that was asked for once the prompt was there. */
+  async #checkHeld(): Promise<void> {
+    this.#checkingPrompts = true;
+    const lines = [...this.#heldPrompts];
+    const held = await this.#policyListed();
+    this.#checkingPrompts = false;
+    if (!held || this.#over) return;
+    // A change of shellLines in the meantime has a check of its own.
+    if (!this.#lines!.holding) for (const line of lines) {
+      const at = this.#heldPrompts.indexOf(line);
+      if (at >= 0) { this.#heldPrompts.splice(at, 1); this.#writePrompt(line); }
+    }
+    this.#releaseHeld();
+  }
+
+  /** Whether shell lines in skills and command files may run now. Only meaningful with `permissionPrompts`. */
+  get shellLines(): ShellLines {
+    return this.#lines?.setting ?? 'block';
+  }
+
+  /**
+   * Change `permissionPrompts.shellLines` on the running session. Resolves only after the CLI confirmed it. For tool
+   * calls the change holds from the next call on, for a typed `/name` from the next prompt on. Settles within 30
+   * seconds; a failure is a {@link ShellLinesError}. When several changes are asked for, the last one counts and the
+   * others are rejected. Before {@link start} it changes the launch setting.
+   *
+   * To 'block': new calls are strict at once and prompts wait for the confirmation. If the CLI refuses, the session
+   * ends. To 'run': a call that was asked about under 'block' keeps that setting, so the change waits a moment for it to
+   * be decided and fails when it is not. If the CLI refuses, the session stays in 'block'. Either way, no answer in time
+   * ends the session, because it is then not known which setting holds. In a session that goes on without the launch
+   * policy (`plugins.continueWithoutPolicy`) every change is refused with `shell_lines_unavailable`, and so is a change to
+   * 'run' in a session launched with 'block'.
+   */
+  setShellLines(shellLines: ShellLines): Promise<void> {
+    if (shellLines !== 'run' && shellLines !== 'block') return Promise.reject(new Error("shellLines must be 'run' or 'block'"));
+    if (this.#lines === null) return Promise.reject(new ShellLinesError('shell_lines_unavailable', 'shellLines needs permissionPrompts'));
+    return this.#lines.request(shellLines);
+  }
+
+  /** Send the approval settings and wait for the CLI's confirmation. */
+  async #sendSettings(shellLines: ShellLines, timeoutMs: number): Promise<void> {
+    const response = await this.#control(approvalSettingsRequest(this.#options.permissionPrompts!.tools, shellLines), timeoutMs);
+    if (response.subtype !== 'success') throw new ShellLinesError('shell_lines_refused', 'the Claude CLI refused the approval settings');
+    if (shellLines === 'block' && !await this.#shellLinesHeld()) throw new ShellLinesError('shell_lines_unavailable', 'shell lines cannot be blocked in this session');
+  }
+
+  /**
+   * Whether the two settings behind 'block' are the effective ones; a managed setting can outrank them. If they are not,
+   * or the CLI does not say, the session ends. Of the answer only two yes/no values are kept, see {@link settingsTaken}.
+   */
+  async #shellLinesHeld(): Promise<boolean> {
+    let held = false;
+    try {
+      const { subtype, response } = await this.#control({ subtype: 'get_settings' }, POLICY_ANSWER_MS);
+      held = subtype === 'success' && isObject(response) && response.blocked === true && response.asks === true;
+    } catch { /* no answer shows nothing */ }
+    if (!held && !this.#over) this.#refuseApprovals('Claude does not confirm that shell lines of skills are blocked; the session was ended', { code: 'skill_shell_not_blocked' });
+    return held && !this.#over;
+  }
+
+  /**
+   * Whether the CLI lists the launch policy's rule: at the start, at every system/init and before each yes is passed on.
+   * If it does not, the session ends, unless the host chose `continueWithoutPolicy` and it was so from the start. The CLI
+   * announces no change of its policies, so one that comes in between is seen at the next of these points.
+   */
+  async #policyListed(): Promise<boolean> {
+    let state: ReturnType<typeof policyState> = 'unusable';
+    try {
+      const response = await this.#control({ subtype: 'list_permission_rules' }, POLICY_ANSWER_MS);
+      if (response.subtype === 'success') state = policyState(response.response, this.#plugins!);
+    } catch { /* no answer shows nothing */ }
+    if (this.#over) return false;
+    if (this.#policy !== null) {
+      if (state === 'listed' || (state === 'other' && this.#policy === 'other')) return this.shellLines !== 'block' || await this.#shellLinesHeld();
+      this.#refuseApprovals('Claude does not list the launch policy any more; the session was ended', { code: 'plugin_guard_not_effective', reason: 'policy_displaced' });
+      return false;
+    }
+    if (state === 'listed') { this.#policy = state; return true; }
+    const problem: PluginProblem = { code: 'plugin_guard_not_effective', reason: 'our_policy_not_in_force', unprotected: ['marketplace_list', 'dev_mods_block',
+      ...(this.#lines!.wanted === 'run' ? ['skill_shell_block' as const] : [])] };
+    if (state === 'unusable' || !this.#plugins!.continueWithoutPolicy) {
+      this.#refuseApprovals('Claude does not list the launch policy; the session was ended', problem);
+      return false;
+    }
+    this.#policy = state;
+    this.#lines!.freeze();
+    this.#events.onProtocolError?.('Claude does not list the launch policy; the session goes on without it, as the host chose', { recoverable: true, pluginGuard: problem });
+    // The host may have ended the session from that report.
+    return !this.#over;
+  }
+
+  /** The session has ended or is being ended: a check that gets no answer then says nothing. */
+  get #over(): boolean { return this.#approvalFailure !== null || this.#approvalStopped || this.#stopPromise !== null; }
 
   #writePrompt(line: string): void {
     const { uuid } = JSON.parse(line) as { uuid: string };
@@ -963,11 +1184,14 @@ export class ClaudeDriver {
    * The host must start a new driver. Valid receipts keep the CLI alive; idle cancel sends nothing.
    */
   cancel(): Promise<void> {
+    // An open question ends with its turn: a later yes finds nothing.
+    this.#approvals?.drop();
     if (this.#heldPrompts.length > 0) {
       const held = this.#heldPrompts.splice(0);
       for (const line of held) this.#settleTurn((JSON.parse(line) as { uuid: string }).uuid, { stopReason: 'cancelled', isError: false, raw: 'cancelled before permission-hook initialization' });
       this.#flushOutcomes();
-      return Promise.resolve();
+      // Prompts can also wait while a turn runs; that turn is still to be interrupted.
+      if (this.#writtenTurns.size === 0) return Promise.resolve();
     }
     const stdin = this.#io?.stdin;
     if (this.#turnsInFlight === 0 || stdin === null || stdin === undefined || stdin.destroyed) {
@@ -1097,11 +1321,12 @@ export class ClaudeDriver {
     const stdin = this.#io?.stdin;
     if (stdin === null || stdin === undefined || stdin.destroyed) return Promise.reject(new Error('driver is not started, or its stdin has closed'));
     this.#controlSequence += 1;
-    const id = `prism-acp-control-${this.#controlSequence}`;
+    const id = `${request.subtype === 'get_settings' ? SETTINGS_ID : 'prism-acp-control-'}${this.#controlSequence}`;
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         this.#controlWaiters.delete(id);
-        reject(new ModelListError(`the Claude CLI did not answer ${String(request.subtype)} within ${timeoutMs} ms`));
+        const message = `the Claude CLI did not answer ${String(request.subtype)} within ${timeoutMs} ms`;
+        reject(request.subtype === 'initialize' ? new InitializeTimeout(message) : new ModelListError(message));
       }, timeoutMs);
       timer.unref();
       this.#controlWaiters.set(id, {
@@ -1114,7 +1339,7 @@ export class ClaudeDriver {
 
   /** Close stdin, which tells the CLI no more turns are coming. */
   endInput(): void {
-    if (((this.#options.permissionPrompts !== undefined && this.#approvalVersion === null) || (this.#options.nativeTools === 'none' && !this.#restrictedInitialized)) && !this.#approvalStopped) {
+    if (((this.#options.permissionPrompts !== undefined && !this.#approvalReady) || this.#lines?.holding || this.#heldPrompts.length > 0 || (this.#options.nativeTools === 'none' && !this.#restrictedInitialized)) && !this.#approvalStopped) {
       this.#heldEndInput = true;
       return;
     }
@@ -1124,23 +1349,27 @@ export class ClaudeDriver {
   /** End the CLI and every process it started, now. */
   kill(signal: NodeJS.Signals = 'SIGTERM'): void {
     this.#clearInterrupt();
+    this.#endQuestions();
     this.#approvalStopped = true;
     this.#heldPrompts = [];
     this.#provider?.kill(signal);
   }
 
   /**
-   * End the CLI and its whole process tree, and say whether anything is left: close stdin, give the CLI `graceMs` to
-   * exit on its own, terminate the tree, and resolve once the tree is empty (or the wait gave up -- see the verdict).
+   * End the CLI and its whole process tree, and say whether anything of it is left: close stdin, give the CLI
+   * `graceMs` (default 5000) to exit on its own, terminate the tree, and resolve once the tree is empty (or the wait
+   * gave up, see the verdict). Commands of the agent keep running during `graceMs`; with 0 the tree ends at once. A
+   * cancelled turn is not a stop: what it left in the background runs until the session is stopped.
    */
   stop(options?: StopOptions): Promise<StopVerdict> {
     if (this.#stopPromise !== null) return this.#stopPromise;
     this.#clearInterrupt();
+    this.#endQuestions();
     this.#approvalStopped = true;
     this.#heldPrompts = [];
     const provider = this.#provider;
     const stopping = provider === null
-      ? Promise.resolve<StopVerdict>({ graceful: true, empty: true, survivors: 0, verified: true })
+      ? Promise.resolve(nothingStartedVerdict())
       : provider.stop(options);
     this.#stopPromise = stopping.then(verdict => {
       const snapshot = stopVerdictSnapshot(verdict);
@@ -1161,36 +1390,53 @@ export class ClaudeDriver {
     return this.#stderr;
   }
 
-  #refuseApprovals(reason: string): void {
+  /** Prompts are still held: the session is not set up. */
+  #initializing(): boolean {
+    return (this.#options.permissionPrompts !== undefined && !this.#approvalReady) || (this.#options.nativeTools === 'none' && !this.#restrictedInitialized);
+  }
+
+  #refuseApprovals(reason: string, pluginGuard?: PluginProblem, startFailure?: StartFailure): void {
     if (this.#approvalFailure !== null) return;
     this.#approvalFailure = reason;
+    this.#pluginProblem = pluginGuard ?? null;
     this.#approvalStopped = true;
     this.#heldPrompts = [];
     this.#clearInterrupt();
+    this.#endQuestions();
     // A later approval failure must not discard already settled queued cancellations waiting behind the active turn.
-    for (const [id, turn] of this.#turns) if (turn.outcome === null) this.#settleTurn(id, { stopReason: 'refusal', isError: true, raw: reason });
-    try { this.#events.onProtocolError?.(reason); }
+    for (const [id, turn] of this.#turns) if (turn.outcome === null) this.#settleTurn(id, { stopReason: 'refusal', isError: true, raw: reason, ...(pluginGuard === undefined ? {} : { pluginGuard: { ...pluginGuard, ...(this.#toolCallSeen ? {} : { noToolRan: true as const }) } }), ...(startFailure === undefined ? {} : { startFailure }) });
+    try { this.#events.onProtocolError?.(reason, ...(pluginGuard === undefined && startFailure === undefined ? [] : [{ recoverable: false, ...(pluginGuard === undefined ? {} : { pluginGuard }), ...(startFailure === undefined ? {} : { startFailure }) }])); }
     finally { void this.#provider?.stop({ graceMs: 0 }); }
     this.#flushOutcomes();
   }
 
-  /** The permission-prompt channel closed and its private files removed (issue #1). */
-  #removeApprovals(): void {
+  /** Nothing is approved any further, and a pending change of shellLines is refused. */
+  #endQuestions(): void {
     this.#approvals?.close();
-    this.#approvals = null;
-    const files = this.#approvalFiles;
-    const directory = this.#approvalDirectory;
-    this.#approvalFiles = [];
-    this.#approvalDirectory = null;
-    for (const file of files) {
-      try { unlinkSync(file); } catch (cause) {
-        if ((cause as NodeJS.ErrnoException).code !== 'ENOENT') this.#events.onProtocolError?.('failed to remove a temporary Claude permission-prompt file', { recoverable: true });
-      }
-    }
-    if (directory !== null) {
-      // The posix socket file lives here too; the server's close() removes it.
-      try { rmdirSync(directory); } catch (cause) {
-        if ((cause as NodeJS.ErrnoException).code !== 'ENOENT') this.#events.onProtocolError?.('failed to remove the temporary Claude permission-prompt directory', { recoverable: true });
+    this.#lines?.end();
+  }
+
+  /** The CLI does not read its input any more: it died or closed the stream. The session ends as after an exit. */
+  #inputFailed(): void {
+    this.#endQuestions();
+    if (this.#approvalStopped || this.#stopPromise !== null) return;
+    this.#approvalStopped = true;
+    try { this.#events.onProtocolError?.('the Claude CLI closed its input; the session ends', { recoverable: false }); }
+    finally { void this.#provider?.stop({ graceMs: 0 }); }
+  }
+
+  /** No question stays open, and the private launch settings file goes away. */
+  #endApprovals(): void {
+    this.#endQuestions();
+    const file = this.#settingsPath;
+    const directory = this.#settingsDirectory;
+    this.#settingsPath = null;
+    this.#settingsDirectory = null;
+    for (const [path, remove] of [[file, unlinkSync], [directory, rmdirSync]] as const) {
+      if (path === null) continue;
+      try { remove(path); }
+      catch (cause) {
+        if ((cause as NodeJS.ErrnoException).code !== 'ENOENT') this.#events.onProtocolError?.('failed to remove the temporary Claude launch settings', { recoverable: true });
       }
     }
   }
@@ -1218,7 +1464,7 @@ export class ClaudeDriver {
   /** Record when the CLI last wrote a frame that parsed (G-314), before any is handled, so a listener already sees it. */
   #noteFrames(frames: ReturnType<NdjsonFramer['push']>): ReturnType<NdjsonFramer['push']> {
     if (frames.some((frame) => frame.ok)) this.#lastFrameAt = Date.now();
-    return frames;
+    return this.#approvals === null ? frames : frames.map(settingsTaken);
   }
 
   #emit(frames: ReturnType<NdjsonFramer['push']>): void {
@@ -1260,7 +1506,13 @@ export class ClaudeDriver {
           this.#refuseApprovals('Claude system/init omitted or changed the validated permission-hook version');
           continue;
         }
+        const problem = pluginProblem(frame.value, this.#plugins!);
+        if (problem !== null) {
+          this.#refuseApprovals(problem.message, (({ message: _message, ...rest }) => rest)(problem));
+          continue;
+        }
         this.#approvalInitVersion = version;
+        if (this.#policy !== null) void this.#policyListed();
       }
 
       const cliSessionId = cliSessionIdOf(frame.value);
@@ -1278,6 +1530,12 @@ export class ClaudeDriver {
       if (isObject(frame.value) && frame.value.type === 'system' && frame.value.subtype === 'init') {
         this.#mcpReports = claudeMcpServers(frame.value) ?? this.#mcpReports;
       }
+      if (this.#approvals !== null && isObject(frame.value)) {
+        if (frame.value.type === 'result') this.#toolCallSeen = false;
+        else if (showsToolCall(frame.value)) this.#toolCallSeen = true;
+      }
+      // Questions about calls, and the start and end of other hooks, are this driver's business only.
+      if (this.#approvals !== null && isObject(frame.value) && this.#approvals.handle(frame.value)) continue;
       // Internal lifecycle metadata must never reach the mapper's content-retaining unknown-frame path.
       if (isObject(frame.value) && frame.value.type === 'command_lifecycle') {
         if (typeof frame.value.command_uuid === 'string') {
@@ -1353,13 +1611,21 @@ export class ClaudeDriver {
     const { updates, problems } = updatesFromFrames(acceptedFrames, this.#mapper);
     // A frame that could not be read is ONE lost frame; the stream after it is mapped as normal.
     for (const problem of problems) this.#events.onProtocolError?.(problem, { recoverable: true });
-    for (const update of updates) this.#events.onUpdate?.(update);
+    for (const update of updates) this.#events.onUpdate?.(this.#approvals === null ? update : this.#markTooLong(update));
 
     // Fired AFTER the updates, so a caller resolving a turn on this signal has
     // already received everything the turn produced -- including the
     // usage_update that the same `result` frame generates. Firing first would
     // resolve session/prompt before its own usage arrived.
     this.#flushOutcomes();
+  }
+
+  #markTooLong(update: AcpUpdate): AcpUpdate {
+    const value = update as unknown as Record<string, unknown>;
+    if (value.sessionUpdate !== 'tool_call_update' || value.status !== 'failed' || typeof value.toolCallId !== 'string') return update;
+    const tooLong = this.#approvals?.takeTooLong(value.toolCallId);
+    if (tooLong === undefined) return update;
+    return { ...value, _meta: { ...(isObject(value._meta) ? value._meta : {}), [META_INPUT_TOO_LONG]: tooLong } } as unknown as AcpUpdate;
   }
 
   /**

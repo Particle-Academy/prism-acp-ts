@@ -1,5 +1,5 @@
 import type { ProcessTree, ProcessTreeOptions, StopOptions, StopVerdict } from '../process-tree.js';
-import { observeStopVerdict, stopVerdictSnapshot } from '../stop-verdict.js';
+import { nothingStartedVerdict, observeStopVerdict, stopVerdictSnapshot, unknownStopVerdict } from '../stop-verdict.js';
 import { codexModelsOf, type AvailableModel, type SessionModelState } from '../models.js';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -687,8 +687,8 @@ export class CodexDriver implements AgentDriver {
   }
 
   /**
-   * End app-server and its whole process tree, and say whether anything is left (see {@link StopVerdict}). A transport
-   * that cannot report is closed, and the verdict says nothing was verified.
+   * End app-server and its whole process tree, and say whether anything of it is left (see {@link StopVerdict}). A transport
+   * that cannot report is closed, and the verdict says that nothing was observed.
    */
   stop(options?: StopOptions): Promise<StopVerdict> {
     if (this.#stopPromise !== null) return this.#stopPromise;
@@ -696,8 +696,8 @@ export class CodexDriver implements AgentDriver {
     const verdict = transport?.stop !== undefined
       ? transport.stop(options)
       : Promise.resolve<StopVerdict>(transport === null
-        ? { graceful: true, empty: true, survivors: 0, verified: true }
-        : { graceful: false, empty: false, survivors: null, verified: false });
+        ? nothingStartedVerdict()
+        : unknownStopVerdict());
     this.#shutdown('SIGTERM', transport?.stop === undefined);
     this.#stopPromise = verdict.then(native => {
       const snapshot = stopVerdictSnapshot(native);

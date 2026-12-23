@@ -102,7 +102,7 @@ export async function probeRestrictedClaude(binary) {
         if (scenario === 'mcp-cancel') { await bounded(called, 10000, 'owned tool call deadline'); await driver.cancel(); }
         outcome = await bounded(completed, 20000, 'owned turn deadline');
       }
-      finally { stop = await driver.stop({ graceMs: 0 }); assert.deepEqual({ verified: stop.verified, empty: stop.empty, survivors: stop.survivors }, { verified: true, empty: true, survivors: 0 }); }
+      finally { stop = await driver.stop({ graceMs: 0 }); assert.deepEqual({ treeVerified: stop.treeVerified, treeEmpty: stop.treeEmpty, treeSurvivors: stop.treeSurvivors }, { treeVerified: true, treeEmpty: true, treeSurvivors: 0 }); }
       const ownRequests = requests.slice(requestAt), ownMcp = mcpRequests.slice(mcpAt);
       const catalog = ownRequests[0]?.tools?.map(tool => tool.name) ?? [];
       const toolResults = ownRequests.flatMap(row => row.messages.flatMap(message => Array.isArray(message.content) ? message.content.filter(content => content.type === 'tool_result') : []));

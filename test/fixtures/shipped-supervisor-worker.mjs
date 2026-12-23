@@ -39,7 +39,7 @@ try {
     const deadline = Date.now() + 5000;
     while (!output.includes('OWN_READY\n')) { if (Date.now() > deadline) throw Error('native provider never became ready'); await new Promise(resolve => setTimeout(resolve, 5)); }
     const stop = await provider.stop({ graceMs: 0 });
-    if (!stop.verified || !stop.empty || stop.survivors !== 0) throw Error('native provider tree was not verified empty');
+    if (!stop.treeVerified || !stop.treeEmpty || stop.treeSurvivors !== 0) throw Error('native provider tree was not verified empty');
     stops.push(stop);
   }
   const allow = childProcess.spawnSync(adapter, ['approval', process.execPath, '-e', "process.stdout.write(JSON.stringify({hookSpecificOutput:{hookEventName:'PreToolUse',permissionDecision:'allow'}}));process.exit(42)", 'node'], { input: '{}', encoding: 'utf8', timeout: 5000, windowsHide: true });

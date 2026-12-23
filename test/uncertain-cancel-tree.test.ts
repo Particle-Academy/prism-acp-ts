@@ -6,10 +6,11 @@ import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { ClaudeDriver, ClaudeCancelStateError } from '../src/claude/driver.js';
 import { CodexDriver } from '../src/codex/driver.js';
+import { untrackedClasses } from '../src/stop-verdict.js';
 import type { StopVerdict } from '../src/index.js';
 
 const fixture = fileURLToPath(new URL('./fixtures/uncertain-cancel-cli.mjs', import.meta.url));
-const unknownVerdict: StopVerdict = { graceful: false, empty: false, survivors: null, verified: false };
+const unknownVerdict: StopVerdict = { graceful: false, treeEmpty: false, treeSurvivors: null, treeVerified: false, mayHaveUntrackedSurvivors: true, untrackedClasses: untrackedClasses() };
 type Identity = { pid: number; start: string | null; state: string };
 const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 async function until(ready: () => boolean, ms = 15_000): Promise<void> {
@@ -105,7 +106,7 @@ describe.skipIf(!['win32', 'linux'].includes(process.platform))('uncertain cance
       const after = snapshot(before.map(row => row.pid));
       expect(live(before, after)).toEqual([]);
       console.log(JSON.stringify({ family: 'claude', mode, platform: process.platform, before, after, verdict: result }));
-      expect(result).toMatchObject({ empty: true, survivors: 0, verified: true });
+      expect(result).toMatchObject({ treeEmpty: true, treeSurvivors: 0, treeVerified: true });
       expect(verdicts).toEqual([result]);
       expect((atFinalObservation as ClaudeCancelStateError).stopVerdict).toEqual(result);
       expect(early).toBeInstanceOf(ClaudeCancelStateError);
@@ -147,12 +148,12 @@ describe.skipIf(!['win32', 'linux'].includes(process.platform))('uncertain cance
       expect(live(before, after)).toEqual([]);
       console.log(JSON.stringify({ family: 'codex', mode, platform: process.platform, before, after, verdict: result }));
       expect(verdicts).toEqual([result]);
-      expect(result.empty).toBe(true);
+      expect(result.treeEmpty).toBe(true);
       // Native root-exit reporting races with explicit stop: preserve whichever
       // facts the supervisor actually reports. A separate custom-transport control
-      // below fixes the empty:true/verified:false case and forbids promoting it.
-      if (result.verified) expect(result.survivors).toBe(0);
-      else expect(result.survivors).toBeNull();
+      // below fixes the treeEmpty:true/treeVerified:false case and forbids promoting it.
+      if (result.treeVerified) expect(result.treeSurvivors).toBe(0);
+      else expect(result.treeSurvivors).toBeNull();
       expect(await driver.stop()).toEqual(result); expect(verdicts).toHaveLength(1);
     } finally { await cleanup(driver, before, directory); }
   }, 45_000);

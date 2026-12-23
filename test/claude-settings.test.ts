@@ -83,7 +83,7 @@ describe('Claude options on supervised startup and resume', () => {
         await first.modelState();
         expect(flagValue((JSON.parse(readFileSync(firstMarker, 'utf8')) as { args: string[] }).args, '--setting-sources')).toBe('user');
       } finally {
-        expect(await first.stop({ graceMs: 0 })).toMatchObject({ verified: true, empty: true, survivors: 0 });
+        expect(await first.stop({ graceMs: 0 })).toMatchObject({ treeVerified: true, treeEmpty: true, treeSurvivors: 0 });
       }
     }
     const driver = new ClaudeDriver({ cwd: root, binary: process.execPath, binaryArgs: [fixture, marker],
@@ -101,7 +101,7 @@ describe('Claude options on supervised startup and resume', () => {
       expect(args).toContain('--strict-mcp-config');
       expect(flagValue(args, '--resume')).toBe(resumeSessionId);
     } finally {
-      expect(await driver.stop({ graceMs: 0 })).toMatchObject({ verified: true, empty: true, survivors: 0 });
+      expect(await driver.stop({ graceMs: 0 })).toMatchObject({ treeVerified: true, treeEmpty: true, treeSurvivors: 0 });
     }
   }, 20_000);
 });

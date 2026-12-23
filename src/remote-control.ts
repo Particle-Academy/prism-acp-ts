@@ -23,8 +23,8 @@ export function claudeLaunchSettings<T extends Record<string, unknown>>(settings
 }
 
 /** The inline `--settings` value for a launch that has no settings file of its own. */
-export function claudeForcedSettingsJson(): string {
-  return JSON.stringify(CLAUDE_FORCED_SETTINGS);
+export function claudeForcedSettingsJson(settings: Record<string, unknown> = {}): string {
+  return JSON.stringify(claudeLaunchSettings(settings));
 }
 
 /**

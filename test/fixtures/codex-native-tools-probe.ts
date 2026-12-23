@@ -172,7 +172,7 @@ export async function openCodexToolProbe(options: ProbeOptions) {
     try {
       if (driver) {
         const stop = await driver.stop({ graceMs: 500 });
-        assert(stop.verified && stop.empty && stop.survivors === 0, 'Native process tree must be verified empty');
+        assert(stop.treeVerified && stop.treeEmpty && stop.treeSurvivors === 0, 'Native process tree must be verified empty');
         console.info(JSON.stringify({ codexToolProbe: true, model: options.model, reportedAgent,
           surface: requests.length ? advertisedTools(requests[0]) : [], featureConfig: effectiveConfig?.features,
           toolConfig: effectiveConfig?.tools, configuredFields: effectiveConfig ? Object.keys(effectiveConfig).filter((key) => effectiveConfig![key] !== null) : [],

@@ -47,6 +47,9 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
     send(delta('READY-' + prompt.text));
     return;
   }
+  if (value.type === 'control_request' && value.request?.subtype === 'apply_flag_settings') { send({ type: 'control_response', response: { subtype: 'success', request_id: value.request_id, response: {} } }); return; }
+  if (value.type === 'control_request' && value.request?.subtype === 'list_permission_rules') { send({ type: 'control_response', response: { subtype: 'success', request_id: value.request_id, response: { state: { rules: [{ behavior: 'deny', source: 'policySettings', rule: JSON.parse(process.argv[process.argv.indexOf('--managed-settings') + 1]).permissions.deny[0] }], managedOnly: false } } } }); return; }
+  if (value.type === 'control_request' && value.request?.subtype === 'get_settings') { send({ type: 'control_response', response: { subtype: 'success', request_id: value.request_id, response: { effective: { disableSkillShellExecution: true, sandbox: { autoAllowBashIfSandboxed: false } } } } }); return; }
   if (value.type !== 'control_request' || value.request?.subtype !== 'interrupt') return;
   state.interrupts.push(value); save();
   if (pending.length === 0) return;

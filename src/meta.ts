@@ -356,6 +356,13 @@ export const META_COMPACTION = metaKey('compaction');
 export const META_LOCAL_COMMAND = metaKey('local_command');
 
 /**
+ * On a failed `tool_call_update`: the call was denied without a question because its input is too long.
+ * `{ code: 'input_too_long', limit, size, max, unit }`: `limit` is `'executed_text'` (a command or script, counted in
+ * characters) or `'whole_input'` (the input as JSON, counted in bytes). Information for the client; it decides nothing.
+ */
+export const META_INPUT_TOO_LONG = metaKey('input_too_long');
+
+/**
  * On a `session/request_permission` RESPONSE: the client's reason for its decision, as a string -- what the agent reads
  * instead of the default text, for a refusal or an allow. ACP's outcome union has no reason field, so over the wire it
  * rides here; a library caller sets `PermissionOutcome.reason` instead. It never changes the decision.

@@ -18,7 +18,7 @@ export function fakeLaunch(command: string, args: readonly string[], options: La
     child,
     started,
     tree,
-    stop: async () => ({ graceful: false, empty: true, survivors: 0, verified: false }),
+    stop: async () => ({ graceful: false, treeEmpty: true, treeSurvivors: 0, treeVerified: false }),
     kill: (signal) => { child.kill(signal); },
   };
 }

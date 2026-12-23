@@ -105,7 +105,7 @@ describe.skipIf(skipReasons.length > 0)(`Codex turn cancel, real child${skipReas
       expect(problems).toEqual([]);
     } finally {
       const stopped = await driver.stop();
-      expect(stopped).toMatchObject({ empty: true, survivors: 0, verified: true });
+      expect(stopped).toMatchObject({ treeEmpty: true, treeSurvivors: 0, treeVerified: true });
       rmSync(cwd, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
     }
   }, 420_000);

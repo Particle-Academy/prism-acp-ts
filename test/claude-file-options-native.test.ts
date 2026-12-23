@@ -12,7 +12,7 @@ describe.runIf(process.env.PRISM_ACP_CLAUDE_FILE_OPTIONS === '1')('native Claude
     const measuredRestriction = /^2\.1\.311(?:\s|$)/.test(proof.cliVersion);
     expect(proof.nativeNoneAppendMeasured).toBe(measuredRestriction);
     expect(proof.scenarios).toHaveLength(measuredRestriction ? 8 : 7);
-    expect(proof.scenarios.every(row => row.stop.verified && row.stop.empty && row.stop.survivors === 0 && row.configRemoved)).toBe(true);
+    expect(proof.scenarios.every(row => row.stop.treeVerified && row.stop.treeEmpty && row.stop.treeSurvivors === 0 && row.configRemoved)).toBe(true);
     expect(proof.pluginNoneRefusals).toHaveLength(2);
     expect(proof.pluginNoneRefusals.every(row => row.refusedBeforeStart)).toBe(true);
   }, 150_000);

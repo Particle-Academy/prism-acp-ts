@@ -149,8 +149,8 @@ async function runCase(label, { token, resume, filters = false, viewImage = fals
     passed.push(label); console.log(`PASS ${label}`); return driver.cliSessionId;
   } finally {
     const verdict = await driver.stop({ graceMs: 0 });
-    assert.equal(verdict.verified, true, 'provider cleanup is observed');
-    assert.equal(verdict.empty, true, 'provider tree is empty'); assert.equal(verdict.survivors, 0);
+    assert.equal(verdict.treeVerified, true, 'provider cleanup is observed');
+    assert.equal(verdict.treeEmpty, true, 'provider tree is empty'); assert.equal(verdict.treeSurvivors, 0);
     active.delete(driver);
   }
 }

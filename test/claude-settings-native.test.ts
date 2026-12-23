@@ -8,7 +8,7 @@ describe.runIf(process.env.PRISM_ACP_CLAUDE_SETTINGS === '1')('native Claude set
     if (!binary) throw new Error('Set PRISM_ACP_CLAUDE_BINARY to the native Claude executable');
     const proof = await probeClaudeSettings(binary, { ClaudeDriver, prepareProcessTree });
     expect(proof.scenarios).toHaveLength(8);
-    expect(proof.scenarios.every(row => row.stop.verified && row.stop.empty && row.stop.survivors === 0)).toBe(true);
+    expect(proof.scenarios.every(row => row.stop.treeVerified && row.stop.treeEmpty && row.stop.treeSurvivors === 0)).toBe(true);
     console.info(JSON.stringify({ nativeSettingsProof: proof }));
   }, 150_000);
 });

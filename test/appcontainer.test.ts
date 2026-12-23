@@ -100,7 +100,7 @@ describe.runIf(process.platform === 'win32' && process.env.PRISM_ACP_APPCONTAINE
     expect(final, JSON.stringify(lines)).toMatchObject({ timedOut: false, workerExit: 0, remainingBeforeCleanup: 0, descendantsVerified: 3 });
     expect(lines.find(line => line.stage === 'native_mcp_reports')?.reports).toEqual([{ name: 'owned', status: 'connected', toolCount: 1 }]);
     expect(lines.find(line => line.stage === 'native_mcp_protocol')?.methods).toEqual(expect.arrayContaining(['initialize', 'tools/list']));
-    expect(lines.find(line => line.stage === 'stop')?.verdict).toMatchObject({ verified: true, empty: true, survivors: 0 });
+    expect(lines.find(line => line.stage === 'stop')?.verdict).toMatchObject({ treeVerified: true, treeEmpty: true, treeSurvivors: 0 });
   }, 30_000);
 
   it('protects generated configuration with only the user and actual container SID, without shell-outs', async () => {
@@ -123,7 +123,7 @@ describe.runIf(process.platform === 'win32' && process.env.PRISM_ACP_APPCONTAINE
     const { lines, final } = await probe('private-temp-' + mode, 10_000);
     expect(final, JSON.stringify(lines)).toMatchObject({ timedOut: false, workerExit: 0, remainingBeforeCleanup: 0 });
     expect(lines.find(line => line.stage === 'private_temp')).toMatchObject({ refused: mode === 'missing', parentExists: mode !== 'missing', providerStarted: mode !== 'missing' });
-    expect(lines.find(line => line.stage === 'stop')?.verdict).toMatchObject({ empty: true, verified: true, survivors: 0 });
+    expect(lines.find(line => line.stage === 'stop')?.verdict).toMatchObject({ treeEmpty: true, treeVerified: true, treeSurvivors: 0 });
   }, 25_000);
 
   it.each(['inherit', 'ignore'])('measures %s stdio without global-pipe creation', async mode => {
@@ -140,7 +140,7 @@ describe.runIf(process.platform === 'win32' && process.env.PRISM_ACP_APPCONTAINE
     expect(lines.find((line) => line.stage === 'launch_returned')).toBeDefined();
     expect(lines.find((line) => line.stage === 'provider_started')?.tree.containment.kind).toBe('job-object');
     expect(lines.find((line) => line.stage === 'stdout')?.text.trim()).toBe(process.version);
-    expect(lines.find((line) => line.stage === 'stop')?.verdict).toMatchObject({ verified: true, empty: true, survivors: 0 });
+    expect(lines.find((line) => line.stage === 'stop')?.verdict).toMatchObject({ treeVerified: true, treeEmpty: true, treeSurvivors: 0 });
   }, 20_000);
 
   it('preserves arbitrary byte I/O and observes stdin backpressure', async () => {
@@ -157,7 +157,7 @@ describe.runIf(process.platform === 'win32' && process.env.PRISM_ACP_APPCONTAINE
     const { lines, final } = await probe('tree');
     expect(final, JSON.stringify(lines)).toMatchObject({ timedOut: false, workerExit: 0, descendantsVerified: 3, remainingBeforeCleanup: 0 });
     expect(lines.find((line) => line.stage === 'survivors')?.pids).toEqual([]);
-    expect(lines.find((line) => line.stage === 'stop')?.verdict).toMatchObject({ empty: true, verified: true, survivors: 0 });
+    expect(lines.find((line) => line.stage === 'stop')?.verdict).toMatchObject({ treeEmpty: true, treeVerified: true, treeSurvivors: 0 });
   }, 20_000);
 
   it('host death empties the job before the outer fixture performs cleanup', async () => {
@@ -170,7 +170,7 @@ describe.runIf(process.platform === 'win32' && process.env.PRISM_ACP_APPCONTAINE
     const { lines, final } = await probe(mode);
     expect(final, JSON.stringify(lines)).toMatchObject({ timedOut: false, workerExit: 0, remainingBeforeCleanup: 0 });
     expect(lines.find((line) => line.stage === 'models')?.models.availableModels).toHaveLength(1);
-    if (mode.startsWith('driver-')) expect(lines.find((line) => line.stage === 'stop')?.verdict).toMatchObject({ empty: true, verified: true, survivors: 0 });
+    if (mode.startsWith('driver-')) expect(lines.find((line) => line.stage === 'stop')?.verdict).toMatchObject({ treeEmpty: true, treeVerified: true, treeSurvivors: 0 });
   }, 20_000);
 
   it('bounds startup when a trusted supervisor does not complete the protocol', async () => {
@@ -180,7 +180,7 @@ describe.runIf(process.platform === 'win32' && process.env.PRISM_ACP_APPCONTAINE
     expect(deadline?.elapsed).toBeLessThan(1500);
     expect(deadline?.message).toContain('startup deadline exceeded');
     expect(lines.find((line) => line.stage === 'provider_started')).toBeUndefined();
-    expect(lines.find((line) => line.stage === 'stop')?.verdict).toMatchObject({ empty: true, verified: false, survivors: null });
+    expect(lines.find((line) => line.stage === 'stop')?.verdict).toMatchObject({ treeEmpty: true, treeVerified: false, treeSurvivors: null });
   }, 20_000);
 
   it('inherits only protected user/container pipe ACLs, with no broad grants', async () => {

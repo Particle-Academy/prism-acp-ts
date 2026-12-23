@@ -107,7 +107,7 @@ export async function probeClaudeSettings(binary, { ClaudeDriver, prepareProcess
       try {
         driver.start(); driver.prompt('Run only the owned supplied MCP fixture.'); await bounded(driver.modelState(), 15_000, 'initialize deadline');
         outcome = await bounded(completed, 25_000, 'owned turn deadline'); sessionId = driver.cliSessionId; reports = driver.mcpServers;
-      } finally { stop = await driver.stop({ graceMs: 0 }); assert.deepEqual({ verified: stop.verified, empty: stop.empty, survivors: stop.survivors }, { verified: true, empty: true, survivors: 0 }); }
+      } finally { stop = await driver.stop({ graceMs: 0 }); assert.deepEqual({ treeVerified: stop.treeVerified, treeEmpty: stop.treeEmpty, treeSurvivors: stop.treeSurvivors }, { treeVerified: true, treeEmpty: true, treeSurvivors: 0 }); }
       const ownRequests = requests.slice(requestAt), ownMcp = mcpRequests.slice(mcpAt), catalog = ownRequests[0]?.catalog ?? [];
       const hooks = Object.fromEntries(Object.entries(world.markers).map(([source, file]) => [source, hookCount(file) - before[source]]));
       const config = JSON.parse(readFileSync(receipt, 'utf8')).mcpConfigPath;

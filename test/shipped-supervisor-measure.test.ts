@@ -36,12 +36,12 @@ describe.runIf(process.platform === 'win32' && process.env.PRISM_ACP_SUPERVISOR_
           expect(codes).toEqual(Array(8).fill(0)); expect(rows).toHaveLength(8);
           for (const row of rows) {
             expect(row).toMatchObject({ shippedWorker: true, success: true, compilerAttempts: 0, executableWrites: 0, privateDirectory: true, approval: { malformedExit: 2, allowExit: 0, denyExit: 2 } });
-            expect(row.stops).toHaveLength(2); for (const stop of row.stops) expect(stop).toMatchObject({ empty: true, verified: true, survivors: 0 });
+            expect(row.stops).toHaveLength(2); for (const stop of row.stops) expect(stop).toMatchObject({ treeEmpty: true, treeVerified: true, treeSurvivors: 0 });
             expect(row.imageSha256).toMatch(/^[a-f0-9]{64}$/);
           }
           rounds.push({ round, workers: rows, exits: codes }); console.info(JSON.stringify({ shippedSupervisorBatch: rounds.at(-1) }));
         } finally {
-          for (const provider of providers) expect(await provider.stop({ graceMs: 0 })).toMatchObject({ empty: true, verified: true, survivors: 0 });
+          for (const provider of providers) expect(await provider.stop({ graceMs: 0 })).toMatchObject({ treeEmpty: true, treeVerified: true, treeSurvivors: 0 });
         }
       }
       expect(rounds).toHaveLength(20); expect(hashes()).toEqual(before);

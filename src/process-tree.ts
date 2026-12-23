@@ -6,6 +6,9 @@ import { tmpdir } from 'node:os';
 import { delimiter, dirname, extname, isAbsolute, join } from 'node:path';
 import type { Readable, Writable } from 'node:stream';
 import { launchWindowsLocal } from './process-tree-local.js';
+import type { StartFailure } from './acp/agent.js';
+import { SPAWN_FAILED } from './never-started.js';
+import { untrackedClasses } from './stop-verdict.js';
 import { NativeSupervisorError, packagedSupervisorPath, prepareWindowsSupervisor, resolveWindowsSupervisor, type WindowsSupervisorArchitecture } from './windows-supervisor.js';
 
 /**
@@ -22,11 +25,14 @@ import { NativeSupervisorError, packagedSupervisorPath, prepareWindowsSupervisor
  *    the supervisor sits in libuv's own kill-on-close job, so the host's death ends the supervisor and with it the tree.
  *  - Elsewhere: the supervisor (Node, {@link SUPERVISOR_JS}) starts the provider as the leader of its own process group
  *    and kills that group on stop, on the provider's own exit, and when the host's control socket closes. On Linux it
- *    also kills every descendant it can find through /proc -- by parent chain, and by a random per-launch cookie in
- *    the environment (`PRISM_ACP_TREE_ID`, as Jenkins' ProcessTreeKiller does with BUILD_ID) -- which catches a child
- *    that called setsid, even one orphaned before the stop. Every pid is checked against its start time before it is
- *    signalled, so a reused pid is never touched. NOT caught on Linux: a descendant that clears its environment AND
- *    leaves the group AND is orphaned; only a cgroup would hold that. Elsewhere (macOS): only the process group.
+ *    also kills every descendant it can find through /proc: by parent chain, by a random per-launch cookie in the
+ *    environment (`PRISM_ACP_TREE_ID`, as Jenkins' ProcessTreeKiller does with BUILD_ID), and by a random per-launch
+ *    value of a resource limit, which a cleared environment does not remove. Together they catch a child that called
+ *    setsid, even one orphaned before the stop. Every pid is checked against its start time before it is signalled, so
+ *    a reused pid is never touched. The limit is set with /usr/bin/prlimit; without it, or in a session that already
+ *    runs under such a limit, a descendant with a cleared environment that is orphaned is not caught, nor is one that lowers its own limit too.
+ *    Elsewhere
+ *    (macOS): only the process group. What another service starts is in no tree, see {@link UntrackedClass}.
  *
  * The provider is spawned directly, never through a shell: on Windows a `.cmd` is accepted only as an npm shim, and
  * run as node + its script. The current directory is never searched for the binary, unlike cmd.exe, so a workspace
@@ -55,19 +61,39 @@ export interface StopVerdict {
   /** The provider exited on its own, before the tree was terminated. */
   readonly graceful: boolean;
   /**
-   * No process of the tree is left. On Windows that is the job's own count, which nothing in the tree can leave. On
-   * Linux it covers the provider's process group and every descendant found by parent chain or by the cookie (see
-   * above); on other POSIX systems, the process group only.
+   * No process of the TREE is left. The tree is what the supervisor can follow: on Windows the job, on Linux the
+   * provider's process group and every descendant found by parent chain or by a mark (see above), on other POSIX
+   * systems the process group only. It is not everything the session ever started, see {@link mayHaveUntrackedSurvivors}.
    */
-  readonly empty: boolean;
-  /** Processes the supervisor still counted after terminating the tree; null when it could not count. */
-  readonly survivors: number | null;
+  readonly treeEmpty: boolean;
+  /** Processes of the tree the supervisor still counted after terminating it; null when it could not count. */
+  readonly treeSurvivors: number | null;
   /**
-   * The supervisor confirmed the count itself. False when it ended without reporting (it was killed): on Windows the
-   * kernel still ends the job with it, so `empty` is true but was not observed.
+   * The supervisor confirmed the count of the tree itself. False when it ended without reporting (it was killed): on
+   * Windows the kernel still ends the job with it, so `treeEmpty` is true but was not observed.
    */
-  readonly verified: boolean;
+  readonly treeVerified: boolean;
+  /**
+   * A process the session started may still run without being in the tree. True for every session that was started,
+   * because no system lets this package follow everything; false only when nothing was started. A host must not tell a
+   * person that nothing is left while this is true.
+   */
+  readonly mayHaveUntrackedSurvivors: boolean;
+  /** Which processes the tree could not hold here. Empty only when nothing was started. */
+  readonly untrackedClasses: readonly UntrackedClass[];
 }
+
+/**
+ * Processes that outlive a stop without being counted.
+ *
+ *  - `started_by_another_service`: the session asked a service of the system to start it (Windows: WMI, Task Scheduler,
+ *    a service; elsewhere: systemd, cron, at, a container engine, a terminal multiplexer that already ran).
+ *  - `environment_cleared` (Linux): it was started with an empty environment and lost its parent. The second mark finds
+ *    such a process, unless it changed its own limits as well, the host already ran under such a limit, or the machine
+ *    has no /usr/bin/prlimit. Always listed.
+ *  - `left_process_group` (neither Windows nor Linux): it left the provider's process group.
+ */
+export type UntrackedClass = 'started_by_another_service' | 'environment_cleared' | 'left_process_group';
 
 export interface StopOptions {
   /** How long the provider gets to exit on its own once its stdin is closed. Default 5000. */
@@ -114,14 +140,28 @@ export interface LaunchOptions extends ProcessTreeOptions {
 /** Refused before anything ran. The message names no path. */
 export class ProcessTreeError extends Error {
   override readonly name = 'ProcessTreeError';
+  /** Set when it is known that the provider was not started because it could not be: the same object a session reports. */
+  declare readonly startFailure?: StartFailure;
 }
+
+const cannotStart = (message: string): ProcessTreeError => Object.assign(new ProcessTreeError(message), { startFailure: SPAWN_FAILED });
 
 const CHANNEL_ENV = 'PRISM_ACP_TREE_CHANNEL';
 const TOKEN_ENV = 'PRISM_ACP_TREE_TOKEN';
 const SUPERVISOR_REPORT_MS = 10_000;
+/** How long a stop waits for the last output once the supervisor has ended. */
+const LAST_OUTPUT_MS = 1_000;
 
 /** Start `command args` under a supervisor that owns its whole process tree. */
 export function launchProvider(command: string, args: readonly string[], options: LaunchOptions): ProviderProcess {
+  const provider = launch(command, args, options);
+  // A provider that dies while something is written to it is reported by its exit. Without a listener the write error
+  // would be thrown in the host.
+  (provider.io ?? provider.child).stdin?.on('error', () => {});
+  return provider;
+}
+
+function launch(command: string, args: readonly string[], options: LaunchOptions): ProviderProcess {
   const windows = process.platform === 'win32';
   if (options.windowsStdio !== undefined && (options.windowsStdio !== 'local-pipes' || !windows)) {
     throw new ProcessTreeError('local-pipe stdio requires Windows');
@@ -152,16 +192,11 @@ export function launchProvider(command: string, args: readonly string[], options
 
   const electron = !windows && process.versions.electron !== undefined;
   const supervisorEnv = { ...env, ...(electron ? { ELECTRON_RUN_AS_NODE: '1' } : {}), [CHANNEL_ENV]: channel, [TOKEN_ENV]: token };
-  // The POSIX supervisor uses this runtime as Node, even inside an Electron app. Restore the provider's original
-  // environment before SUPERVISOR_JS spawns it: the injected flag must never change how a provider/helper starts.
-  const restoreElectron = env.ELECTRON_RUN_AS_NODE === undefined
-    ? 'delete process.env.ELECTRON_RUN_AS_NODE;\n'
-    : `process.env.ELECTRON_RUN_AS_NODE = ${JSON.stringify(env.ELECTRON_RUN_AS_NODE)};\n`;
   let child: ChildProcess;
   try {
     child = supervisor !== null
       ? spawn(supervisor, [], { cwd: options.cwd, env: supervisorEnv, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true })
-      : spawn(process.execPath, ['-e', (electron ? `'use strict';\n${restoreElectron}` : '') + SUPERVISOR_JS], { cwd: options.cwd, env: supervisorEnv, stdio: ['pipe', 'pipe', 'pipe'] });
+      : spawn(process.execPath, ['-e', supervisorScript(electron, env.ELECTRON_RUN_AS_NODE)], { cwd: options.cwd, env: supervisorEnv, stdio: ['pipe', 'pipe', 'pipe'] });
   } catch (cause) {
     control.close();
     if (socketDirectory !== null) rmSync(socketDirectory, { recursive: true, force: true });
@@ -178,13 +213,18 @@ class SupervisedProvider implements ProviderProcess {
   #tree: ProcessTree | null = null;
   #exited = false;
   #verdict: Promise<StopVerdict> | null = null;
+  /** The supervisor has ended. A process that is not in the tree can still hold its output pipes open. */
   #supervisorGone: Promise<void>;
+  /** Those pipes are closed as well, and everything in them was read. */
+  #outputClosed: Promise<void>;
 
   constructor(child: ChildProcess, control: ControlChannel, windows: boolean) {
     this.child = child;
     this.#control = control;
     this.#windows = windows;
-    this.#supervisorGone = new Promise((resolve) => child.once('close', () => resolve()));
+    this.#outputClosed = new Promise((resolve) => child.once('close', () => resolve()));
+    // A supervisor that could not be started has no 'exit'.
+    this.#supervisorGone = Promise.race([new Promise<void>((resolve) => child.once('exit', () => resolve())), this.#outputClosed]);
     let spawnErrored = false;
     child.once('error', () => { spawnErrored = true; });
     this.started = new Promise<ProcessTree>((resolve, reject) => {
@@ -196,15 +236,15 @@ class SupervisedProvider implements ProviderProcess {
         };
         resolve(this.#tree);
       };
-      const fail = (code: string) => {
-        const error = new ProcessTreeError(`failed to start the provider (${code})`);
+      const fail = (error: ProcessTreeError) => {
         reject(error);
         // The drivers report a spawn failure from the child's 'error' event, as they always have.
         // A supervisor that itself failed to spawn has already said so there.
         if (!spawnErrored && child.listenerCount('error') > 0) child.emit('error', error);
       };
-      control.onFailed = fail;
-      child.once('close', () => { if (this.#tree === null) fail('supervisor ended before the provider started'); });
+      const message = (code: string) => `failed to start the provider (${code})`;
+      control.onFailed = (code) => fail(cannotStart(message(code)));
+      child.once('close', () => { if (this.#tree === null) fail(new ProcessTreeError(message('supervisor ended before the provider started'))); });
     });
     // Nobody may be awaiting it; a rejection here is reported through 'error'.
     this.started.catch(() => {});
@@ -237,7 +277,8 @@ class SupervisedProvider implements ProviderProcess {
     if (!this.#exited) this.kill();
     const reported = await Promise.race([
       emptied,
-      this.#supervisorGone.then(() => this.#control.emptyCount),
+      // Its report can still be on the way when it has ended.
+      this.#supervisorGone.then(() => Promise.race([emptied, delay(LAST_OUTPUT_MS).then(() => this.#control.emptyCount)])),
       delay(SUPERVISOR_REPORT_MS).then(() => null),
     ]);
     if (reported === null) {
@@ -249,8 +290,12 @@ class SupervisedProvider implements ProviderProcess {
       // is running: the supervisor's working directory is the provider's, and a host may remove it next.
       await Promise.race([this.#supervisorGone, delay(SUPERVISOR_REPORT_MS)]);
     }
-    if (typeof reported === 'number') return { graceful, empty: reported === 0, survivors: reported, verified: true };
-    return { graceful, empty: this.#windows, survivors: null, verified: false };
+    // The drivers report the last turn and the exit when the output has closed, so a stop normally resolves after that.
+    // Bounded, because a process outside the tree can hold the output open for as long as it lives.
+    await Promise.race([this.#outputClosed, delay(LAST_OUTPUT_MS)]);
+    const untracked = { mayHaveUntrackedSurvivors: true, untrackedClasses: untrackedClasses() };
+    if (typeof reported === 'number') return { graceful, treeEmpty: reported === 0, treeSurvivors: reported, treeVerified: true, ...untracked };
+    return { graceful, treeEmpty: this.#windows, treeSurvivors: null, treeVerified: false, ...untracked };
   }
 }
 
@@ -389,7 +434,7 @@ export function resolveWindowsCommand(
   const lookup = (name: string) => Object.entries(env).find(([key]) => key.toLowerCase() === name)?.[1];
   const extensions = (lookup('pathext') ?? '.COM;.EXE;.BAT;.CMD').split(';').filter(Boolean).map((e) => e.toLowerCase());
   const hasPath = /[\\/:]/.test(command);
-  if (hasPath && !isAbsolute(command)) throw new ProcessTreeError('a provider binary given as a path must be absolute');
+  if (hasPath && !isAbsolute(command)) throw cannotStart('a provider binary given as a path must be absolute');
   const directories = hasPath ? [''] : (lookup('path') ?? '').split(delimiter)
     .map((d) => d.replace(/^"(.*)"$/, '$1')).filter((d) => d !== '' && isAbsolute(d));
   const ownExtension = extname(command).toLowerCase();
@@ -402,10 +447,10 @@ export function resolveWindowsCommand(
       const extension = extname(candidate).toLowerCase();
       if (extension === '.exe' || extension === '.com') return { application: candidate, args: [] };
       if (extension === '.cmd' || extension === '.bat') return npmShim(candidate, env);
-      throw new ProcessTreeError(`the provider resolves to a ${extension} file, which cannot be run without a shell`);
+      throw cannotStart(`the provider resolves to a ${extension} file, which cannot be run without a shell`);
     }
   }
-  throw new ProcessTreeError('the provider binary was not found on PATH');
+  throw cannotStart('the provider binary was not found on PATH');
 }
 
 function npmShim(shim: string, env: Readonly<Record<string, string | undefined>>): { application: string; args: string[] } {
@@ -413,10 +458,10 @@ function npmShim(shim: string, env: Readonly<Record<string, string | undefined>>
   const match = NPM_SHIM.exec(text);
   if (match === null) {
     // Running it would need cmd.exe, which interprets its arguments. Refused rather than run uncontained or unquoted.
-    throw new ProcessTreeError('the provider is a batch file that is not an npm shim; give the path of its .exe instead');
+    throw cannotStart('the provider is a batch file that is not an npm shim; give the path of its .exe instead');
   }
   const script = join(dirname(shim), match[1]!);
-  if (!isFile(script)) throw new ProcessTreeError('the npm shim names a script that does not exist');
+  if (!isFile(script)) throw cannotStart('the npm shim names a script that does not exist');
   const local = join(dirname(shim), 'node.exe');
   if (isFile(local)) return { application: local, args: [script] };
   const node = resolveWindowsCommand('node.exe', env).application;
@@ -500,13 +545,24 @@ export async function prepareProcessTree(options: {
 }
 
 /**
+ * The whole text the POSIX supervisor is started with. It uses this runtime as Node, even inside an Electron app, so the
+ * provider's original environment is restored before {@link SUPERVISOR_JS} spawns it: the injected flag must never change
+ * how a provider or helper starts.
+ */
+export function supervisorScript(electron: boolean, runAsNode: string | undefined): string {
+  if (!electron) return SUPERVISOR_JS;
+  const restore = runAsNode === undefined ? 'delete process.env.ELECTRON_RUN_AS_NODE;' : `process.env.ELECTRON_RUN_AS_NODE = ${JSON.stringify(runAsNode)};`;
+  return `'use strict';\n${restore}\n${SUPERVISOR_JS}`;
+}
+
+/**
  * The POSIX supervisor, run as `node -e`. See the protocol above. It is outside the provider's process group, so it
  * survives the group kill to report on it.
  */
 export const SUPERVISOR_JS = String.raw`'use strict';
 const net = require('net');
 const fs = require('fs');
-const { spawn } = require('child_process');
+const { spawn, execFileSync } = require('child_process');
 const channel = process.env.PRISM_ACP_TREE_CHANNEL;
 const token = process.env.PRISM_ACP_TREE_TOKEN;
 delete process.env.PRISM_ACP_TREE_CHANNEL;
@@ -546,12 +602,30 @@ function carriesCookie(pid) {
     return environ.indexOf(cookie) === 0 || environ.indexOf(Buffer.concat([Buffer.from([0]), cookie])) !== -1;
   } catch (e) { return false; }
 }
-// Record the tree: the provider's group, every process carrying the cookie, everything whose parent chain reaches
+// The second mark: a real-time CPU limit with a random value of at least 2^60 microseconds, which limits nothing.
+// Children inherit it, and unlike the cookie it stays when the environment is cleared. It is set on this process before
+// the provider starts, only where there was no limit, and it counts only when /proc shows it afterwards.
+const limitOf = (pid) => {
+  try {
+    const line = fs.readFileSync('/proc/' + pid + '/limits', 'utf8').split('\n').find((l) => l.startsWith('Max realtime timeout'));
+    const parts = line.split(/ +/);
+    return parts[3] === parts[4] ? parts[3] : null;
+  } catch (e) { return null; }
+};
+let mark = null;
+if (process.platform === 'linux' && limitOf('self') === 'unlimited') {
+  try {
+    const value = String((1n << 60n) + BigInt('0x' + require('crypto').randomBytes(7).toString('hex')));
+    execFileSync('/usr/bin/prlimit', ['--pid', String(process.pid), '--rttime=' + value + ':' + value], { env: {}, stdio: 'ignore', timeout: 5000 });
+    if (limitOf('self') === value) mark = value;
+  } catch (e) {}
+}
+// Record the tree: the provider's group, every process carrying one of the marks, everything whose parent chain reaches
 // either, and everything descended from a process already recorded.
 function track(procs) {
   const pgid = child.pid;
   for (const [pid, info] of procs) {
-    if (!known.has(pid) && pid !== process.pid && (info.pgrp === pgid || carriesCookie(pid))) known.set(pid, info.start);
+    if (!known.has(pid) && pid !== process.pid && (info.pgrp === pgid || carriesCookie(pid) || (mark !== null && limitOf(pid) === mark))) known.set(pid, info.start);
   }
   let grew = true;
   while (grew) {

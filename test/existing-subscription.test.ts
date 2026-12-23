@@ -70,7 +70,7 @@ describe.runIf(process.env.PRISM_ACP_EXISTING_SUBSCRIPTION === '1')('existing su
         // Keep only these booleans in failure diagnostics; never snapshot identity or raw status output.
         expect(state.loggedIn === true).toBe(true);
         expect(state.authMethod === 'claude.ai').toBe(true);
-      } finally { expect(await status.stop({ graceMs: 0 })).toMatchObject({ verified: true, empty: true, survivors: 0 }); }
+      } finally { expect(await status.stop({ graceMs: 0 })).toMatchObject({ treeVerified: true, treeEmpty: true, treeSurvivors: 0 }); }
 
       let protocolErrors = 0;
       driver = new ClaudeDriver({ cwd: root, binary, credentials: { mode: 'subscription' }, nativeTools: 'none',
@@ -88,7 +88,7 @@ describe.runIf(process.env.PRISM_ACP_EXISTING_SUBSCRIPTION === '1')('existing su
       expect(access.denied).toBe(0);
       // No driver.prompt(), user message or turn is sent. Model-emitted native refusal is a separate proof.
     } finally {
-      if (driver !== undefined) expect(await driver.stop({ graceMs: 0 })).toMatchObject({ verified: true, empty: true, survivors: 0 });
+      if (driver !== undefined) expect(await driver.stop({ graceMs: 0 })).toMatchObject({ treeVerified: true, treeEmpty: true, treeSurvivors: 0 });
       access.active = false;
       const suffix = relative(parent, realpathSync(root));
       if (!suffix || suffix.startsWith('..') || isAbsolute(suffix) || !suffix.startsWith('prism-acp-existing-login-')) throw new Error('Owned fixture cleanup escaped its parent');

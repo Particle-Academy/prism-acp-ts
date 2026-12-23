@@ -425,10 +425,10 @@ export class ClaudeToAcp {
 
     if (typeof message.content === 'string') {
       // A built-in command's own output (e.g. /compact's "Compacted"), replayed as a user frame wrapped in
-      // <local-command-stdout>. It is what the command SAID, so it is shown as agent text, marked as a command's.
-      const stdout = /^<local-command-stdout>([\s\S]*)<\/local-command-stdout>$/.exec(message.content.trim());
-      if (stdout !== null) {
-        const said = stdout[1]!.trim();
+      // <local-command-stdout>, or its error text in <local-command-stderr>. It is what the command SAID, so it is shown as agent text, marked as a command's.
+      const output = /^<local-command-(stdout|stderr)>([\s\S]*)<\/local-command-\1>$/.exec(message.content.trim());
+      if (output !== null) {
+        const said = output[2]!.trim();
         return said === '' ? [] : [withMeta(
           // A command's output is its own message, not part of the reply around it.
           { sessionUpdate: 'agent_message_chunk', messageId: generatedMessageId(), content: { type: 'text', text: said } },

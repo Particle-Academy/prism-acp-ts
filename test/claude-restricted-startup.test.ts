@@ -39,7 +39,7 @@ describe('restricted Claude startup before any user turn', () => {
   it.each(['unknown-version', 'missing-version', 'malformed', 'bad-frame', 'bad-message'])('refuses %s before delivering a queued prompt and cleans private config', async mode => {
     const { driver, marker } = await session(mode);
     try { await expect(driver.modelState()).rejects.toThrow(); }
-    finally { expect(await driver.stop({ graceMs: 0 })).toMatchObject({ empty: true, verified: true, survivors: 0 }); }
+    finally { expect(await driver.stop({ graceMs: 0 })).toMatchObject({ treeEmpty: true, treeVerified: true, treeSurvivors: 0 }); }
     const state = JSON.parse(readFileSync(marker, 'utf8')) as { prompts: number; config: string };
     expect(state.prompts).toBe(0);
     expect(existsSync(state.config)).toBe(false);
@@ -52,7 +52,7 @@ describe('restricted Claude startup before any user turn', () => {
       await driver.modelState();
       await completed;
       expect(outcomes).toEqual([expect.objectContaining({ stopReason: 'refusal', isError: true })]);
-    } finally { expect(await driver.stop({ graceMs: 0 })).toMatchObject({ empty: true, verified: true, survivors: 0 }); }
+    } finally { expect(await driver.stop({ graceMs: 0 })).toMatchObject({ treeEmpty: true, treeVerified: true, treeSurvivors: 0 }); }
     const state = JSON.parse(readFileSync(marker, 'utf8'));
     expect(existsSync(dirname(state.config))).toBe(false);
   }, 20_000);
@@ -64,7 +64,7 @@ describe('restricted Claude startup before any user turn', () => {
       await vi.waitFor(() => expect(existsSync(marker)).toBe(true));
       await driver.cancel();
       expect(outcomes).toEqual([expect.objectContaining({ stopReason: 'cancelled', isError: false })]);
-    } finally { expect(await driver.stop({ graceMs: 0 })).toMatchObject({ empty: true, verified: true, survivors: 0 }); }
+    } finally { expect(await driver.stop({ graceMs: 0 })).toMatchObject({ treeEmpty: true, treeVerified: true, treeSurvivors: 0 }); }
     const state = JSON.parse(readFileSync(marker, 'utf8'));
     expect(state.prompts).toBe(0);
     expect(existsSync(state.config)).toBe(false);
@@ -75,7 +75,7 @@ describe('restricted Claude startup before any user turn', () => {
   it('stop discards the pending prompt and removes the generated configuration', async () => {
     const { driver, marker } = await session('pending');
     await vi.waitFor(() => expect(existsSync(marker)).toBe(true));
-    expect(await driver.stop({ graceMs: 0 })).toMatchObject({ empty: true, verified: true, survivors: 0 });
+    expect(await driver.stop({ graceMs: 0 })).toMatchObject({ treeEmpty: true, treeVerified: true, treeSurvivors: 0 });
     const state = JSON.parse(readFileSync(marker, 'utf8'));
     expect(state.prompts).toBe(0);
     expect(existsSync(state.config)).toBe(false);
@@ -88,7 +88,7 @@ describe('restricted Claude startup before any user turn', () => {
       await driver.modelState();
       await completed;
       driver.endInput();
-    } finally { expect(await driver.stop({ graceMs: 0 })).toMatchObject({ empty: true, verified: true, survivors: 0 }); }
+    } finally { expect(await driver.stop({ graceMs: 0 })).toMatchObject({ treeEmpty: true, treeVerified: true, treeSurvivors: 0 }); }
     const state = JSON.parse(readFileSync(marker, 'utf8'));
     expect(state.prompts).toBe(1);
     expect(state.promptAfterInitialize).toBe(true);
@@ -104,7 +104,7 @@ describe('restricted Claude startup before any user turn', () => {
       driver.endInput();
       await driver.modelState();
       await completed;
-    } finally { expect(await driver.stop({ graceMs: 0 })).toMatchObject({ empty: true, verified: true, survivors: 0 }); }
+    } finally { expect(await driver.stop({ graceMs: 0 })).toMatchObject({ treeEmpty: true, treeVerified: true, treeSurvivors: 0 }); }
     const state = JSON.parse(readFileSync(marker, 'utf8'));
     expect(state.prompts).toBe(1);
     expect(state.promptAfterInitialize).toBe(true);

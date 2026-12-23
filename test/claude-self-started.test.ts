@@ -44,7 +44,7 @@ async function session(mode = 'plain', resumeSessionId?: string) {
 afterEach(async () => {
   for (const s of sessions.splice(0)) {
     const verdict = await s.driver.stop({ graceMs: 100 });
-    expect(verdict).toMatchObject({ empty: true, verified: true, survivors: 0 });
+    expect(verdict).toMatchObject({ treeEmpty: true, treeVerified: true, treeSurvivors: 0 });
     const root = realpathSync(s.root);
     if (dirname(root) !== realpathSync(tmpdir()) || !basename(root).startsWith('prism-self-started-')) throw new Error('Owned fixture path changed');
     rmSync(root, { recursive: true });

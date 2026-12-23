@@ -1,0 +1,41 @@
+name: Current Claude CLI
+
+# Apart from the required tests: a new CLI release shows here and never holds up a change of this package.
+on:
+  schedule:
+    - cron: "23 5 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  claude-current:
+    name: Permission prompts, current release, ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            platform: linux-x64
+            binary: claude
+          - os: windows-latest
+            platform: win32-x64
+            binary: claude.exe
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      # Native test executable only; no install scripts, real login or model traffic.
+      - run: npm install --prefix .claude-current-cli --ignore-scripts --no-package-lock @anthropic-ai/claude-code-${{ matrix.platform }}@latest
+      - run: npx vitest run test/claude-approval-native.test.ts
+        env:
+          PRISM_ACP_CLAUDE_APPROVAL: '1'
+          PRISM_ACP_CLAUDE_BINARY: ${{ github.workspace }}/.claude-current-cli/node_modules/@anthropic-ai/claude-code-${{ matrix.platform }}/${{ matrix.binary }}

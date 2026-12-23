@@ -37,6 +37,7 @@ export {
   META_OMITTED,
   META_COMPACTION,
   META_LOCAL_COMMAND,
+  META_INPUT_TOO_LONG,
   META_PERMISSION_REASON,
   META_MODEL_INFO,
   META_MODEL,
@@ -170,6 +171,10 @@ export type {
   ClaudeDriverOptions,
   ClaudePermissionMode,
 } from './claude/driver.js';
+export { ShellLinesError } from './claude/approvals.js';
+export { PluginGuardError } from './claude/plugin-guard.js';
+export type { DroppedMarketplace, PluginGuardCode, PluginGuardReason, PluginMarketplace, PluginPermissions, PluginProblem, PluginUnprotected } from './claude/plugin-guard.js';
+export type { InputTooLong, ShellLines, ShellLinesErrorCode } from './claude/approvals.js';
 
 export { AcpAgent, PROTOCOL_VERSION } from './acp/agent.js';
 export type {
@@ -177,6 +182,7 @@ export type {
   AgentDriver,
   DriverEvents,
   ProblemDetail,
+  StartFailure,
   DriverFactory,
   DriverCapabilities,
   PermissionOutcome,
@@ -210,7 +216,7 @@ export type { WindowsSupervisorArchitecture } from './windows-supervisor.js';
 export { ModelListError, listModels } from './models.js';
 export { CLAUDE_FORCED_SETTINGS, RemoteControlRefused, assertNoRemoteControlArgs, assertNotRemoteControlFrame, claudeFeatureFlagEnv, claudeLaunchSettings } from './remote-control.js';
 export type { AvailableModel, ListModelsOptions, SessionModelState } from './models.js';
-export type { Containment, LaunchOptions, ProcessTreeOptions, ProcessTree, ProviderIo, ProviderProcess, StopOptions, StopVerdict } from './process-tree.js';
+export type { Containment, LaunchOptions, ProcessTreeOptions, ProcessTree, ProviderIo, ProviderProcess, StopOptions, StopVerdict, UntrackedClass } from './process-tree.js';
 export {
   PLAN_ENTRY_CONTENT_MAX,
   PLAN_ENTRY_PRIORITY,

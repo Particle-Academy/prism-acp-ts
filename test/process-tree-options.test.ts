@@ -25,7 +25,7 @@ describe('process transport validation before launch', () => {
     await provider.closed;
     expect(provider.child.exitCode).toBe(0);
     expect(output.trim()).toBe(process.version);
-    expect(await provider.stop({ graceMs: 0 })).toMatchObject({ empty: true, verified: true, survivors: 0 });
+    expect(await provider.stop({ graceMs: 0 })).toMatchObject({ treeEmpty: true, treeVerified: true, treeSurvivors: 0 });
   }, 20_000);
   it.each([0, -1, 60_001, Infinity, NaN, 1.5])('rejects invalid startup deadline %s', startupTimeoutMs => {
     expect(() => launchProvider('must-never-run', [], { ...base, startupTimeoutMs })).toThrow('startupTimeoutMs');

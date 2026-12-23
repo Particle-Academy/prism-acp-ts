@@ -91,7 +91,7 @@ describe('Claude file options on supervised launches', () => {
     if (mode === 'relaunch') {
       const first = new ClaudeDriver({ cwd: root, binary: process.execPath, binaryArgs: [fixture, join(root, 'first-argv.json')],
         parentEnv: { SystemRoot: process.env.SystemRoot, PATH: process.env.PATH, HOME: root, USERPROFILE: root, TEMP: root, TMP: root } });
-      try { first.start(); await first.modelState(); } finally { expect(await first.stop({ graceMs: 0 })).toMatchObject({ verified: true, empty: true, survivors: 0 }); }
+      try { first.start(); await first.modelState(); } finally { expect(await first.stop({ graceMs: 0 })).toMatchObject({ treeVerified: true, treeEmpty: true, treeSurvivors: 0 }); }
     }
     const driver = new ClaudeDriver(options({ cwd: root, binary: process.execPath, binaryArgs: [fixture, marker],
       appendSystemPromptFile: append, pluginDirs,
@@ -109,6 +109,6 @@ describe('Claude file options on supervised launches', () => {
       expect(args).not.toContain(archive);
       expect(args.filter(arg => arg === '--plugin-dir')).toHaveLength(1);
       if (resumeSessionId !== undefined) expect(flagValue(args, '--resume')).toBe(resumeSessionId);
-    } finally { expect(await driver.stop({ graceMs: 0 })).toMatchObject({ verified: true, empty: true, survivors: 0 }); }
+    } finally { expect(await driver.stop({ graceMs: 0 })).toMatchObject({ treeVerified: true, treeEmpty: true, treeSurvivors: 0 }); }
   });
 });

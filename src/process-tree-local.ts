@@ -4,6 +4,7 @@ import { closeSync, openSync } from 'node:fs';
 import { Socket } from 'node:net';
 import { PassThrough, Writable } from 'node:stream';
 import { finished } from 'node:stream/promises';
+import { untrackedClasses } from './stop-verdict.js';
 import { ProcessTreeError, type LaunchOptions, type ProcessTree, type ProviderProcess, type StopOptions, type StopVerdict } from './process-tree.js';
 
 const PIPE_PREFIX = '\\\\.\\pipe\\LOCAL\\prism-acp-';
@@ -279,7 +280,7 @@ class LocalProvider implements ProviderProcess {
     if (count === null && !this.#gone) this.child.kill();
     await Promise.race([this.#gonePromise, delay(10_000)]);
     await Promise.race([this.closed, delay(DRAIN_MS)]);
-    return { graceful, empty: count === 0 || (count === null && this.#gone), survivors: count, verified: count !== null };
+    return { graceful, treeEmpty: count === 0 || (count === null && this.#gone), treeSurvivors: count, treeVerified: count !== null, mayHaveUntrackedSurvivors: true, untrackedClasses: untrackedClasses() };
   }
 
   #cleanup(): void {

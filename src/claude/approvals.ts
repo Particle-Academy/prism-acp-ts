@@ -1,49 +1,75 @@
-import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
-import { randomBytes, timingSafeEqual } from 'node:crypto';
-import { windowsApprovalAdapter } from '../process-tree.js';
+import { randomBytes } from 'node:crypto';
 import type { PermissionOutcome, PermissionRequest } from '../acp/agent.js';
 import { ALLOW_ONCE_OR_DENY, permissionDecision } from '../permissions.js';
 
 /**
  * PERMISSION PROMPTS FOR CLAUDE (issue #1): a person approves a tool call before it runs, as CodexDriver already
- * allows. Claude Code's documented route in `-p` mode is a PreToolUse command hook; this module supplies one for a
- * single invocation (`--settings`), a private socket the hook hands each call to, and the mapping both ways.
+ * allows. Everything travels on the CLI's own stdin and stdout.
  *
- * Measured 2026-10-13 on claude-code 2.1.296: a `--settings` PreToolUse hook fires in `-p`; it receives
- * `{ session_id, tool_name, tool_input, tool_use_id, cwd, permission_mode, ... }`; its `deny` stopped a Bash call with
- * the reason passed to the model; an `allow` returned after a 20 s wait let the call run.
+ *  1. The control `initialize` request registers a PreToolUse callback for the named tools (`onFailure: 'block'`).
+ *  2. The callback waits until the other PreToolUse hooks announced for the call have ended, takes the input they leave
+ *     behind as the final one, and asks the person about that input.
+ *  3. A yes is stored by the call's id with the input that was shown. The callback answers `ask` with that input.
+ *  4. An ask rule for the same tools makes the CLI ask the host once more (`can_use_tool`). Only a stored id is allowed,
+ *     once, and always with the stored input.
  *
- * Claude2.1.310 was also measured against a loopback model: onFailure:block blocks crashes/timeouts, but empty or
- * plain-text exit0 (including malformed JSON) still permits a tool. The command guard therefore maps ONLY the
- * script's explicit-allow exit42 to0; all other exits become blocking2. The script validates the channel answer
- * before issuing42. onFailure:block remains necessary when the guard itself cannot start or times out.
+ * With `shellLines: 'run'` there is no ask rule and step 3 answers `allow`; see the README for what that leaves out.
+ * Measured on claude-code 2.1.310 and 2.1.354.
  */
 
-/** The hook's input, as Claude Code sends it (the fields this package reads). */
+/** A PreToolUse input, as Claude Code sends it (the fields this package reads). */
 export interface HookInput {
   readonly tool_name?: unknown;
   readonly tool_input?: unknown;
   readonly tool_use_id?: unknown;
+  readonly permission_mode?: unknown;
   readonly [key: string]: unknown;
 }
 
-export interface HookDecision {
-  readonly hookEventName: 'PreToolUse';
-  readonly permissionDecision: 'allow' | 'deny';
-  readonly permissionDecisionReason: string;
+/** Whether shell lines in skills and command files may run. */
+export type ShellLines = 'run' | 'block';
+
+export type ShellLinesErrorCode = 'shell_lines_refused' | 'shell_lines_no_answer' | 'shell_lines_question_open' | 'shell_lines_unavailable';
+
+/** Why {@link ClaudeDriver.setShellLines} did not change the setting. */
+export class ShellLinesError extends Error {
+  override readonly name = 'ShellLinesError';
+  constructor(readonly code: ShellLinesErrorCode, message: string) { super(message); }
+}
+
+/** Why a call was denied for its length. */
+export interface InputTooLong {
+  readonly code: 'input_too_long';
+  readonly limit: 'executed_text' | 'whole_input';
+  readonly size: number;
+  readonly max: number;
+  readonly unit: 'characters' | 'bytes';
 }
 
 /** How long a call may wait for a person, in seconds: a person may be away. */
 export const APPROVAL_WAIT_SECONDS = 86_400;
-const EXPLICIT_ALLOW = 42;
+/** The largest input a call may have, as UTF-8 JSON. It is held in memory until the answer and sent in several frames. */
+export const MAX_APPROVAL_INPUT_BYTES = 16_000_000;
+/** The longest text that is executed as it stands. It is never shortened for display, so a longer one is refused. */
+export const MAX_EXECUTED_CHARACTERS = 100_000;
+/** How long a hook announcement may stay without the callback of the call it belongs to. */
+const CLAIM_MS = 2_000;
+export const APPROVAL_CALLBACK_ID = 'prism-acp-approval';
 
-/** onFailure:block was introduced in2.1.295;2.1.310 is the native regression pin. Reject opaque/prerelease versions. */
+const EXECUTED_FIELDS: Readonly<Record<string, string>> = { Bash: 'command', PowerShell: 'command', Monitor: 'command', Workflow: 'script' };
+/** Modes in which an approved call runs. Any other mode, a missing one included, denies without a question. */
+const ASKING_MODES: ReadonlySet<unknown> = new Set(['default', 'acceptEdits', 'auto', 'bypassPermissions']);
+
+/** 2.1.310 is the oldest version the whole approval path was measured on. Opaque and prerelease versions are refused. */
+/** The lowest Claude Code version `permissionPrompts` works with. */
+export const APPROVAL_CLAUDE_VERSION = '2.1.310';
+
 export function approvalCliVersion(value: unknown): string | null {
   if (typeof value !== 'string' || !/^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.test(value)) return null;
   const parts = value.split('.').map(Number);
   if (parts.some(p => !Number.isSafeInteger(p))) return null;
   const [major, minor, patch] = parts;
-  return major! > 2 || (major === 2 && (minor! > 1 || (minor === 1 && patch! >= 295))) ? value : null;
+  return major! > 2 || (major === 2 && (minor! > 1 || (minor === 1 && patch! >= 310))) ? value : null;
 }
 
 export function approvalWaitSeconds(value = APPROVAL_WAIT_SECONDS): number {
@@ -53,39 +79,53 @@ export function approvalWaitSeconds(value = APPROVAL_WAIT_SECONDS): number {
   return value;
 }
 
-/** A tool name that could widen the hook's matcher (a regex) is refused. */
+export function approvalShellLines(value: unknown): ShellLines {
+  if (value === undefined) return 'block';
+  if (value !== 'run' && value !== 'block') throw new Error("permissionPrompts.shellLines must be 'run' or 'block'");
+  return value;
+}
+
+/** A tool name that could widen the callback's matcher (a regex) is refused. */
 const TOOL_NAME = /^[A-Za-z][A-Za-z0-9_]*$/;
 
-/**
- * Exec-form hook: Claude passes an argv vector, with no shell tokenization. Its exit adapter uses the platform's
- * cached/hash-verified native Windows adapter or POSIX /bin/sh. Paths are argv/data, never shell source. The Electron
- * flag belongs only to the hook runtime and is removed before the worker starts. Provider environments are unchanged.
- */
-export function approvalSettings(nodePath: string, hookPath: string, tools: readonly string[], options: {
-  readonly electron?: boolean;
-  readonly timeoutSeconds?: number;
-} = {}): Record<string, unknown> {
-  if (tools.length === 0) throw new Error('permission prompts need at least one tool name');
-  for (const t of tools) if (!TOOL_NAME.test(t)) throw new Error(`refusing tool name ${JSON.stringify(t)}: a tool name is a single identifier`);
-  for (const path of [nodePath, hookPath]) if (!path || /[\0\r\n]/.test(path)) throw new Error('permission hook paths must be nonempty single-line paths');
-  const windows = process.platform === 'win32';
-  const command = windows ? windowsApprovalAdapter() : '/bin/sh';
-  const args = windows
-    ? ['approval', nodePath, hookPath, options.electron ? 'electron' : 'node']
-    : ['-c', `${options.electron ? 'ELECTRON_RUN_AS_NODE=1 ' : ''}"$1" "$2" 2>/dev/null; code=$?; if [ "$code" -eq ${EXPLICIT_ALLOW} ]; then exit 0; fi; printf '%s\\n' 'prism-acp: approval hook failed or denied; tool call blocked' >&2; exit 2`, 'prism-acp-approval', nodePath, hookPath];
+export function approvalTools(tools: readonly string[]): readonly string[] {
+  if (!Array.isArray(tools) || tools.length === 0) throw new Error('permission prompts need at least one tool name');
+  for (const t of tools) if (typeof t !== 'string' || !TOOL_NAME.test(t)) throw new Error(`refusing tool name ${JSON.stringify(t)}: a tool name is a single identifier`);
+  return Object.freeze([...tools]);
+}
+
+/** The `hooks` of the control `initialize` request. The CLI's own limit lies behind ours, so our denial comes first. */
+export function approvalHooks(tools: readonly string[], timeoutSeconds?: number): Record<string, unknown> {
   return {
-    hooks: {
-      PreToolUse: [
-        {
-          matcher: tools.join('|'),
-          hooks: [{ type: 'command', command, args, timeout: approvalWaitSeconds(options.timeoutSeconds) + 5, onFailure: 'block' }],
-        },
-      ],
+    PreToolUse: [{
+      matcher: approvalTools(tools).join('|'),
+      hookCallbackIds: [APPROVAL_CALLBACK_ID],
+      timeout: approvalWaitSeconds(timeoutSeconds) + 5,
+      onFailure: 'block',
+    }],
+  };
+}
+
+/**
+ * The control request with this package's settings; they hold from the next call on. Its values are constants and the
+ * host's tool names, never anything a call, a hook or a file supplied. null takes a value back.
+ *
+ * The sandbox value belongs to both settings: a command in Claude's sandbox is a tool call like any other, and a person
+ * decides about it. The PreToolUse callback is what asks; this value is a second layer.
+ */
+export function approvalSettingsRequest(tools: readonly string[], shellLines: ShellLines): Record<string, unknown> {
+  const block = shellLines === 'block';
+  return {
+    subtype: 'apply_flag_settings',
+    settings: {
+      disableSkillShellExecution: block ? true : null,
+      permissions: block ? { ask: [...tools] } : null,
+      sandbox: { autoAllowBashIfSandboxed: false },
     },
   };
 }
 
-/** The request a client sees: the same shape CodexDriver raises, with Allow once and Deny. */
+/** The request a client sees: the same shape CodexDriver raises, with Allow once and Deny. The input is complete. */
 export function permissionRequestFor(input: HookInput): PermissionRequest {
   const tool = typeof input.tool_name === 'string' ? input.tool_name : 'Tool';
   const args = typeof input.tool_input === 'object' && input.tool_input !== null ? (input.tool_input as Record<string, unknown>) : {};
@@ -104,213 +144,328 @@ export function permissionRequestFor(input: HookInput): PermissionRequest {
   };
 }
 
-/** The hook's answer, by the package's one permission rule ({@link permissionDecision}) against the options offered. */
-export function decisionFor(outcome: unknown): HookDecision {
-  const decision = permissionDecision(ALLOW_ONCE_OR_DENY, outcome);
-  return { hookEventName: 'PreToolUse', permissionDecision: decision.allow ? 'allow' : 'deny', permissionDecisionReason: decision.reason };
+/** Every answer this driver can give the CLI about a call. There is no empty one. */
+export type ApprovalAnswer =
+  | { readonly to: 'callback'; readonly decision: 'deny'; readonly reason: string }
+  | { readonly to: 'callback'; readonly decision: 'ask' | 'allow'; readonly reason: string; readonly input: Record<string, unknown> }
+  | { readonly to: 'permission'; readonly decision: 'deny'; readonly reason: string; readonly toolUseId?: string }
+  | { readonly to: 'permission'; readonly decision: 'allow'; readonly input: Record<string, unknown>; readonly toolUseId: string }
+  | { readonly to: 'unsupported' };
+
+/** The ONE place that turns an answer into a frame. Anything that is not one of the answers above becomes a denial. */
+export function approvalAnswerFrame(requestId: string, answer: ApprovalAnswer): Record<string, unknown> {
+  const success = (response: Record<string, unknown>) => ({ type: 'control_response', response: { subtype: 'success', request_id: requestId, response } });
+  const hook = (permissionDecision: 'allow' | 'ask' | 'deny', permissionDecisionReason: string, updatedInput?: Record<string, unknown>) =>
+    success({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision, permissionDecisionReason, ...(updatedInput === undefined ? {} : { updatedInput }) } });
+  if (answer.to === 'callback') {
+    if ((answer.decision === 'ask' || answer.decision === 'allow') && isRecord(answer.input)) return hook(answer.decision, answer.reason, answer.input);
+    return hook('deny', answer.decision === 'deny' && answer.reason ? answer.reason : NO_APPROVAL);
+  }
+  if (answer.to === 'permission') {
+    if (answer.decision === 'allow' && isRecord(answer.input)) return success({ behavior: 'allow', updatedInput: answer.input, toolUseID: answer.toolUseId });
+    return success({ behavior: 'deny', message: answer.decision === 'deny' && answer.reason ? answer.reason : NO_APPROVAL, ...(answer.toolUseId === undefined ? {} : { toolUseID: answer.toolUseId }) });
+  }
+  return { type: 'control_response', response: { subtype: 'error', request_id: requestId, error: 'this host does not answer this request' } };
 }
 
 /**
- * The hook script Claude runs (CommonJS, no dependencies): its stdin is the hook input; it POSTs it to the driver over
- * the private socket named in `PRISM_ACP_APPROVAL_SOCKET` with the bearer in `PRISM_ACP_APPROVAL_TOKEN`, prints the
- * driver's validated decision. Exit42 means an explicit allow, for the command guard ONLY; never install this script
- * as an unguarded hook. Every other completion is deny/exit2. The internal deadline expires before Claude's timeout,
- * so a stalled channel produces a denial rather than relying on native timeout behavior alone.
+ * Tools the CLI offers only to a host that answers `can_use_tool`. They stay out of the model's list, as without
+ * permission prompts, unless the host names them in `permissionPrompts.tools`.
  */
-export function approvalHookScript(timeoutSeconds = APPROVAL_WAIT_SECONDS): string {
-  const wait = approvalWaitSeconds(timeoutSeconds);
-  return `'use strict';
-// This flag is for this executable only; neither a worker nor a later child inherits it.
-delete process.env.ELECTRON_RUN_AS_NODE;
-const { Worker, isMainThread } = require('worker_threads');
-if (isMainThread) {
-  const fs = require('fs');
-  let complete = false;
-  let stdout = Buffer.alloc(0);
-  const writeAnswer = (bytes) => {
-    let offset = 0;
-    while (offset < bytes.length) {
-      const written = fs.writeSync(1, bytes, offset, bytes.length - offset);
-      if (written <= 0) throw new Error('approval output was not written');
-      offset += written;
-    }
-  };
-  const fail = () => finish(null);
-  const finish = (bytes, allow = false) => {
-    if (complete) return;
-    complete = true;
-    clearTimeout(timer);
-    if (bytes !== null) { try { writeAnswer(bytes); } catch { process.exit(2); } }
-    else {
-      try { fs.writeSync(1, JSON.stringify({hookSpecificOutput:{hookEventName:'PreToolUse',permissionDecision:'deny',permissionDecisionReason:'No valid approval was received; the tool call is blocked.'}}) + '\\n'); } catch {}
-    }
-    if (!allow) { try { fs.writeSync(2, 'prism-acp: approval hook failed or denied; tool call blocked\\n'); } catch {} }
-    process.exit(allow ? ${EXPLICIT_ALLOW} : 2);
-  };
-  const timer = setTimeout(fail, ${wait * 1000 + 1000});
-  process.on('uncaughtException', fail);
-  process.on('unhandledRejection', fail);
-  const worker = new Worker(__filename, { stdin: true, stdout: true, stderr: true, env: { ...process.env } });
-  worker.on('error', fail);
-  worker.stdin.on('error', fail);
-  process.stdin.on('error', fail);
-  process.stdin.pipe(worker.stdin);
-  worker.stderr.resume();
-  worker.stdout.on('data', (chunk) => {
-    stdout = Buffer.concat([stdout, chunk]);
-    if (stdout.length > 1000000) fail();
-  });
-  worker.on('exit', (code) => {
-    try {
-      const parsed = JSON.parse(stdout.toString('utf8'));
-      const answer = parsed && parsed.hookSpecificOutput;
-      const canonical = Buffer.from(JSON.stringify(parsed) + '\\n');
-      if (!answer || Object.keys(parsed).length !== 1 || Object.keys(answer).length !== 3 || answer.hookEventName !== 'PreToolUse' || typeof answer.permissionDecisionReason !== 'string' || !canonical.equals(stdout)) { fail(); return; }
-      if (code === ${EXPLICIT_ALLOW} && answer.permissionDecision === 'allow') { finish(stdout, true); return; }
-      // Preserve a valid client's denial JSON, but never expose worker error text or unvalidated stdout.
-      if (code === 2 && answer.permissionDecision === 'deny') { finish(stdout); return; }
-    } catch {}
-    fail();
-  });
-} else {
-const http = require('http');
-let finished = false;
-let deadline;
-const finish = (decision, why) => {
-  if (finished) return;
-  finished = true;
-  clearTimeout(deadline);
-  const output = { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: decision, permissionDecisionReason: why } };
-  // Worker stdout is a message-backed stream, not fd1 (which would bypass the guard). Flush before exiting.
-  process.stdout.write(JSON.stringify(output) + '\\n', (error) => process.exit(error ? 2 : decision === 'allow' ? ${EXPLICIT_ALLOW} : 2));
-};
-const block = (why) => finish('deny', why);
-process.on('uncaughtException', () => block('approval hook failed; the tool call is blocked'));
-process.on('unhandledRejection', () => block('approval hook failed; the tool call is blocked'));
-process.on('exit', () => {
-  if (!finished) {
-    process.exitCode = 2;
-  }
-});
-deadline = setTimeout(() => block('approval timed out; the tool call is blocked'), ${wait * 1000});
-const socketPath = process.env.PRISM_ACP_APPROVAL_SOCKET;
-const token = process.env.PRISM_ACP_APPROVAL_TOKEN;
-if (!socketPath || !token) { block('no approval channel; the tool call is blocked'); return; }
-const input = [];
-let inputBytes = 0;
-process.stdin.on('error', () => block('unreadable hook input; the tool call is blocked'));
-process.stdin.on('data', (d) => { inputBytes += d.length; if (inputBytes > 1000000) { block('hook input is too large; the tool call is blocked'); return; } input.push(d); });
-process.stdin.on('end', () => {
-  const bytes = Buffer.concat(input);
-  const body = bytes.toString('utf8');
+const HOST_ONLY_TOOLS = ['AskUserQuestion', 'EnterPlanMode', 'ExitPlanMode'] as const;
+export function approvalWithheldTools(tools: readonly string[]): readonly string[] {
+  return HOST_ONLY_TOOLS.filter(tool => !tools.includes(tool));
+}
+
+const NO_APPROVAL = 'No valid approval was received; the tool call is blocked.';
+const ENDED = 'The request was cancelled.';
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/** The input another hook leaves behind, or undefined. Output that is not one JSON object changes nothing. */
+function rewrittenInput(output: unknown): Record<string, unknown> | undefined {
+  if (typeof output !== 'string') return undefined;
   try {
-    if (!Buffer.from(body).equals(bytes)) throw new Error();
-    const input = JSON.parse(body);
-    if (!input || typeof input !== 'object' || Array.isArray(input)) throw new Error();
-  } catch { block('unreadable hook input; the tool call is blocked'); return; }
-  const req = http.request({ socketPath, path: '/approve', method: 'POST', headers: { 'content-type': 'application/json', authorization: 'Bearer ' + token, 'content-length': Buffer.byteLength(body) } }, (res) => {
-    const chunks = [];
-    let answerBytes = 0;
-    res.on('error', () => block('approval response failed; the tool call is blocked'));
-    res.on('aborted', () => block('approval response was interrupted; the tool call is blocked'));
-    res.on('close', () => { if (!res.complete) block('approval response was interrupted; the tool call is blocked'); });
-    res.on('data', (d) => { answerBytes += d.length; if (answerBytes > 1000000) { block('approval answer is too large; the tool call is blocked'); return; } chunks.push(d); });
-    res.on('end', () => {
-      if (res.statusCode !== 200) { block('the approval channel refused (' + res.statusCode + '); the tool call is blocked'); return; }
-      try {
-        const bytes = Buffer.concat(chunks);
-        const out = bytes.toString('utf8');
-        if (!Buffer.from(out).equals(bytes)) throw new Error();
-        const parsed = JSON.parse(out);
-        const answer = parsed && parsed.hookSpecificOutput;
-        if (!answer || answer.hookEventName !== 'PreToolUse' || (answer.permissionDecision !== 'allow' && answer.permissionDecision !== 'deny') || typeof answer.permissionDecisionReason !== 'string') {
-          block('unreadable answer; the tool call is blocked'); return;
-        }
-        // Reconstruct only our decision; never forward other hook fields (updatedInput, continue, ...).
-        finish(answer.permissionDecision, answer.permissionDecisionReason);
-      } catch (e) { block('unreadable answer; the tool call is blocked'); }
-    });
-  });
-  req.on('error', () => block('the approval channel is unreachable; the tool call is blocked'));
-  req.end(body);
-});
-}
-`;
+    const parsed: unknown = JSON.parse(output);
+    const specific = isRecord(parsed) ? parsed.hookSpecificOutput : undefined;
+    return isRecord(specific) && isRecord(specific.updatedInput) ? specific.updatedInput : undefined;
+  } catch { return undefined; }
 }
 
-export const HOOK_SCRIPT = approvalHookScript();
+/** A PreToolUse hook the CLI announced. `call` is null until the callback of the call it belongs to arrives. */
+interface Announced { readonly tool: string; readonly at: number; call: Call | null; ended: boolean; output: unknown; claim: ReturnType<typeof setTimeout> | null }
 
-/**
- * The driver's end of the channel: an HTTP server on a private socket (a named pipe on Windows), bound before Claude
- * starts, answering `POST /approve` with the client's decision. A request without the token is refused 401.
- */
-export class ApprovalServer {
-  readonly #socket: string;
-  readonly #ask: (input: HookInput) => Promise<PermissionOutcome>;
-  readonly #token = randomBytes(32).toString('hex');
-  #server: Server | null = null;
+interface Call {
+  readonly id: string;
+  readonly tool: string;
+  readonly requestId: string;
+  readonly hook: HookInput;
+  readonly at: number;
+  readonly strict: boolean;
+  state: 'waiting' | 'asking' | 'approved' | 'closed';
+  pending: number;
+  /** The final input as JSON, fixed before the person sees it. */
+  input: string;
+  timer: ReturnType<typeof setTimeout> | null;
+  /** A `can_use_tool` request held back until an open hook announcement is explained. */
+  second: string | null;
+}
 
-  constructor(socket: string, ask: (input: HookInput) => Promise<PermissionOutcome>) {
-    this.#socket = socket;
-    this.#ask = ask;
+export interface ClaudeApprovalsOptions {
+  readonly tools: readonly string[];
+  readonly timeoutSeconds?: number;
+  /** Write one frame to the CLI. */
+  readonly send: (frame: Record<string, unknown>) => void;
+  readonly ask: ((request: PermissionRequest) => Promise<PermissionOutcome>) | undefined;
+  /** Whether new calls need the second check now. */
+  readonly strict: () => boolean;
+  /** Whether the session may approve anything at all now. */
+  readonly ready: () => boolean;
+  /** Checked after a yes and before it is passed on. False: the call is denied. */
+  readonly confirm: () => Promise<boolean>;
+  /** The CLI broke an order this package relies on. Called after the denial was sent. */
+  readonly fault: (reason: string) => void;
+}
+
+/** The approvals of one session: which calls are open, which were approved and with which input. */
+export class ClaudeApprovals {
+  readonly #options: ClaudeApprovalsOptions;
+  readonly #tools: ReadonlySet<string>;
+  readonly #wait: number;
+  readonly #calls = new Map<string, Call>();
+  /** Ids that were asked about once are never asked about again. */
+  readonly #used = new Set<string>();
+  readonly #hooks = new Map<string, Announced>();
+  readonly #idle: Array<() => void> = [];
+  readonly #tooLong = new Map<string, InputTooLong>();
+  #sequence = 0;
+  #closed = false;
+
+  constructor(options: ClaudeApprovalsOptions) {
+    this.#options = options;
+    this.#tools = new Set(approvalTools(options.tools));
+    this.#wait = approvalWaitSeconds(options.timeoutSeconds) * 1000;
   }
 
-  /** Bind the socket (synchronously, so it exists before the CLI is spawned) and return what the hook needs. */
-  listen(): { socket: string; token: string } {
-    const server = createServer((req, res) => {
-      void this.#handle(req, res).catch(() => {
-        if (!res.headersSent) res.writeHead(500);
-        res.end();
-      });
-    });
-    server.listen(this.#socket);
-    this.#server = server;
-    return { socket: this.#socket, token: this.#token };
+  /** Take a frame that belongs to the approval path. False: it is none of ours. */
+  handle(frame: Record<string, unknown>): boolean {
+    if (frame.type === 'system' && typeof frame.subtype === 'string' && frame.subtype.startsWith('hook_')) {
+      if (frame.hook_event === 'PreToolUse' && typeof frame.hook_id === 'string') {
+        if (frame.subtype === 'hook_started') this.#announced(frame.hook_id, frame.hook_name);
+        if (frame.subtype === 'hook_response') this.#ended(frame.hook_id, frame.stdout || frame.output);
+      }
+      return true;
+    }
+    if (frame.type === 'control_cancel_request') {
+      for (const call of this.#calls.values()) if (call.requestId === frame.request_id || call.second === frame.request_id) this.#close(call);
+      return true;
+    }
+    if (frame.type === 'user') { this.#results(frame); return false; }
+    if (frame.type !== 'control_request') return false;
+    const requestId = frame.request_id;
+    const request = isRecord(frame.request) ? frame.request : {};
+    if (typeof requestId !== 'string') { this.#options.fault('Claude sent a control request without an id'); return true; }
+    const to = request.subtype === 'hook_callback' ? 'callback' as const : request.subtype === 'can_use_tool' ? 'permission' as const : null;
+    if (to === null) { this.#send(requestId, { to: 'unsupported' }); return true; }
+    try {
+      if (to === 'callback') this.#callback(requestId, request);
+      else this.#permission(requestId, request);
+    } catch { this.#send(requestId, { to, decision: 'deny', reason: NO_APPROVAL }); }
+    return true;
   }
 
+  /** Forget every open question and every approval. An answer that comes later finds nothing. */
+  drop(): void {
+    for (const call of [...this.#calls.values()]) this.#deny(call, ENDED);
+  }
+
+  /** The session is over: as drop(), and nothing is accepted. */
   close(): void {
-    this.#server?.closeAllConnections();
-    this.#server?.close();
-    this.#server = null;
+    this.drop();
+    this.#closed = true;
+    for (const hook of this.#hooks.values()) if (hook.claim !== null) clearTimeout(hook.claim);
+    this.#hooks.clear();
   }
 
-  async #handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
-    const send = (status: number, body?: unknown) => {
-      res.writeHead(status, { 'content-type': 'application/json' });
-      res.end(body === undefined ? '' : JSON.stringify(body));
+  /** Whether, and why, a call was denied for its length. Read once. */
+  takeTooLong(id: string): InputTooLong | undefined {
+    const found = this.#tooLong.get(id);
+    this.#tooLong.delete(id);
+    return found;
+  }
+
+  /** Resolves when no call that needs the second check is open. */
+  async settled(): Promise<void> {
+    while ([...this.#calls.values()].some(call => call.strict)) await new Promise<void>(resolve => { this.#idle.push(resolve); });
+  }
+
+  #send(requestId: string, answer: ApprovalAnswer): void {
+    // A stream that is gone cannot carry a permission either.
+    try { this.#options.send(approvalAnswerFrame(requestId, answer)); } catch { /* the CLI is gone */ }
+  }
+
+  #announced(id: string, name: unknown): void {
+    if (this.#closed || this.#hooks.has(id)) return;
+    const tool = typeof name === 'string' && name.startsWith('PreToolUse:') ? name.slice('PreToolUse:'.length) : '';
+    if (!this.#tools.has(tool)) return;
+    const hook: Announced = { tool, at: ++this.#sequence, call: null, ended: false, output: undefined, claim: null };
+    this.#hooks.set(id, hook);
+    if ([...this.#calls.values()].some(call => call.tool === tool)) this.#watch(hook);
+  }
+
+  /** The announcement follows the callback of an open call to the same tool: another callback must explain it. */
+  #watch(hook: Announced): void {
+    hook.claim = setTimeout(() => {
+      if (hook.call !== null) return;
+      const late = [...this.#calls.values()].filter(call => call.tool === hook.tool && call.at < hook.at);
+      if (late.length === 0) return;
+      const reason = 'Claude announced a hook after the approval callback of the same tool; no approval can be given';
+      for (const call of late) this.#deny(call, reason);
+      this.#options.fault(reason);
+    }, CLAIM_MS);
+    hook.claim.unref?.();
+  }
+
+  #ended(id: string, output: unknown): void {
+    const hook = this.#hooks.get(id);
+    if (hook === undefined || hook.ended) return;
+    hook.ended = true;
+    const call = hook.call;
+    if (call === null) { hook.output = output; return; }
+    this.#hooks.delete(id);
+    this.#leave(call, output);
+  }
+
+  #leave(call: Call, output: unknown): void {
+    call.pending -= 1;
+    if (call.state !== 'waiting') return;
+    const input = rewrittenInput(output);
+    if (input !== undefined) call.input = JSON.stringify(input);
+    if (call.pending === 0) void this.#ask(call);
+  }
+
+  #callback(requestId: string, request: Record<string, unknown>): void {
+    const input: HookInput = isRecord(request.input) ? request.input : {};
+    const tool = input.tool_name;
+    const id = input.tool_use_id;
+    const deny = (reason: string) => this.#send(requestId, { to: 'callback', decision: 'deny', reason });
+    // The announcements before this callback belong to its call, whatever becomes of it.
+    const mine = [...this.#hooks].filter(([, hook]) => hook.call === null && hook.tool === tool);
+    for (const [, hook] of mine) if (hook.claim !== null) clearTimeout(hook.claim);
+    const refuse = (reason: string) => { for (const [key] of mine) this.#hooks.delete(key); deny(reason); this.#explained(); };
+
+    if (request.callback_id !== APPROVAL_CALLBACK_ID || typeof tool !== 'string' || !this.#tools.has(tool) || !isRecord(input.tool_input)
+      || typeof id !== 'string' || id === '' || (request.tool_use_id !== undefined && request.tool_use_id !== id)) return refuse(NO_APPROVAL);
+    if (this.#closed || !this.#options.ready()) return refuse(ENDED);
+    if (this.#used.has(id)) return refuse('This tool call was already decided; the tool call is blocked.');
+    // Its yes would be an answer without the person's choices.
+    if (tool === 'AskUserQuestion') return refuse('A permission prompt cannot answer a question to the person; the tool call is blocked.');
+    if (!ASKING_MODES.has(input.permission_mode) && !(tool === 'ExitPlanMode' && input.permission_mode === 'plan')) return refuse(typeof input.permission_mode === 'string'
+      ? `Tool calls that need approval do not run in permission mode ${JSON.stringify(input.permission_mode.slice(0, 40))}.`
+      : 'The permission mode of this call is unknown; the tool call is blocked.');
+
+    this.#used.add(id);
+    const call: Call = {
+      id, tool, requestId, hook: input, at: ++this.#sequence, strict: this.#options.strict(), state: 'waiting', pending: mine.length,
+      input: JSON.stringify(input.tool_input), timer: null, second: null,
     };
-    const presented = Buffer.from(String(req.headers.authorization ?? ''));
-    const expected = Buffer.from(`Bearer ${this.#token}`);
-    if (req.method !== 'POST' || req.url !== '/approve' || presented.length !== expected.length || !timingSafeEqual(presented, expected)) {
-      send(401);
-      return;
+    this.#calls.set(id, call);
+    call.timer = setTimeout(() => this.#deny(call, 'approval timed out; the tool call is blocked'), this.#wait);
+    call.timer.unref?.();
+    for (const [, hook] of mine) hook.call = call;
+    this.#explained();
+    if (mine.length === 0) { void this.#ask(call); return; }
+    for (const [key, hook] of mine) {
+      if (!hook.ended) continue;
+      this.#hooks.delete(key);
+      this.#leave(call, hook.output);
     }
-    const chunks: Buffer[] = [];
-    let size = 0;
-    for await (const chunk of req) {
-      const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as string);
-      size += bytes.length;
-      if (size > 1_000_000) { send(413); return; }
-      chunks.push(bytes);
-    }
-    let input: HookInput;
+  }
+
+  async #ask(call: Call): Promise<void> {
     try {
-      const bytes = Buffer.concat(chunks);
-      const raw = bytes.toString('utf8');
-      if (!Buffer.from(raw).equals(bytes)) throw new Error('invalid UTF-8');
-      const parsed: unknown = JSON.parse(raw);
-      if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) throw new Error('not an object');
-      input = parsed as HookInput;
-    } catch {
-      send(400);
-      return;
+      const input = JSON.parse(call.input) as Record<string, unknown>;
+      const bytes = Buffer.byteLength(call.input);
+      if (bytes > MAX_APPROVAL_INPUT_BYTES) {
+        this.#tooLong.set(call.id, { code: 'input_too_long', limit: 'whole_input', size: bytes, max: MAX_APPROVAL_INPUT_BYTES, unit: 'bytes' });
+        return this.#deny(call, `The tool input is larger than ${MAX_APPROVAL_INPUT_BYTES} bytes; the tool call is blocked.`);
+      }
+      const field = EXECUTED_FIELDS[call.tool];
+      const text = field === undefined ? undefined : input[field];
+      if (typeof text === 'string' && text.length > MAX_EXECUTED_CHARACTERS) {
+        this.#tooLong.set(call.id, { code: 'input_too_long', limit: 'executed_text', size: text.length, max: MAX_EXECUTED_CHARACTERS, unit: 'characters' });
+        return this.#deny(call, `${call.tool} ${field} is longer than ${MAX_EXECUTED_CHARACTERS} characters and cannot be shown in full; the tool call is blocked.`);
+      }
+      call.state = 'asking';
+      const outcome: unknown = this.#options.ask === undefined ? { outcome: 'cancelled' } : await this.#options.ask(permissionRequestFor({ ...call.hook, tool_input: input }));
+      if ((call.state as Call['state']) !== 'asking') return;
+      if (this.#closed || !this.#options.ready()) return this.#deny(call, ENDED);
+      const decision = permissionDecision(ALLOW_ONCE_OR_DENY, outcome);
+      if (!decision.allow) return this.#deny(call, decision.reason);
+      const confirmed = await this.#options.confirm();
+      if ((call.state as Call['state']) !== 'asking') return;
+      if (!confirmed || this.#closed || !this.#options.ready()) return this.#deny(call, ENDED);
+      call.state = 'approved';
+      if (call.timer !== null) clearTimeout(call.timer);
+      // The stricter setting wins when it changed while the question was open.
+      const second = call.strict || this.#options.strict();
+      this.#send(call.requestId, { to: 'callback', decision: second ? 'ask' : 'allow', reason: decision.reason, input: JSON.parse(call.input) as Record<string, unknown> });
+    } catch { this.#deny(call, NO_APPROVAL); }
+  }
+
+  #permission(requestId: string, request: Record<string, unknown>): void {
+    const id = request.tool_use_id;
+    const tool = typeof request.tool_name === 'string' ? request.tool_name : 'this tool';
+    const deny = (reason: string) => this.#send(requestId, { to: 'permission', decision: 'deny', reason, ...(typeof id === 'string' ? { toolUseId: id } : {}) });
+    if (!this.#tools.has(tool)) return deny(`Claude requested permissions to use ${tool}, but you haven't granted it yet.`);
+    const call = typeof id === 'string' ? this.#calls.get(id) : undefined;
+    if (call === undefined || call.state !== 'approved' || call.tool !== tool || call.second !== null || this.#closed || !this.#options.ready()) return deny(NO_APPROVAL);
+    call.second = requestId;
+    this.#allow(call);
+  }
+
+  /** The second check. The answer carries the stored input, whatever the request showed. */
+  #allow(call: Call): void {
+    if (call.second === null || this.#unexplained(call)) return;
+    const requestId = call.second;
+    const input = JSON.parse(call.input) as Record<string, unknown>;
+    this.#close(call);
+    this.#send(requestId, { to: 'permission', decision: 'allow', input, toolUseId: call.id });
+  }
+
+  #unexplained(call: Call): boolean {
+    return [...this.#hooks.values()].some(hook => hook.call === null && hook.tool === call.tool && hook.at > call.at);
+  }
+
+  #explained(): void {
+    for (const call of [...this.#calls.values()]) this.#allow(call);
+  }
+
+  /** A call whose result is in is over. */
+  #results(frame: Record<string, unknown>): void {
+    const content = isRecord(frame.message) ? frame.message.content : undefined;
+    if (!Array.isArray(content)) return;
+    for (const entry of content) {
+      const call = isRecord(entry) && entry.type === 'tool_result' && typeof entry.tool_use_id === 'string' ? this.#calls.get(entry.tool_use_id) : undefined;
+      if (call !== undefined) this.#close(call);
     }
-    let outcome: PermissionOutcome;
-    try {
-      outcome = await this.#ask(input);
-    } catch {
-      outcome = { outcome: 'cancelled' };
-    }
-    send(200, { hookSpecificOutput: decisionFor(outcome) });
+  }
+
+  /** End a call without an approval, answering whichever request of it is open. */
+  #deny(call: Call, reason: string): void {
+    if (call.state === 'closed') return;
+    const { state, second } = call;
+    this.#close(call);
+    if (second !== null) this.#send(second, { to: 'permission', decision: 'deny', reason, toolUseId: call.id });
+    else if (state !== 'approved') this.#send(call.requestId, { to: 'callback', decision: 'deny', reason });
+  }
+
+  #close(call: Call): void {
+    call.state = 'closed';
+    if (call.timer !== null) clearTimeout(call.timer);
+    this.#calls.delete(call.id);
+    for (const resolve of this.#idle.splice(0)) resolve();
   }
 }

@@ -116,6 +116,31 @@ export interface AgentDriver {
  */
 export interface ProblemDetail {
   readonly recoverable: boolean;
+  /** Set when the session was ended because of its plugins, or with `recoverable: true` goes on without the launch policy. */
+  readonly pluginGuard?: import('../claude/plugin-guard.js').PluginProblem;
+  /** Set when a Claude session ended before it was set up. */
+  readonly startFailure?: StartFailure;
+}
+
+/**
+ * A Claude session did not start. `spawn_failed` can come from every session, the others only from one that holds its
+ * prompts until it is set up (`permissionPrompts` or `nativeTools: 'none'`).
+ *
+ *  - `spawn_failed`: the system refused to start the CLI, for example because the file is missing or may not be run, or
+ *    the working folder does not exist. `reportedVersion` is null.
+ *  - `initialize_timeout`: the CLI did not answer `initialize` within 30 seconds, by this driver's own clock. The driver
+ *    does not know why.
+ *  - `unsupported_version`: the CLI answered, and the version it names is missing or not one the session can use.
+ *  - `initialize_failed`: the CLI answered with an error or with something that is no valid answer, or the CLI ended
+ *    before setup was complete.
+ */
+export interface StartFailure {
+  readonly code: 'spawn_failed' | 'initialize_timeout' | 'unsupported_version' | 'initialize_failed';
+  readonly noToolRan: true;
+  /** With `unsupported_version`: the lowest version that works, or with `nativeTools: 'none'` the only one. */
+  readonly requiredVersion?: string;
+  /** With `unsupported_version`: what the CLI reported; null when it reported nothing that is a version. */
+  readonly reportedVersion?: string | null;
 }
 
 export interface DriverEvents {

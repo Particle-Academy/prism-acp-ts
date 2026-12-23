@@ -8,7 +8,7 @@ describe.runIf(process.env.PRISM_ACP_CLAUDE_RESTRICTED === '1')('native Claude2.
     if (!binary) throw new Error('Set PRISM_ACP_CLAUDE_BINARY to native Claude2.1.311');
     const proof = await probeRestrictedClaude(binary);
     expect(proof.scenarios).toHaveLength(8);
-    expect(proof.scenarios.every(row => row.stop.verified && row.stop.empty && row.stop.survivors === 0)).toBe(true);
+    expect(proof.scenarios.every(row => row.stop.treeVerified && row.stop.treeEmpty && row.stop.treeSurvivors === 0)).toBe(true);
     console.info(JSON.stringify({ nativeRestrictedProof: proof }));
   }, 150_000);
 });

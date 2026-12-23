@@ -57,6 +57,9 @@ function launchTree(env: Record<string, string> = {}) {
   return { provider, pidFile, dir, stdout: () => stdout };
 }
 
+/** No stop may read as if nothing at all were left. */
+const UNTRACKED = { mayHaveUntrackedSurvivors: true, untrackedClasses: expect.arrayContaining(['started_by_another_service']) };
+
 describe('a stop ends the whole tree, and says so', () => {
   it('stdin and stdout are the provider\'s; the tree is reported; stop leaves no process of it', async () => {
     const { provider, pidFile, stdout } = launchTree();
@@ -70,7 +73,7 @@ describe('a stop ends the whole tree, and says so', () => {
     await until('echo', () => (stdout().includes('echo:ping') ? true : undefined));
 
     const verdict = await provider.stop({ graceMs: 200 });
-    expect(verdict).toEqual({ graceful: false, empty: true, survivors: 0, verified: true });
+    expect(verdict).toEqual({ graceful: false, treeEmpty: true, treeSurvivors: 0, treeVerified: true, ...UNTRACKED });
     expect(pids.filter(alive)).toEqual([]);
   });
 
@@ -81,7 +84,7 @@ describe('a stop ends the whole tree, and says so', () => {
     const exit = new Promise<number | null>((resolve) => provider.child.once('close', (code) => resolve(code)));
 
     const verdict = await provider.stop({ graceMs: 5_000 });
-    expect(verdict).toEqual({ graceful: true, empty: true, survivors: 0, verified: true });
+    expect(verdict).toEqual({ graceful: true, treeEmpty: true, treeSurvivors: 0, treeVerified: true, ...UNTRACKED });
     expect(pids.filter(alive)).toEqual([]);
     expect(await exit).toBe(7);
   });
@@ -111,7 +114,7 @@ describe('a stop ends the whole tree, and says so', () => {
     await until('level 1 to exit', () => (alive(pids[1]!) ? undefined : true));
     expect(alive(pids[2]!)).toBe(true);
     const verdict = await provider.stop({ graceMs: 100 });
-    expect(verdict.empty).toBe(true);
+    expect(verdict.treeEmpty).toBe(true);
     expect(pids.filter(alive)).toEqual([]);
   });
 });
@@ -265,7 +268,7 @@ describe('through the drivers, where a host enters', () => {
     const tree = await until('the tree', () => driver.processTree ?? undefined);
     expect(tree.providerPid).toBe(pids[0]);
     const verdict = await driver.stop({ graceMs: 100 });
-    expect(verdict).toMatchObject({ empty: true, survivors: 0, verified: true });
+    expect(verdict).toMatchObject({ treeEmpty: true, treeSurvivors: 0, treeVerified: true });
     expect(pids.filter(alive)).toEqual([]);
   });
 
@@ -280,7 +283,7 @@ describe('through the drivers, where a host enters', () => {
     const pids = await pidsIn(pidFile, 3);
     expect(transport.processTree?.providerPid).toBe(pids[0]);
     const verdict = await transport.stop({ graceMs: 100 });
-    expect(verdict).toMatchObject({ empty: true, survivors: 0, verified: true });
+    expect(verdict).toMatchObject({ treeEmpty: true, treeSurvivors: 0, treeVerified: true });
     expect(pids.filter(alive)).toEqual([]);
   });
 
@@ -297,7 +300,7 @@ describe('through the drivers, where a host enters', () => {
     await transport.start();
     const argv = await until('argv', () => (existsSync(argvFile) ? JSON.parse(readFileSync(argvFile, 'utf8')) as string[] : undefined));
     expect(argv).toEqual(['app-server', '--listen', 'stdio://']);
-    expect(await transport.stop({ graceMs: 100 })).toMatchObject({ empty: true, verified: true });
+    expect(await transport.stop({ graceMs: 100 })).toMatchObject({ treeEmpty: true, treeVerified: true });
   });
 
   it('ClaudeDriver hands the CLI --settings and --mcp-config paths it can open as given (0.21.0 sent them quoted on Windows)', async () => {
@@ -317,7 +320,7 @@ describe('through the drivers, where a host enters', () => {
       cwd: dir,
       binary: process.execPath,
       binaryArgs: [script],
-      permissionPrompts: { tools: ['Bash'] },
+      disabledMcpServers: ['other'],
       mcpServers: [{ name: 'probe', command: process.execPath, args: [], env: [] }],
     }, {});
     driver.start();
@@ -326,6 +329,6 @@ describe('through the drivers, where a host enters', () => {
     } : undefined));
     expect(seen.opened).toEqual({ '--settings': true, '--mcp-config': true });
     for (const flag of ['--settings', '--mcp-config']) expect(seen.argv[seen.argv.indexOf(flag) + 1]).not.toMatch(/^"|"$/);
-    expect(await driver.stop({ graceMs: 100 })).toMatchObject({ empty: true });
+    expect(await driver.stop({ graceMs: 100 })).toMatchObject({ treeEmpty: true });
   });
 });

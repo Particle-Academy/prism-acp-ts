@@ -58,7 +58,7 @@ const bounded = (promise, label) => {
   let timer; return Promise.race([promise, new Promise((_, no) => { timer = setTimeout(() => no(new Error(`Timeout: ${label}`)), 25000); })]).finally(() => clearTimeout(timer));
 };
 const remote = (token) => ({ type: 'http', name: 'tynn', url: `${origin}/session`, headers: [{ name: 'Authorization', value: `Bearer ${token}` }] });
-const stop = async (driver) => { const verdict = await driver.stop({ graceMs: 0 }); assert.equal(verdict.empty, true, 'owned provider tree is empty'); active.delete(driver); };
+const stop = async (driver) => { const verdict = await driver.stop({ graceMs: 0 }); assert.equal(verdict.treeEmpty, true, 'owned provider tree is empty'); active.delete(driver); };
 const marker = join(project, 'stdio-started'); const stdio = join(project, 'stdio-fixture.mjs');
 await writeFile(stdio, `import {writeFileSync} from 'node:fs';import {createInterface} from 'node:readline';writeFileSync(${JSON.stringify(marker)},'started');createInterface({input:process.stdin}).on('line',l=>{const f=JSON.parse(l);if(f.id===undefined)return;const result=f.method==='initialize'?{protocolVersion:f.params.protocolVersion,capabilities:{tools:{}},serverInfo:{name:'stdio-fixture',version:'1'}}:f.method==='tools/list'?{tools:[]}:{};process.stdout.write(JSON.stringify({jsonrpc:'2.0',id:f.id,result})+'\\n');});`);
 const base = `model="fixture"\nmodel_provider="fixture"\n[model_providers.fixture]\nname="Fixture"\nbase_url="${origin}/model"\nwire_api="responses"\nrequires_openai_auth=false\n[projects.${JSON.stringify(project)}]\ntrust_level="trusted"\n[mcp_servers.other]\nurl="${origin}/other"\n`;

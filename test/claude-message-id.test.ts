@@ -113,6 +113,14 @@ describe('Claude agent_message_chunk carries its assistant message id', () => {
     expect(first!.messageId).toMatch(/^prism_msg_/);
     expect(second!.messageId).not.toBe(first!.messageId);
   });
+
+  it('the error text of a local command is shown as the text of the command', () => {
+    const mapper = new ClaudeToAcp();
+    const frame = (content: string) => mapper.frame({ type: 'user', message: { role: 'user', content } });
+    expect(frame('<local-command-stderr>Error: no such file</local-command-stderr>')).toMatchObject([{ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Error: no such file' } }]);
+    expect(frame('<local-command-stderr></local-command-stderr>')).toEqual([]);
+    expect(frame('<local-command-stderr>mixed</local-command-stdout>')).toEqual([]);
+  });
 });
 
 class Transport implements CodexTransport {

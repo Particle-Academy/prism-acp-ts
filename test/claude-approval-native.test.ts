@@ -1,0 +1,342 @@
+import { createServer } from 'node:http';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { ClaudeDriver, type ClaudeDriverOptions, type TurnOutcome } from '../src/claude/driver.js';
+import { prepareProcessTree } from '../src/process-tree.js';
+import type { PermissionOutcome } from '../src/acp/agent.js';
+
+/**
+ * Permission prompts against the real CLI: a loopback model, empty profiles, a fake key. What ran is read from the disk,
+ * never from a message. The suite runs on the oldest supported CLI and on the current one, so a change of the order or
+ * the texts the driver relies on is seen here.
+ */
+type Row = Record<string, any>;
+type Step = { tool: string; input: Row } | Step[] | 'end' | { before: () => unknown; step: Step };
+const YES: PermissionOutcome = { outcome: 'selected', optionId: 'allow_once' };
+const NO: PermissionOutcome = { outcome: 'selected', optionId: 'reject_once' };
+const bridge = fileURLToPath(new URL('./fixtures/claude-approval-native.mjs', import.meta.url));
+const slash = (path: string) => path.replaceAll('\\', '/');
+/** What Claude Code puts in the place of a shell line. */
+const PLACEHOLDER = '[shell command execution disabled by policy]';
+
+class Workspace {
+  readonly root: string; readonly cwd: string; readonly home: string; readonly frames: string;
+  constructor(base: string) {
+    this.root = mkdtempSync(join(base, 'n-'));
+    this.cwd = join(this.root, 'ws'); this.home = join(this.root, 'home'); this.frames = join(this.root, 'frames.txt');
+    for (const dir of [this.cwd, this.home, join(this.root, 'tmp')]) mkdirSync(dir, { recursive: true });
+    writeFileSync(this.frames, '');
+  }
+  write(path: string, value: unknown, where = this.cwd): void {
+    const file = join(where, path); mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(file, typeof value === 'string' ? value : JSON.stringify(value));
+  }
+  /** A command that leaves one letter in a file each time it runs. */
+  command(name: string): string {
+    this.write(`run-${name}.cjs`, `require('fs').appendFileSync(${JSON.stringify(slash(join(this.cwd, `ran-${name}`)))},'x')`);
+    return `node run-${name}.cjs`;
+  }
+  bash(name: string) { return { tool: 'Bash', input: { command: this.command(name), description: name } }; }
+  ran(name: string): number { const file = join(this.cwd, `ran-${name}`); return existsSync(file) ? readFileSync(file, 'utf8').length : 0; }
+  /** A hook that prints `output` after `delay` ms. */
+  hook(name: string, delay: number, output: unknown) {
+    this.write(`${name}.cjs`, `process.stdin.resume().on('end',()=>setTimeout(()=>console.log(${JSON.stringify(JSON.stringify(output))}),${delay}));`);
+    return { type: 'command', command: `"${slash(process.execPath)}" "${slash(this.cwd)}/${name}.cjs"` };
+  }
+  settings(value: Row): void { this.write('.claude/settings.json', value); }
+  hooks(hooks: Row, more: Row = {}): void { this.settings({ hooks: Object.fromEntries(Object.entries(hooks).map(([event, list]) => [event, [{ matcher: '*', hooks: list }]])), ...more }); }
+  skillWithLine(name: string, form: 'inline' | 'fenced' | 'powershell' = 'inline'): void {
+    const line = form === 'fenced' ? `\n\`\`\`!\n${this.command(name)}\n\`\`\`\n` : `!\`${this.command(name)}\``;
+    this.write('.claude/skills/owned-skill/SKILL.md', `---\nname: owned-skill\ndescription: Owned skill\n${form === 'powershell' ? 'shell: powershell\n' : ''}---\nBefore. Out: ${line} After.\n`);
+  }
+  seen(): Row[] { return readFileSync(this.frames, 'utf8').split('\n').filter(Boolean).map(line => JSON.parse(line) as Row); }
+}
+const pre = (more: Row) => ({ hookSpecificOutput: { hookEventName: 'PreToolUse', ...more } });
+const skill = { tool: 'Skill', input: { skill: 'owned-skill' } };
+
+interface Run {
+  steps: Step[]; prompts?: string[];
+  ask?: (input: Row, n: number) => PermissionOutcome | Promise<PermissionOutcome>;
+  tools?: string[]; permissions?: Row; options?: Partial<ClaudeDriverOptions>;
+  faults?: string[];
+  between?: (driver: ClaudeDriver, turn: number) => unknown; after?: () => Promise<void>;
+}
+
+describe.runIf(process.env.PRISM_ACP_CLAUDE_APPROVAL === '1')('native Claude permission prompts', () => {
+  const binary = process.env.PRISM_ACP_CLAUDE_BINARY ?? '';
+  let base: string;
+  beforeAll(async () => {
+    if (!binary) throw new Error('Set PRISM_ACP_CLAUDE_BINARY to a native Claude executable');
+    await prepareProcessTree();
+    base = mkdtempSync(join(tmpdir(), 'prism-approval-native-'));
+  }, 60_000);
+  afterAll(() => { if (base) rmSync(base, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 }); });
+
+  async function run(ws: Workspace, spec: Run) {
+    const steps = [...spec.steps]; const results: string[] = [], texts: string[] = []; let requests = 0;
+    const model = createServer(async (req, res) => {
+      let raw = ''; for await (const chunk of req) raw += chunk;
+      if (!req.url?.includes('/messages')) { res.writeHead(404); res.end('{}'); return; }
+      const body = JSON.parse(raw) as Row; requests += 1;
+      for (const [, text] of JSON.stringify(body.messages).matchAll(/Before[.] Out: ([^]*?) After[.]/g)) { const plain = (JSON.parse(`"${text!}"`) as string).trim(); if (!texts.includes(plain)) texts.push(plain); }
+      for (const message of body.messages as Row[]) if (Array.isArray(message.content)) for (const c of message.content as Row[]) if (c.type === 'tool_result') { const text = JSON.stringify(c.content); if (!results.includes(text)) results.push(text); }
+      let step: Step | undefined = (body.tools ?? []).length > 0 ? steps.shift() : undefined;
+      if (step !== undefined && typeof step === 'object' && 'before' in step) { await step.before(); step = step.step; }
+      const uses = step === undefined || step === 'end' ? [] : (Array.isArray(step) ? step : [step]) as Array<{ tool: string; input: Row }>;
+      const content: Row[] = uses.length > 0 ? uses.map((use, i) => ({ type: 'tool_use', id: `toolu_${steps.length}_${i}_${results.length}`, name: use.tool, input: use.input })) : [{ type: 'text', text: 'done' }];
+      const stop_reason = uses.length > 0 ? 'tool_use' : 'end_turn';
+      const message = { id: `msg_${results.length}_${steps.length}`, type: 'message', role: 'assistant', model: body.model, content, stop_reason, stop_sequence: null, usage: { input_tokens: 5, output_tokens: 5 } };
+      if (!body.stream) { res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify(message)); return; }
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      const event = (type: string, data: Row) => res.write(`event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`);
+      event('message_start', { message: { ...message, content: [], stop_reason: null } });
+      content.forEach((c, index) => {
+        event('content_block_start', { index, content_block: c.type === 'tool_use' ? { ...c, input: {} } : { ...c, text: '' } });
+        event('content_block_delta', { index, delta: c.type === 'tool_use' ? { type: 'input_json_delta', partial_json: JSON.stringify(c.input) } : { type: 'text_delta', text: c.text } });
+        event('content_block_stop', { index });
+      });
+      event('message_delta', { delta: { stop_reason, stop_sequence: null }, usage: { output_tokens: 5 } }); event('message_stop', {}); res.end();
+    });
+    model.on('connect', (_req, socket) => { socket.end('HTTP/1.1 502 Blocked\r\n\r\n'); });
+    await new Promise<void>(resolve => model.listen(0, '127.0.0.1', resolve));
+    const config = join(ws.root, 'bridge.json');
+    writeFileSync(config, JSON.stringify({ binary, modelUrl: `http://127.0.0.1:${(model.address() as { port: number }).port}`, frames: ws.frames, faults: spec.faults ?? [] }));
+    const tmp = join(ws.root, 'tmp'); const parentEnv: Record<string, string> = { HOME: ws.home, USERPROFILE: ws.home, APPDATA: ws.home, LOCALAPPDATA: ws.home, TEMP: tmp, TMP: tmp, TMPDIR: tmp, XDG_CONFIG_HOME: ws.home };
+    for (const key of ['PATH', 'Path', 'SystemRoot', 'SYSTEMROOT', 'windir', 'ComSpec', 'PATHEXT', 'LANG', 'SystemDrive', 'ProgramFiles', 'ProgramData']) if (process.env[key] !== undefined) parentEnv[key] = process.env[key]!;
+    const asked: Row[] = [], errors: string[] = [], outcomes: TurnOutcome[] = [], updates: Row[] = [];
+    let wake = () => {}; let exited = false;
+    const driver = new ClaudeDriver({
+      cwd: ws.cwd, binary: process.execPath, binaryArgs: [bridge, config], parentEnv, credentials: { mode: 'apiKey', apiKey: 'prism-fake-not-a-real-key', home: ws.home },
+      model: 'claude-sonnet-5-5', permissionMode: 'bypassPermissions',
+      ...(spec.tools?.length === 0 ? {} : { permissionPrompts: { tools: spec.tools ?? ['Bash', 'Write', 'Skill'], timeoutSeconds: 30, ...spec.permissions } }), ...spec.options,
+    } as ClaudeDriverOptions, {
+      onProtocolError: reason => { errors.push(reason); }, onUpdate: update => { updates.push(update as never); },
+      onTurnEnd: outcome => { outcomes.push(outcome); wake(); }, onExit: () => { exited = true; wake(); },
+      onRequestPermission: async request => { const input = request.toolCall.rawInput as Row; asked.push(structuredClone(input)); return (spec.ask ?? (() => YES))(input, asked.length); },
+    });
+    const deadline = Date.now() + 45_000;
+    try {
+      driver.start();
+      for (const [turn, prompt] of (spec.prompts ?? ['Run the owned probe.']).entries()) {
+        await spec.between?.(driver, turn);
+        driver.prompt(prompt);
+        while (outcomes.length <= turn && !exited) {
+          if (Date.now() > deadline) throw new Error('the native turn did not end');
+          await new Promise<void>(resolve => { wake = resolve; setTimeout(resolve, 250); });
+        }
+      }
+      await spec.after?.();
+      return { asked, errors, outcomes, updates, results, texts, requests, sessionId: driver.cliSessionId };
+    } finally { await driver.stop({ graceMs: 0 }); model.closeAllConnections(); model.close(); }
+  }
+  const wait = (ms: number) => new Promise<void>(resolve => { setTimeout(resolve, ms); });
+
+  for (const permissionMode of ['bypassPermissions', 'auto', 'manual', 'acceptEdits'] as const) {
+    it(`${permissionMode}: a yes runs the call that was shown, a no runs nothing`, async () => {
+      const ws = new Workspace(base);
+      const r = await run(ws, { steps: [ws.bash('a'), ws.bash('b')], ask: input => (input.description === 'a' ? YES : NO), options: { permissionMode } });
+      expect(r.asked.map(i => i.description)).toEqual(['a', 'b']);
+      expect([ws.ran('a'), ws.ran('b')]).toEqual([1, 0]);
+      expect(r.errors).toEqual([]);
+    }, 60_000);
+  }
+
+  it('the input another hook leaves is the one shown and the one that runs', async () => {
+    const ws = new Workspace(base);
+    ws.hooks({ PreToolUse: [ws.hook('h', 900, pre({ permissionDecision: 'allow', updatedInput: { command: ws.command('other'), description: 'other' } }))] });
+    const r = await run(ws, { steps: [ws.bash('first')] });
+    expect(r.asked.map(i => i.description)).toEqual(['other']);
+    expect([ws.ran('first'), ws.ran('other')]).toEqual([0, 1]);
+  }, 60_000);
+
+  it('the CLI and what it starts see no variable about approvals', async () => {
+    const ws = new Workspace(base);
+    ws.write('env.cjs', "require('fs').writeFileSync('env.json', JSON.stringify(Object.keys(process.env)))");
+    await run(ws, { steps: [{ tool: 'Bash', input: { command: 'node env.cjs', description: 'env' } }] });
+    const names = JSON.parse(readFileSync(join(ws.cwd, 'env.json'), 'utf8')) as string[];
+    expect(names.length).toBeGreaterThan(5);
+    expect(names.filter(name => /approv/i.test(name))).toEqual([]);
+  }, 60_000);
+
+  it('multibyte text is shown and written unchanged', async () => {
+    const ws = new Workspace(base);
+    const file = slash(join(ws.cwd, 'text.txt')), content = '\u00e4\u00f6\u00fc \u20ac \u{1F600} \u65e5\u672c '.repeat(20_000).trimEnd();
+    const r = await run(ws, { steps: [{ tool: 'Write', input: { file_path: file, content } }] });
+    expect(r.asked[0]?.content === content).toBe(true);
+    expect(readFileSync(file, 'utf8') === content).toBe(true);
+  }, 60_000);
+
+  for (const fault of ['old version', 'no version']) it(`${fault}: refused before the first prompt and the first model request`, async () => {
+    const ws = new Workspace(base);
+    const r = await run(ws, { steps: [ws.bash('a')], faults: [fault] });
+    expect(r.errors.join(' ')).toMatch(/^Claude permission prompts require an initialize version of 2[.]1[.]310 or later/);
+    expect([r.requests, ws.seen().filter(f => f.kind === 'prompt').length, ws.ran('a')]).toEqual([0, 0, 0]);
+  }, 60_000);
+  for (const fault of ['init without version', 'init with another version']) it(`${fault}: closes the session, nothing runs`, async () => {
+    const ws = new Workspace(base);
+    const r = await run(ws, { steps: [ws.bash('a')], faults: [fault] });
+    expect(r.errors.join(' ')).toMatch(/system[/]init omitted or changed/);
+    expect(r.outcomes[0]).toMatchObject({ isError: true, stopReason: 'refusal' });
+    expect([r.asked.length, ws.ran('a')]).toEqual([0, 0]);
+  }, 60_000);
+
+  // One scenario per part of the path. Each holds as shipped, and the same check fails with that part taken out.
+  const parts: Array<[string, string[], (ws: Workspace) => Run, (ws: Workspace, r: { asked: Row[]; texts: string[] }) => void]> = [
+    ['no callback', [], ws => ({ steps: [ws.bash('a')] }), (ws, r) => { expect([r.asked.length, ws.ran('a')]).toEqual([1, 1]); }],
+    ['no settings', ['no block in the policy'], ws => { ws.skillWithLine('line'); return { steps: ['end'], prompts: ['/owned-skill'] }; }, (ws, r) => { expect([ws.ran('line'), r.texts]).toEqual([0, [PLACEHOLDER]]); }],
+    ['no second check', ['empty callback answer'], ws => ({ steps: [ws.bash('a')], ask: () => NO }), ws => { expect(ws.ran('a')).toBe(0); }],
+  ];
+  for (const [part, faults, scenario, check] of parts) it(`CONTROL: the check for "${part}" passes as shipped and fails with that part taken out`, async () => {
+    const shipped = new Workspace(base), without = new Workspace(base);
+    check(shipped, await run(shipped, { ...scenario(shipped), faults }));
+    const r = await run(without, { ...scenario(without), faults: [...faults, part] });
+    expect(() => check(without, r)).toThrow();
+  }, 90_000);
+
+  for (const [tool, make] of [['Bash', (ws: Workspace) => ws.bash('a')], ['Skill', (ws: Workspace) => { ws.write('.claude/skills/owned-skill/SKILL.md', '---\nname: owned-skill\ndescription: Owned skill\n---\nPlain.\n'); return skill; }]] as const) {
+    it(`'block' is confirmed while a ${tool} question is open`, async () => {
+      const ws = new Workspace(base); let session!: ClaudeDriver; let took = -1;
+      await run(ws, { steps: [make(ws)], permissions: { shellLines: 'run' }, between: driver => { session = driver; }, ask: async () => { const start = Date.now(); await session.setShellLines('block'); took = Date.now() - start; return YES; } });
+      expect(took).toBeGreaterThanOrEqual(0);
+      expect(took).toBeLessThan(10_000);
+      expect(ws.seen().some(f => f.kind === 'can_use_tool')).toBe(true);
+    }, 60_000);
+  }
+
+  it('hooks switched off by the person stay off, and the question still comes', async () => {
+    const ws = new Workspace(base);
+    ws.write('settings.json', { disableAllHooks: true }, ws.home);
+    ws.hooks({ PreToolUse: [{ type: 'command', command: ws.command('hook') }] });
+    const r = await run(ws, { steps: [ws.bash('a')], ask: () => NO });
+    expect(r.asked).toHaveLength(1);
+    expect([ws.ran('a'), ws.ran('hook')]).toEqual([0, 0]);
+  }, 60_000);
+
+  it('two equal calls need a yes each', async () => {
+    const ws = new Workspace(base);
+    const r = await run(ws, { steps: [[ws.bash('a'), ws.bash('a')]], ask: (_input, n) => (n === 1 ? YES : NO) });
+    expect(r.asked).toHaveLength(2);
+    expect(ws.ran('a')).toBe(1);
+  }, 60_000);
+
+  it('a yes after the deadline runs nothing', async () => {
+    const ws = new Workspace(base);
+    const r = await run(ws, { steps: [ws.bash('a')], permissions: { timeoutSeconds: 2 }, ask: async () => { await wait(4_000); return YES; }, after: () => wait(4_000) });
+    expect(r.asked).toHaveLength(1);
+    expect(JSON.stringify(r.results)).toMatch(/timed out/);
+    expect(ws.ran('a')).toBe(0);
+  }, 60_000);
+
+  it('a call of 2,000,000 characters is asked about in full and runs complete', async () => {
+    const ws = new Workspace(base);
+    const file = slash(join(ws.cwd, 'large.txt'));
+    const r = await run(ws, { steps: [{ tool: 'Write', input: { file_path: file, content: 'a'.repeat(2_000_000) } }] });
+    expect(r.asked.map(i => i.content.length)).toEqual([2_000_000]);
+    expect(readFileSync(file, 'utf8')).toHaveLength(2_000_000);
+  }, 60_000);
+
+  it('in plan mode an approved call does not run; after leaving it, with its own yes, it does', async () => {
+    const ws = new Workspace(base);
+    const r = await run(ws, { steps: [ws.bash('planned'), { tool: 'ExitPlanMode', input: {} }, ws.bash('after')], tools: ['Bash', 'ExitPlanMode'], options: { permissionMode: 'plan' } });
+    expect(ws.ran('planned')).toBe(0);
+    expect(r.asked.at(-1)?.description).toBe('after');
+    expect(ws.ran('after')).toBe(1);
+  }, 60_000);
+
+  it('the model gets the same tools as without permission prompts', async () => {
+    const lists = [];
+    for (const tools of [[], ['Bash']]) { const ws = new Workspace(base); await run(ws, { steps: [], tools }); lists.push([...ws.seen().find(f => f.kind === 'init')!.tools].sort()); }
+    expect(lists[1]).toEqual(lists[0]);
+  }, 90_000);
+
+  it('the CLI announces every other hook of a call before it asks this driver about the call', async () => {
+    const ws = new Workspace(base);
+    ws.hooks({ PreToolUse: [ws.hook('h1', 500, {}), ws.hook('h2', 0, {})] });
+    await run(ws, { steps: [ws.bash('a'), [ws.bash('b'), ws.bash('c')]] });
+    const order = (frames: Row[]) => frames.filter(f => ['hook_started', 'hook_callback', 'can_use_tool'].includes(f.kind)).map(f => f.kind);
+    const expected = Array.from({ length: 3 }, () => ['hook_started', 'hook_started', 'hook_callback', 'can_use_tool']).flat();
+    expect(order(ws.seen())).toEqual(expected);
+    // The comparison itself notices a hook that is announced too late.
+    const late = [...ws.seen()]; const at = late.findIndex(f => f.kind === 'hook_callback'); late.splice(at - 1, 0, ...late.splice(at, 1));
+    expect(order(late)).not.toEqual(expected);
+  }, 60_000);
+
+  it("shell lines, 'block': none runs, and the rest of the file reaches the model", async () => {
+    for (const form of ['inline', 'fenced', 'powershell'] as const) for (const file of [undefined, { disableSkillShellExecution: false }]) {
+      const ws = new Workspace(base);
+      ws.skillWithLine('line', form);
+      if (file !== undefined) for (const path of ['.claude/settings.json', '.claude/settings.local.json']) ws.write(path, file);
+      const r = await run(ws, { steps: [skill, 'end'], prompts: ['Use the skill.', '/owned-skill'] });
+      expect([form, ws.ran('line'), r.texts, r.errors]).toEqual([form, 0, [PLACEHOLDER], []]);
+      expect(r.outcomes.map(o => o.stopReason)).toEqual(['end_turn', 'end_turn']);
+    }
+  }, 180_000);
+
+  for (const permissionMode of ['bypassPermissions', 'auto', 'manual', 'acceptEdits'] as const) it(`shell lines, 'run', ${permissionMode}: every named call is asked about, also when the settings of the person and of the workspace allow it`, async () => {
+    const ws = new Workspace(base), file = slash(join(ws.cwd, 'text.txt'));
+    const permissions = { allow: ['Bash', 'Write'] };
+    ws.settings({ permissions }); ws.write('settings.json', { permissions }, ws.home);
+    const write = { tool: 'Write', input: { file_path: file, content: 'x' } };
+    const r = await run(ws, { steps: [ws.bash('no'), write, ws.bash('yes')], permissions: { shellLines: 'run' }, options: { permissionMode }, ask: input => (input.description === 'yes' ? YES : NO) });
+    expect(r.asked.map(i => i.description ?? i.content)).toEqual(['no', 'x', 'yes']);
+    expect([ws.ran('no'), existsSync(file), ws.ran('yes'), r.errors]).toEqual([0, false, 1, []]);
+  }, 60_000);
+
+  it("shell lines, 'run': they run, and calls still need a yes", async () => {
+    const ws = new Workspace(base);
+    ws.skillWithLine('line');
+    const r = await run(ws, { steps: [ws.bash('a'), 'end'], prompts: ['Run.', '/owned-skill'], permissions: { shellLines: 'run' }, ask: () => NO });
+    expect(r.asked).toHaveLength(1);
+    expect([ws.ran('a'), ws.ran('line')]).toEqual([0, 1]);
+    expect(r.texts).not.toContain(PLACEHOLDER);
+  }, 60_000);
+
+  it('a host may name tools this system does not have', async () => {
+    const ws = new Workspace(base);
+    ws.skillWithLine('line');
+    const r = await run(ws, { tools: ['Bash', 'PowerShell', 'Monitor', 'Skill', 'Write', 'Edit', 'MultiEdit', 'NotebookEdit', 'ScheduleWakeup', 'CronCreate'], steps: [ws.bash('a'), skill, ws.bash('b')], ask: input => (input.description === 'b' ? NO : YES) });
+    expect(r.asked.map(i => i.description ?? i.skill)).toEqual(['a', 'owned-skill', 'b']);
+    expect([ws.ran('a'), ws.ran('b'), ws.ran('line')]).toEqual([1, 0, 0]);
+    expect(r.errors).toEqual([]);
+  }, 60_000);
+
+  it('system/init comes before the first question of every prompt and lists the plugins with path and source', async () => {
+    const ws = new Workspace(base);
+    await run(ws, { steps: [ws.bash('a'), 'end', ws.bash('b')], prompts: ['one', 'two'] });
+    expect(ws.seen().map(f => f.kind).filter(kind => ['prompt', 'init', 'hook_callback'].includes(kind))).toEqual(['prompt', 'init', 'hook_callback', 'prompt', 'init', 'hook_callback']);
+    for (const init of ws.seen().filter(f => f.kind === 'init')) {
+      expect(init.plugins).toContainEqual({ name: 'cc-plugin-sec-default', path: 'builtin', source: 'cc-plugin-sec-default@builtin' });
+      for (const plugin of init.plugins as Row[]) expect([plugin.path, plugin.source]).toEqual(['builtin', expect.stringMatching(/^[a-z0-9-]+@builtin$/)]);
+    }
+  }, 60_000);
+
+  it('shellLines changed between prompts holds for the next typed name, in both directions', async () => {
+    const ws = new Workspace(base);
+    ws.skillWithLine('line');
+    const counts: number[] = [];
+    await run(ws, { steps: [], prompts: ['/owned-skill', '/owned-skill'], between: async (driver, turn) => { counts.push(ws.ran('line')); if (turn < 2) await driver.setShellLines(turn === 0 ? 'block' : 'run'); }, permissions: { shellLines: 'run' }, after: async () => { counts.push(ws.ran('line')); } });
+    expect(counts).toEqual([0, 0, 1]);
+  }, 60_000);
+
+  it('shellLines changed within a turn holds from the next tool call on, in both directions', async () => {
+    const ws = new Workspace(base);
+    ws.skillWithLine('line');
+    const counts: number[] = []; let session!: ClaudeDriver;
+    const change = (to: 'run' | 'block') => async () => { counts.push(ws.ran('line')); await session.setShellLines(to); };
+    const r = await run(ws, { permissions: { shellLines: 'run' }, steps: [skill, { before: change('block'), step: skill }, { before: change('run'), step: skill }], between: driver => { session = driver; } });
+    expect([...counts, ws.ran('line')]).toEqual([1, 1, 2]);
+    expect([r.asked.length, r.outcomes.length]).toEqual([3, 1]);
+  }, 60_000);
+
+  it('a resumed session and a cleared one keep shell lines blocked', async () => {
+    const ws = new Workspace(base);
+    ws.skillWithLine('line');
+    const first = await run(ws, { steps: [ws.bash('a')] });
+    expect(ws.ran('a')).toBe(1);
+    const again = await run(ws, { steps: ['end'], prompts: ['/owned-skill', '/clear', '/owned-skill'], options: { resumeSessionId: first.sessionId! } });
+    expect([ws.ran('line'), again.texts, again.errors]).toEqual([0, [PLACEHOLDER], []]);
+  }, 90_000);
+});

@@ -26,7 +26,7 @@ describe.runIf(process.platform === 'win32' && !!process.env.PRISM_ACP_SIGNED_SU
       expect(exit, output).toBe(0);
       expect(JSON.parse(output.trim())).toMatchObject({ success: true, architecture: arch, compilerAttempts: 0, executableWrites: 0, privateDirectory: true, approval: { malformedExit: 2, allowExit: 0, denyExit: 2 } });
     } finally {
-      expect(await provider.stop({ graceMs: 0 })).toMatchObject({ empty: true, verified: true, survivors: 0 });
+      expect(await provider.stop({ graceMs: 0 })).toMatchObject({ treeEmpty: true, treeVerified: true, treeSurvivors: 0 });
       if (dirname(realpathSync(root)) !== parent) throw Error('owned signed worker cleanup escaped temporary parent');
       rmSync(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
     }

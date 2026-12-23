@@ -14,7 +14,7 @@ from an agent instead of guessing it from bytes on a pseudo-terminal: session
 state, streaming assistant output with thought content separable, tool calls
 with status, a plan that changes in place, token usage and cost. Codex can raise
 mid-turn permission requests for the client to answer. Claude can do so for the
-tools explicitly configured through its optional `permissionPrompts` hook.
+tools explicitly named in its optional `permissionPrompts`.
 
 ```sh
 npm install @particle-academy/prism-acp
@@ -279,7 +279,7 @@ it back on.
 **Claude Code.** Every launch passes `--settings` with
 `{"disableRemoteControl": true}`. That covers a session, a resumed session,
 `nativeTools: 'none'`, and the short launch `listModels('claude')` makes. When the
-driver already writes a private settings file (for approval hooks or
+driver already writes a private settings file (for
 `disabledMcpServers`), the key is merged into that file and written last, so the
 file keeps the driver's other keys. Otherwise the value is passed inline. There is
 exactly one `--settings` on the argv. A `binaryArgs` entry of `--settings`,
@@ -692,33 +692,221 @@ new ClaudeDriver({ cwd, permissionPrompts: { tools: ['Bash', 'WebFetch'] } }, {
 ```
 
 Each matching call waits for the answer: **Allow once** runs it, anything else (Deny, a cancel, an unknown option, no
-handler) denies it, and the denial reason reaches the model. It is a PreToolUse command hook supplied for this one
-invocation with `--settings`, talking to the driver over a private socket with a token that travels only in the
-environment. The hook accepts Claude Code **2.1.295 or later**; **2.1.310** is tested in native Windows/Linux CI. In that version,
-`onFailure: "block"` blocks failures and timeouts, but an empty or plain-text exit0 still runs the tool. An exit adapter
-therefore accepts only the script's reserved explicit-allow status; a worker validates the complete decision before
-any allow reaches Claude. Missing, extra or malformed output, cancellation, errors and expired approvals deny.
-The driver holds prompts and EOF until control initialize reports a valid version of at least 2.1.295. Missing,
-unparseable or older versions, initialize errors/timeouts, and later system/init version omissions/changes close the
-session. Versions 2.1.295–2.1.309 are accepted on Anthropic's documented `onFailure` semantics and have not been measured
-by this suite. `system/init` arrives after the first user prompt on 2.1.310, so its version alone cannot gate that prompt.
+handler) denies it, and the denial reason reaches the model. The driver waits until the other PreToolUse hooks
+announced for a call have ended, shows the input they leave behind, and answers with that input. A yes counts for one
+call.
 
-The launch settings written for `permissionPrompts` now also state `disableAllHooks: false`. In launches with
-`permissionPrompts`, hooks from settings files and from enabled plugins run even if `disableAllHooks` is set in user,
-project or local settings. To keep a project's hooks out, pass `settingSources` without `project` and `local`; that also
-leaves out the project's other settings, its permission rules included, and the plugins enabled there. Hooks of plugins
-passed with `pluginDirs` run with every `settingSources` value.
+Everything travels on the CLI's own stdin and stdout. The driver registers a PreToolUse callback in the control
+`initialize` request and sets an ask rule for the same tools, so the CLI asks the driver a second time right before the
+call (with the default `shellLines: 'block'`). That second answer allows only a call the person has approved. Prompts are
+held until the CLI has confirmed this setup, and nobody is asked before the CLI's `system/init` has shown that its own
+plugin guard is in place. Without the confirmation the session ends. A command that
+runs in the CLI's sandbox is asked about as well: the callback asks. The driver also turns the sandbox setting
+`autoAllowBashIfSandboxed` off, as a second layer.
 
-Inside Electron, the hook runs the app executable with `ELECTRON_RUN_AS_NODE=1` for that hook only. The script removes
-the flag before its worker or any child starts; the POSIX supervisor also removes its injected flag before starting
-a provider. Hook paths are passed as arguments rather than interpolated into shell commands. Windows uses an approval
-mode in the shipped native C# supervisor; POSIX uses `/bin/sh`. Windows x64 and ARM64 executables are built
-reproducibly in CI and verified against pinned Authenticode image digests before every use. There is no runtime
-compiler, executable cache or interpreter fallback. Missing, quarantined or altered executables refuse startup. Its byte
-handles preserve JSON output, and a per-call Job Object ends helper descendants when the adapter exits. If an Electron
-build disables Node mode, the call denies. An app can supply
-`permissionPrompts.nodePath` as a trusted absolute ordinary Node executable instead. This option belongs to app
-configuration and must never come from model or ACP client input.
+**At launch only.** `permissionPrompts` and its guard are fixed when the CLI starts. To move between "all tools" and "ask"
+or "edits only", start a new driver that resumes the same conversation.
+
+**Version.** Claude Code **2.1.310 or later** (only with `permissionPrompts`). A missing, unparseable or older version in
+control initialize is refused before the first prompt (see [below](#when-a-session-does-not-start)); a later `system/init` that omits or changes the version closes the
+session. CI runs the real CLI on 2.1.310 and 2.1.354, on Windows and Linux; a daily run checks the current release.
+
+**Permission modes.** The person is asked in `default`, `acceptEdits`, `auto` and `bypassPermissions` (`manual` is reported
+by the CLI as `default`). In `plan`, in `dontAsk` and in a mode this package does not know, a named tool is denied
+without a question. The mode is read for every call.
+
+**Length.** A call is shown complete or not at all. Text that is executed as it stands (the command of `Bash`,
+`PowerShell` and `Monitor`, the script of `Workflow`) may have 100,000 characters, and a whole input 16,000,000 bytes as
+JSON. A longer one is denied without a question, and the failed `tool_call_update` carries
+`_meta["particle.academy/input_too_long"]` = `{ code: 'input_too_long', limit: 'executed_text' | 'whole_input', size, max,
+unit: 'characters' | 'bytes' }` (`META_INPUT_TOO_LONG`). The driver never shortens what it hands over. If your client shows
+less than the whole text, saying so to the person is your client's job.
+
+### Shell lines in skills and command files
+
+A skill or a command file can contain lines that the CLI itself runs in a shell while it loads the file
+(`` !`command` ``). `permissionPrompts.shellLines` decides about them:
+
+- `'block'` (default): they do not run. The CLI puts `[shell command execution disabled by policy]` in their place, and
+  the rest of the file reaches the model. This is the CLI's own setting `disableSkillShellExecution`, which Anthropic
+  documents as not covering skills that are bundled with the CLI or come from managed settings. The driver states it
+  twice, in the launch policy and by control request, and checks before each prompt that it is in effect.
+- `'run'`: they run **without a question**. Calls to the named tools are still asked about, in every permission mode and
+  also when an allow rule matches. The ask rule and the second check are off in this setting, and an approval then does not cover an input that a hook of the workspace changes after the question. Use `'run'` only for a
+  workspace whose skills and hooks you trust.
+
+**How the driver checks it.** A managed setting of the machine can outrank the settings of the driver. With `'block'` the
+driver asks Claude Code for its effective settings, which can hold environment values; it takes two booleans, keeps
+nothing, sends nothing. The two are `disableSkillShellExecution`, which must be `true`, and
+`sandbox.autoAllowBashIfSandboxed`, which must be `false`. It asks before each prompt is written, at every `system/init`,
+when the settings are sent and before each yes is passed on. If either has another value, or the answer is an error, not
+usable or later than ten seconds, the prompt is not sent and the session ends with the code `skill_shell_not_blocked`.
+With `'run'` the driver does not ask. A managed setting that changes in the few milliseconds between the answer and the
+moment the CLI loads the file is not seen.
+
+Name `Bash` and `PowerShell` in `tools` as well: the ask rules cover only the tools you name, and they are what refuses a
+shell line should the setting not hold.
+
+`driver.setShellLines('run' | 'block')` changes the setting on a running session, and `driver.shellLines` reads it. It is a
+library method for the host; there is no ACP request for it. **A session launched with `'block'` cannot change to
+`'run'`**, because its launch policy holds the block: start a new driver that resumes the conversation. One launched with
+`'run'` can change in both directions.
+
+The promise resolves after the CLI has confirmed the change. For tool calls the change holds from the next call on, also
+within the running turn; for a typed `/name` from the next prompt on. It rejects within 30 seconds with a
+`ShellLinesError` whose `code` is `shell_lines_refused`, `shell_lines_no_answer`, `shell_lines_question_open` or
+`shell_lines_unavailable`. After a refused change to `'run'` the session goes on with `'block'`. A refused change to
+`'block'`, one that does not take effect, and any change the CLI does not answer end the session. In a session that goes on
+without the launch policy (see below) every change fails with `shell_lines_unavailable`, and the setting of the launch
+holds.
+
+### Plugins
+
+A plugin can bring a **module**: code that runs inside the CLI and takes part in decisions about tools. With
+`permissionPrompts` the driver therefore gives the CLI a launch policy (`--managed-settings`). While a policy is in force
+the CLI puts its own guard before all modules: a module can still deny a call, and it cannot answer for the person.
+The policy carries a deny rule with a random name. The driver asks the CLI for its rules before the first prompt goes out,
+at every `system/init`, before each yes is passed on and, with `'block'`, before each prompt, and looks for that rule as a
+policy's rule. This shows that the policy is **listed**, not that it is enforced. Of that list nothing else is kept.
+On top of that, only plugins the host permits may be loaded:
+
+```ts
+new ClaudeDriver({
+  cwd,
+  pluginDirs: ['/opt/my-app/plugins/tools'],
+  permissionPrompts: {
+    tools: ['Bash', 'Write', 'Edit', 'Skill'],
+    plugins: {
+      // Both lists come from the person's own user settings, never from the workspace.
+      marketplaces: [{ name: 'team', source: { source: 'github', repo: 'acme/plugins' } }],
+      allowed: [{ path: '/home/me/.claude/plugins/cache/team/review/1.2.0', source: 'review@team' }],
+    },
+  },
+}, events);
+```
+
+- **A host that passes nothing here gets a session without other plugins:** apart from `pluginDirs` and what is built into
+  the CLI none is loaded, the person's own installed ones included. The driver does not look them up; pass the lists at
+  each start.
+- **`marketplaces`** is passed on as the CLI's `strictKnownMarketplaces`. Plugins of other marketplaces, of every skills
+  folder and modules the agent wrote itself (`<config directory>/dev-mods/`) are not loaded. That includes the
+  person's own skills-folder plugins, which no list can permit. The default is `[]`, which permits no marketplace. `driver.droppedMarketplaces` names the entries that were left out: `in_workspace`,
+  `not_resolved` or `unsupported_source`.
+- **`allowed`** and `pluginDirs` are compared with every `system/init`, by real path and source together, never by name; a path
+  through a link and the real one match each other. Any other plugin ends the session, **after its load-time code has
+  run**. What keeps a plugin from being loaded is the list of marketplaces, `disabled`, or `settingSources: ['user']` for
+  those a project enables. Installed plugins live in a folder that carries their version, so read the paths at each start.
+- **`disabled`** switches plugins off by id (`'review@team'`), for example those a project enables and the person does not.
+  They go into the launch settings, which outrank the project's settings. One that is loaded all the same ends the session.
+- **`pluginDirs`** must be existing folders outside the workspace and outside `dev-mods`, after links are resolved.
+  Otherwise `start()` throws a `PluginGuardError` with the code `host_plugin_dir_in_workspace` or `host_plugin_dir_unusable`.
+  A zip file is not accepted, because the CLI unpacks it to a folder that changes with every start.
+- **Resuming.** Modules the agent wrote in a session are loaded again with it. `start()` therefore throws a
+  `PluginGuardError` with the code `dev_mods_present_on_resume` when `<config directory>/dev-mods/<session id>` is not
+  empty. Remove or move that folder with the person's consent, then resume. After `/clear` the conversation has a new id:
+  resume with the one the driver reports then (`driver.cliSessionId`).
+- **`continueWithoutPolicy`** (default `false`) is for machines whose managed settings replace the launch policy. By default
+  the session ends there before the first prompt. With `true` it goes on as long as the CLI's guard is there, and
+  `onProtocolError` reports `our_policy_not_in_force` once with `recoverable: true`. The report comes before the first prompt
+  is written: `cancel()` or `stop()` inside the callback keeps it back. `unprotected` names what is missing then:
+  `marketplace_list`, `dev_mods_block` and, with `shellLines: 'run'`, `skill_shell_block`. Set it only after the host has read the machine's managed settings itself.
+  It does not help where these allow rules from managed settings only (`allowManagedPermissionRulesOnly`), because the
+  second check needs a rule of the driver; the session ends there.
+
+When a session ends because of its plugins, `onProtocolError` gets the detail as `pluginGuard`, and so does the
+`TurnOutcome` if a turn was open. A later `prompt()` throws a `PluginGuardError` with the same detail in `problem`. These
+strings are stable:
+
+| `code` | `reason` | meaning |
+|---|---|---|
+| `plugin_not_allowed` | | a plugin was loaded that the host does not permit; `plugin` has its name, path and source |
+| `plugin_guard_not_effective` | `our_policy_not_in_force` | at the start the CLI does not list the launch policy, or gives no answer: another policy replaced it or the CLI ignored the flag. Known before the first prompt |
+| `plugin_guard_not_effective` | `policy_displaced` | the policy was listed at the start and is not any more |
+| `plugin_guard_not_effective` | `guard_absent` | `system/init` does not show the CLI's guard. The CLI sends it after it has received a prompt, before the first tool call |
+| `skill_shell_not_blocked` | | with `shellLines: 'block'` the CLI does not confirm that shell lines are blocked in effect. The prompt it was asked for was not sent |
+
+`start()` throws a `PluginGuardError` with `host_plugin_dir_in_workspace`, `host_plugin_dir_unusable` or
+`dev_mods_present_on_resume`. None of these strings says that a policy overrides the CLI's guard: that is not detected.
+
+`TurnOutcome.pluginGuard.noToolRan` is `true` when no tool call of the agent had appeared in that turn. A client can then
+offer to send the same prompt again. It is absent as soon as a call had appeared. It says nothing about code that a
+plugin ran by itself while it was loaded.
+
+**What this does not cover:**
+
+- The code of a module runs when the CLI loads it, before `system/init` and before any check. Comparing `system/init`
+  ends the session; it cannot take back what that code did. Name `Write`, `Edit` and `Skill` in `tools` and show paths in
+  plugin folders with care. A command the person approves can still write there.
+- **MCP servers of the project** (`.mcp.json`) are programs the CLI starts by itself, and no question comes before that.
+  `disabledMcpServers: ['name']` keeps named ones out. `strictMcpConfig: true` keeps all out that the host does not pass;
+  that includes the person's own servers, so pass those in `mcpServers`. Skills stay in both cases.
+- The files of a permitted plugin are not compared again when they change later. An agent that may write outside the
+  workspace, as with `bypassPermissions` or an approved command, can change them. Put plugin folders where the agent
+  cannot write.
+- Whether the CLI's guard is there is known only from `system/init`, which comes after the prompt was written and before
+  the first tool call. A missing guard therefore shows as `our_policy_not_in_force` when the policy is not listed either,
+  and as `guard_absent` only when the session got as far as `system/init`.
+- A policy that is listed and tells the guard to give way is **not detected**, and no reason stands for it. A host that
+  has to exclude it must read the machine's managed settings itself.
+- The CLI announces no change of its policies. One that comes in during a turn is seen at the next yes or the next
+  `system/init`, not before.
+- Where the launch policy is ignored, the control request still blocks shell lines, and the check before each prompt ends a
+  session in which a managed setting outranks it.
+- Tools that are not named in `tools` are not asked about. If the CLI starts one before `system/init` was
+  compared, ending the session is all that stops it.
+
+**Order of the reports.** When a session ends for one of these reasons, `onProtocolError` comes first, then `onTurnEnd`
+for every open turn, then `onExit`. A listener that throws keeps none of the later ones back.
+
+### When a session does not start
+
+A session with `permissionPrompts` or `nativeTools: 'none'` holds its prompts until the CLI has answered the control
+`initialize` request. When that fails, the detail of `onProtocolError` and the `TurnOutcome` carry `startFailure`, with
+`noToolRan: true`, because no prompt was sent. `spawn_failed` comes from every session, also without these options:
+
+| `code` | meaning |
+|---|---|
+| `spawn_failed` | the system refused to start the CLI, for example because the file is missing or may not be run, or the working folder does not exist. The text says which error. `reportedVersion` is `null` |
+| `initialize_timeout` | no answer within 30 seconds, by the driver's own clock. The driver does not know why; a slow server for managed settings is one possible cause |
+| `unsupported_version` | the CLI answered with a version that cannot be used. `requiredVersion` is `"2.1.310"`, the lowest that works, or with `nativeTools: 'none'` `"2.1.311"`, the only one. `reportedVersion` is what the CLI named, or `null` |
+| `initialize_failed` | the CLI answered with an error or with no valid answer, or it ended before setup was complete, also when the host stopped it |
+
+**A start can fail in two ways, with the same object.** On Windows the driver looks for the CLI before it starts
+anything. When it finds none it can run, `start()` throws a `ProcessTreeError` whose `startFailure` is that of
+`spawn_failed`, and there is no event. Every failure after that comes through `onProtocolError` and the `TurnOutcome`. On
+Linux and macOS a missing CLI comes that way too. A host reads `error.startFailure?.code` in the first case and
+`detail.startFailure?.code` or `outcome.startFailure?.code` in the second.
+
+### What a client has to know
+
+- **Three tools are left out.** `AskUserQuestion`, `EnterPlanMode` and `ExitPlanMode` are only offered to the model when the
+  CLI can ask its host. The driver keeps them out, so the model has the same tools as without `permissionPrompts`. Name
+  one in `tools` to have it. `AskUserQuestion` is always denied, also when named: an approval has no place for the
+  person's choices.
+- **Hooks of the workspace run**, before the question and whatever the answer is; so do hooks of enabled plugins.
+  A person who has switched them off with `disableAllHooks` keeps them off, and is asked all the same.
+  To keep a project's hooks out, pass `settingSources` without `project` and `local`; that also leaves out the project's
+  other settings, its permission rules included.
+- **Only the named tools are asked about.** Name every tool that can change files or run something, `Write` and `Edit`
+  included. A file under `.claude/` can change what later calls do, so show such paths with care.
+- **The order of the CLI's messages matters.** The driver relies on the CLI announcing the other hooks of a call before it
+  asks about the call. Anthropic does not document that order; CI checks it. A hook announced after the
+  question, for the same tool and not followed by a further question within 2 seconds, denies the call and ends the
+  session. Two cases are not caught: a late hook that is followed by another call to the same tool, because it cannot
+  be told apart from a hook of that call; and a late hook together with a `PermissionRequest` hook that allows the call by
+  itself within those 2 seconds.
+- This is an application approval mechanism, not OS isolation.
+
+`permissionPrompts.timeoutSeconds` sets the approval deadline (integer 1–86400, default 86400). When it expires the call is
+denied, and a later yes changes nothing. `permissionPrompts.nodePath` is deprecated: it is accepted, checked to be an
+absolute path and otherwise ignored.
+
+### The process supervisor inside Electron
+
+The POSIX supervisor removes the `ELECTRON_RUN_AS_NODE` flag it needs itself before it starts a provider. On Windows the
+supervisor is a shipped native executable. Windows x64 and ARM64 executables are built reproducibly in CI and verified
+against pinned Authenticode image digests before every use. There is no runtime compiler, executable cache or
+interpreter fallback. Missing, quarantined or altered executables refuse startup.
 
 Windows x64 requires Windows 10/11 with the installed CLR4. Native ARM64 requires Windows 11 with .NET Framework
 4.8.1 (included in Windows 11 22H2 and later); Windows 10 ARM64 is refused before a provider starts. The package
@@ -765,20 +953,17 @@ When changing the release verifier, generated image parser or package version, r
 pin diffs together. `--check` refuses drift. Pin updates are a source-review action; a build artifact's own hashes
 cannot change the reviewed workflow's authorization of verifier code.
 
-`permissionPrompts.timeoutSeconds` sets the approval deadline (integer 1–86400, default 86400). The hook denies before
-the native hook timeout. The permission hook is an application approval mechanism; it is not OS isolation.
-
 `CLAUDE_DRIVER_CAPABILITIES.permissionRequests` describes the default and remains
-`false`. When an embedder configures this hook, its `serve` declaration can report
+`false`. When an embedder sets `permissionPrompts`, its `serve` declaration can report
 the enabled capability:
 
 ```ts
 driverCapabilities: { ...CLAUDE_DRIVER_CAPABILITIES, permissionRequests: true }
 ```
 
-Only declare `true` for a runtime with the configured hook and permission handler.
+Only declare `true` for a runtime with `permissionPrompts` and a permission handler.
 `serve` supplies the handler that forwards requests to the ACP client. The
-capability declaration itself does not install a hook or authorize a tool.
+capability declaration itself does not ask about or authorize a tool.
 Claude's `allowedTools` option is a permission auto-allow list, following the CLI;
 it does not restrict the catalog of available tools. Application authorization
 remains the embedding application's responsibility.
@@ -1284,8 +1469,8 @@ A trusted host can also pass `disabledMcpServers: ['workspace']` to either drive
 constructor to block named inherited servers for that run. This is host policy,
 not a field accepted from ACP session requests or model output. Names must be
 distinct and cannot also appear in `mcpServers`. Unrelated servers remain
-available. Claude combines the deny list and any approval hooks in one private
-settings file; separate `--settings` arguments would overwrite each other.
+available. Claude reads the deny list from one private settings file, together
+with the driver's other launch settings.
 Claude documents `deniedMcpServers` as a
 [managed-settings key](https://code.claude.com/docs/en/managed-mcp#policy-based-control-with-allowlists-and-denylists).
 Its use through `--settings` was measured on **Claude 2.1.310**; that measurement
@@ -1832,7 +2017,8 @@ uses the final unobserved/unknown rules above. No approval was granted and no cr
 ## Stopping a turn: `session/cancel`
 
 `session/cancel` ends the **turn**, not the session, wherever the driver can
-interrupt one. A driver that can implements `cancel()`, and declares
+interrupt one. A cancel is not a stop: commands the agent left in the background run
+until the session is closed (see [below](#ending-a-session-ends-its-process-tree)). A driver that can implements `cancel()`, and declares
 `cancel: true` in its capabilities:
 
 - **Codex** sends app-server `turn/interrupt` with `{ threadId, turnId }`. The
@@ -1878,7 +2064,7 @@ interrupt one. A driver that can implements `cancel()`, and declares
 
     `ClaudeCancelStateError.stopVerdict` is an immutable snapshot of native
     cleanup facts at the time the error is thrown. Until cleanup settles it
-    reports `{ graceful: false, empty: false, survivors: null, verified: false }`.
+    reports `treeEmpty: false`, `treeSurvivors: null` and `treeVerified: false`.
     This means unknown; it does not establish that a process survived. The
     immediate `onProtocolError` notification still precedes cleanup. Observe
     `onStopVerdict` for the eventual result rather than relying on an early error.
@@ -1957,10 +2143,11 @@ driver.running;                                         // the agent process has
 A host can combine them: if `lastFrameAt` is old and a ping comes back `false`, the agent is not answering, and Stop or
 Restart is the honest offer.
 
-## Ending a session ends every process it started
+## Ending a session ends its process tree
 
-Each CLI runs under a small supervisor that owns its whole process tree -- the CLI, its MCP servers, the shells and tool
-subprocesses they start, `detached` ones included -- and never through a shell:
+Each CLI runs under a small supervisor that owns its process tree -- the CLI, its MCP servers, the shells and tool
+subprocesses they start, `detached` ones included -- and never through a shell. A few processes can escape it, see
+[what a stop does not reach](#what-a-stop-does-not-reach).
 
 - **Windows:** the CLI is created suspended inside a Job Object (`KILL_ON_JOB_CLOSE`, no breakaway) before it runs a
   single instruction. The supervisor is built once per install with the `csc.exe` of .NET Framework 4, into
@@ -1971,18 +2158,50 @@ subprocesses they start, `detached` ones included -- and never through a shell:
   rename a temporary current-hash pointer in the same directory. Readers bind that digest to the executable's
   name and verify its bytes before using it. This avoids mixing one compiler's executable with another's hash;
   a genuinely altered cache is rebuilt once or refused. Old generations remain available to running sessions.
-- **Linux:** the CLI leads its own process group, and descendants that leave it are found through `/proc` by parent and
-  by a per-launch `PRISM_ACP_TREE_ID` cookie in their environment. Not caught: one that clears its environment, leaves
-  the group and is orphaned. **macOS:** the process group only.
+- **Linux:** the CLI leads its own process group, and descendants that leave it are found through `/proc` by parent, by a
+  per-launch `PRISM_ACP_TREE_ID` cookie in their environment, and by a per-launch value of a resource limit (real-time
+  CPU time, at a value that limits nothing), which stays when a process clears its environment. The limit is set with
+  `/usr/bin/prlimit`; without that program the first two apply. **macOS:** the process group only.
 
 A pid is never signalled unless its start time still matches, and the tree also ends when the CLI exits on its own or
 the host dies (on Windows, by the kernel; elsewhere, when the supervisor sees its control socket close).
 
 ```ts
 const verdict = await driver.stop({ graceMs: 5_000 }); // close stdin, wait, end the tree, then report
-// { graceful: false, empty: true, survivors: 0, verified: true }
+// { graceful: false, treeEmpty: true, treeSurvivors: 0, treeVerified: true,
+//   mayHaveUntrackedSurvivors: true, untrackedClasses: ['started_by_another_service'] }   on Windows
+//   on Linux: untrackedClasses: ['started_by_another_service', 'environment_cleared']
 driver.processTree; // { providerPid, supervisorPid, containment: { kind: 'job-object' } | { kind: 'process-group', pgid } }
 ```
+
+Commands of the agent keep running during `graceMs` (default 5000). To end them at once, call `stop({ graceMs: 0 })`. Say
+"stopped" only after the promise has resolved.
+
+### What a stop does not reach
+
+`treeEmpty`, `treeSurvivors` and `treeVerified` are about the tree the supervisor follows. They do not say that nothing is
+left. `mayHaveUntrackedSurvivors` is `true` for every session that was started, and `untrackedClasses` names what can
+outlive a stop without being counted:
+
+| class | where | what |
+|---|---|---|
+| `started_by_another_service` | everywhere | a process the session asked a service of the system to start: WMI, Task Scheduler, a Windows service, systemd, cron, a container engine, a terminal multiplexer that already ran |
+| `environment_cleared` | Linux | one that was started with an empty environment and lost its parent, on a machine without `prlimit`, when it changed its own limits as well, or when the host itself already ran under such a limit |
+| `left_process_group` | macOS and others | one that left the process group |
+
+Measured in the middle of a turn, on Windows and Linux with Claude Code 2.1.310 and 2.1.354: the running command and
+background commands (`&`, `nohup`, `setsid`, `Start-Process`, a detached child, the Bash tool's own background option) end
+with every way to close a session; a process created through WMI does not. A fitting text for a person: "The agent and
+the commands it started were stopped. A program it started through a system service, or deliberately cut loose, can still
+be running."
+
+Such a program need not come from a tool call, and nobody need have been asked about it: hooks of the workspace, for example
+a `SessionStart` hook, and MCP servers of the project start without a question, see
+[what a client has to know](#what-a-client-has-to-know). That is one more reason why `mayHaveUntrackedSurvivors` is `true`
+for every session that was started.
+
+A process outside the tree that still holds the session's output pipe delays the verdict by about a second. `onExit` then
+comes only when that process has ended, so wait for the promise of `stop()`, not for `onExit`.
 
 Both drivers accept an optional `onStopVerdict(verdict)` event. It receives an
 immutable copy of the native facts once the idempotent `stop()` settles, including
@@ -1994,9 +2213,9 @@ does not wait for or publish a verdict.
 The ACP host can observe the same result through
 `AcpAgentOptions.onStopVerdict(sessionId, verdict)`. This is a host callback with
 the owning session ID; it adds no ACP method or notification. `StopVerdict` is
-exported from the package root. Preserve `verified: false` and a null survivor
+exported from the package root. Preserve `treeVerified: false` and a null survivor
 count when the supervisor could not report, including custom Codex transports
-without `stop()`. Even `empty: true` can accompany an unverified count; do not
+without `stop()`. Even `treeEmpty: true` can accompany an unverified count; do not
 turn that into observed zero survivors. Direct Codex interrupt refusal still
 rejects without stopping its running driver; explicitly call `stop()` when the
 host intends to end that driver.

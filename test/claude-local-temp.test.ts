@@ -68,7 +68,7 @@ describe.runIf(process.platform === 'win32')('LOCAL restricted Claude effective 
       expect(existsSync(config)).toBe(true);
       expect(helper).toHaveBeenCalledTimes(1);
     } finally {
-      expect(await driver.stop({ graceMs: 0 })).toMatchObject({ empty: true, verified: true, survivors: 0 });
+      expect(await driver.stop({ graceMs: 0 })).toMatchObject({ treeEmpty: true, treeVerified: true, treeSurvivors: 0 });
     }
     expect(config).toBeDefined();
     expect(existsSync(config!)).toBe(false);

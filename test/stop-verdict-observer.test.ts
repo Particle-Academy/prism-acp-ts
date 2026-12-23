@@ -5,9 +5,10 @@ import type { CodexTransport } from '../src/codex/transport.js';
 import { AcpAgent, type DriverEvents } from '../src/acp/agent.js';
 import { JsonRpcPeer } from '../src/jsonrpc.js';
 import type { StopVerdict } from '../src/index.js';
+import { untrackedClasses } from '../src/stop-verdict.js';
 
-const finalVerdict: StopVerdict = { graceful: false, empty: true, survivors: 0, verified: true };
-const unknownVerdict: StopVerdict = { graceful: false, empty: false, survivors: null, verified: false };
+const finalVerdict: StopVerdict = { graceful: false, treeEmpty: true, treeSurvivors: 0, treeVerified: true, mayHaveUntrackedSurvivors: true, untrackedClasses: ['started_by_another_service'] };
+const unknownVerdict: StopVerdict = { graceful: false, treeEmpty: false, treeSurvivors: null, treeVerified: false, mayHaveUntrackedSurvivors: true, untrackedClasses: untrackedClasses() };
 function setup(observer: (verdict: StopVerdict) => void, stop?: CodexTransport['stop']) {
   const close = vi.fn();
   const factory: CodexTransportFactory = (_options, handlers) => ({
@@ -67,13 +68,21 @@ describe('stop verdict observation is additive and cannot alter native truth', (
     await expect(driver.stop()).rejects.toBe(failure);
     expect(observe).not.toHaveBeenCalled(); expect(stop).toHaveBeenCalledTimes(1);
   });
-  it('preserves native empty:true with an unverified unknown count', async () => {
-    const native = { graceful: false, empty: true, survivors: null, verified: false };
+  it('preserves native treeEmpty:true with an unverified unknown count', async () => {
+    const native: StopVerdict = { ...unknownVerdict, treeEmpty: true };
     const observe = vi.fn(), { driver } = setup(observe, async () => native);
     driver.start(); await driver.modelState();
     const result = await driver.stop();
-    expect(result).toEqual(native); expect(result.verified).toBe(false); expect(result.survivors).toBeNull();
+    expect(result).toEqual(native); expect(result.treeVerified).toBe(false); expect(result.treeSurvivors).toBeNull();
     expect(observe).toHaveBeenCalledExactlyOnceWith(result);
+  });
+  it('takes nothing from the field names of earlier versions, and assumes untracked processes when a transport says nothing', async () => {
+    const { driver } = setup(() => {}, async () => ({ graceful: false, empty: true, survivors: 0, verified: true }) as never);
+    driver.start(); await driver.modelState();
+    const result = await driver.stop();
+    expect(result).toEqual(unknownVerdict);
+    expect(['empty', 'survivors', 'verified'].filter(name => name in result)).toEqual([]);
+    expect(untrackedClasses().length).toBeGreaterThan(0);
   });
   it('does not await an async observer and isolates its rejected promise', async () => {
     const observe = vi.fn(async () => { throw new Error('owned rejected observation'); });
@@ -101,7 +110,7 @@ describe('stop verdict observation is additive and cannot alter native truth', (
     const driver = new ClaudeDriver({ cwd: process.cwd(), parentEnv: {} }, { onStopVerdict: observe });
     const first = driver.stop(), second = driver.stop();
     expect(first).toBe(second);
-    await expect(first).resolves.toEqual({ graceful: true, empty: true, survivors: 0, verified: true });
+    await expect(first).resolves.toEqual({ graceful: true, treeEmpty: true, treeSurvivors: 0, treeVerified: true, mayHaveUntrackedSurvivors: false, untrackedClasses: [] });
     expect(observe).toHaveBeenCalledTimes(1); expect(driver.processTree).toBeNull();
   });
 });

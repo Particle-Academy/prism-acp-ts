@@ -39,7 +39,7 @@ async function session(mode = 'queued', afterOutcome?: () => void, windowsStdio?
 afterEach(async () => {
   for (const s of sessions.splice(0)) {
     const verdict = await s.driver.stop({ graceMs: 100 });
-    expect(verdict).toMatchObject({ empty: true, verified: true, survivors: 0 });
+    expect(verdict).toMatchObject({ treeEmpty: true, treeVerified: true, treeSurvivors: 0 });
     const root = realpathSync(s.root);
     if (dirname(root) !== realpathSync(tmpdir()) || !basename(root).startsWith('prism-queued-cancel-')) throw new Error('Owned fixture path changed');
     rmSync(root, { recursive: true });
@@ -81,7 +81,7 @@ describe('ClaudeDriver UUID cancellation at the real prompt/cancel process entry
         cwd: root, windowsHide: true, timeout: 10000, maxBuffer: 16000,
         env: { SystemRoot: process.env.SystemRoot, PATH: process.env.PATH, HOME: root, USERPROFILE: root, LOCALAPPDATA: root, TEMP: root, TMP: root },
       });
-      expect(JSON.parse(result.stdout.trim())).toMatchObject({ code: mode === 'exit' ? 23 : 0, updates: true, stop: { verified: true, empty: true, survivors: 0 } });
+      expect(JSON.parse(result.stdout.trim())).toMatchObject({ code: mode === 'exit' ? 23 : 0, updates: true, stop: { treeVerified: true, treeEmpty: true, treeSurvivors: 0 } });
     } finally {
       const owned = realpathSync(root);
       if (dirname(owned) !== realpathSync(tmpdir()) || !basename(owned).startsWith('prism-queued-no-listener-')) throw new Error('Owned fixture path changed');
@@ -252,7 +252,7 @@ describe('ClaudeDriver UUID cancellation at the real prompt/cancel process entry
     await s.driver.cancel(); await until(() => s.outcomes.length === 2 && s.exited());
     expect(s.outcomes.map(outcome => outcome.raw)).toEqual(['cancel accounting mismatch', 'cancel accounting mismatch']);
     expect(() => s.driver.prompt('NEXT')).toThrow(ClaudeCancelStateError);
-    expect(await s.driver.stop({ graceMs: 0 })).toMatchObject({ verified: true, empty: true, survivors: 0 });
+    expect(await s.driver.stop({ graceMs: 0 })).toMatchObject({ treeVerified: true, treeEmpty: true, treeSurvivors: 0 });
   }, 20000);
 
   it('ends every unfinished prompt if the CLI exits without returning results', async () => {

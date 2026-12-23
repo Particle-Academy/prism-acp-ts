@@ -1,6 +1,7 @@
 import type { ChildProcess } from 'node:child_process';
 import { NdjsonFramer } from '../ndjson.js';
 import { assertNoRemoteControlArgs, encodeCodexFrame } from '../remote-control.js';
+import { nothingStartedVerdict } from '../stop-verdict.js';
 import { launchProvider, type ProcessTree, type ProcessTreeOptions, type ProviderIo, type ProviderProcess, type StopOptions, type StopVerdict } from '../process-tree.js';
 
 export interface CodexTransportHandlers {
@@ -69,6 +70,12 @@ export class StdioCodexTransport implements CodexTransport {
     this.#child = child;
     const io = provider.io ?? child;
     this.#io = io;
+    io.stdin?.on('error', () => {
+      if (this.#closed) return;
+      // The app-server died or closed the stream: end it, so that its exit is reported the usual way.
+      this.#handlers.onProblem('Codex app-server closed its input; the session ends', { recoverable: false });
+      void provider.stop({ graceMs: 0 });
+    });
 
     io.stdout?.on('data', (chunk: Buffer) => {
       for (const frame of this.#framer.push(chunk)) {
@@ -114,7 +121,7 @@ export class StdioCodexTransport implements CodexTransport {
 
   stop(options?: StopOptions): Promise<StopVerdict> {
     this.#closed = true;
-    if (this.#provider === null) return Promise.resolve({ graceful: true, empty: true, survivors: 0, verified: true });
+    if (this.#provider === null) return Promise.resolve(nothingStartedVerdict());
     return this.#provider.stop(options);
   }
 

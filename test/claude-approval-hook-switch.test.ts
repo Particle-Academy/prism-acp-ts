@@ -6,7 +6,7 @@ import { ClaudeDriver, type ClaudeDriverOptions } from '../src/claude/driver.js'
 import { prepareProcessTree } from '../src/process-tree.js';
 
 /**
- * What the launch settings written for `permissionPrompts` contain. Each case starts the real driver with a stand-in CLI
+ * What the launch settings contain with `permissionPrompts`. Each case starts the real driver with a stand-in CLI
  * that copies out the settings file it was launched with.
  */
 const root = mkdtempSync(join(tmpdir(), 'prism-hook-switch-'));
@@ -50,32 +50,16 @@ const PATHS: Array<[string, Partial<ClaudeDriverOptions>]> = [
   ['with feature flags off', { ...prompts, disableFeatureFlags: true }],
 ];
 
-describe('the launch settings written for permissionPrompts', () => {
-  it.each(PATHS)('state disableAllHooks: false: %s', async (_name, options) => {
+describe('the launch settings with permissionPrompts', () => {
+  it.each(PATHS)('state no hook, no permission rule and no hook switch: %s', async (_name, options) => {
     const { count, settings } = await launched(options);
     expect(count).toBe(1);
-    expect(settings.disableAllHooks).toBe(false);
-    expect((settings.hooks as { PreToolUse: unknown[] }).PreToolUse).toHaveLength(1);
-    expect(settings.disableRemoteControl).toBe(true);
+    expect(settings).toEqual({ ...(options.disabledMcpServers === undefined ? {} : { deniedMcpServers: [{ serverName: 'tynn' }] }), disableRemoteControl: true });
   }, 30_000);
 
-  // Every approval hook entry blocks the call when the hook fails.
-  it.each(PATHS)('onFailure is block on every approval hook entry: %s', async (_name, options) => {
-    const { settings } = await launched(options);
-    const entries = Object.values(settings.hooks as Record<string, Array<{ hooks: Array<Record<string, unknown>> }>>).flat().flatMap((matcher) => matcher.hooks);
-    expect(entries.length).toBeGreaterThan(0);
-    for (const entry of entries) expect(entry.onFailure).toBe('block');
-  }, 30_000);
-
-  it('a launch without permissionPrompts does not state it', async () => {
-    expect((await launched({ disabledMcpServers: ['tynn'] })).settings).not.toHaveProperty('disableAllHooks');
-    expect((await launched({})).settings).not.toHaveProperty('disableAllHooks');
-  }, 30_000);
-
-  it('is merged in last, no other option replaces it', async () => {
-    const stray = { permissionPrompts: { tools: ['Bash'], disableAllHooks: true }, disabledMcpServers: ['tynn'], disableAllHooks: true } as Partial<ClaudeDriverOptions>;
+  it('no other option adds one', async () => {
+    const stray = { permissionPrompts: { tools: ['Bash'], disableAllHooks: true }, disabledMcpServers: ['tynn'], disableAllHooks: true, hooks: {}, permissions: { allow: ['Bash'] } } as Partial<ClaudeDriverOptions>;
     const { settings } = await launched(stray);
-    expect(settings.disableAllHooks).toBe(false);
-    expect(Object.keys(settings)).toEqual(['hooks', 'deniedMcpServers', 'disableAllHooks', 'disableRemoteControl']);
+    expect(Object.keys(settings)).toEqual(['deniedMcpServers', 'disableRemoteControl']);
   }, 30_000);
 });

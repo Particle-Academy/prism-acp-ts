@@ -201,6 +201,6 @@ if (mode === 'claude-native-mcp') {
     say('stop', { verdict });
     if (mode === 'acl') say('acl_diagnostic', { exit: provider.child.exitCode, stderr: Buffer.concat(errors).toString() });
     if (pids.length !== 0) say('survivors', { pids: pids.filter(pid => { try { process.kill(pid, 0); return true; } catch(error) { return error.code !== 'ESRCH'; } }) });
-    if (!verdict.verified || !verdict.empty || verdict.survivors !== 0) process.exitCode = 3;
+    if (!verdict.treeVerified || !verdict.treeEmpty || verdict.treeSurvivors !== 0) process.exitCode = 3;
   } catch (error) { say('error', { name: error.name, message: error.message }); process.exitCode = 4; }
 }

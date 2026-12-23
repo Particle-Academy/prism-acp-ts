@@ -169,20 +169,20 @@ class Child extends EventEmitter {
   kill(): boolean { this.emit('close', 0, null); return true; }
 }
 
-describe('Claude selective MCP deny shares its final private settings with approval hooks', () => {
-  for (const hooks of [false, true]) {
-    it(`${hooks ? 'with' : 'without'} hooks: writes one settings source, preserves hook approval and removes it at exit`, () => {
+describe('Claude selective MCP deny has one private settings file, with and without permission prompts', () => {
+  for (const prompts of [false, true]) {
+    it(`${prompts ? 'with' : 'without'} permission prompts: writes one settings source and removes it at exit`, () => {
       let args: readonly string[] = []; let settings: any; let path: string | undefined;
       vi.mocked(spawn).mockImplementation((_binary, argv) => {
         args = argv as string[]; const index = args.indexOf('--settings'); path = index >= 0 ? args[index + 1] : undefined;
         if (path) settings = JSON.parse(readFileSync(path, 'utf8'));
         return new Child() as unknown as ChildProcess;
       });
-      const options: ClaudeDriverOptions & Disabled = { cwd: process.cwd(), disabledMcpServers: ['tynn'], ...(hooks ? { permissionPrompts: { tools: ['Bash'] } } : {}) };
+      const options: ClaudeDriverOptions & Disabled = { cwd: process.cwd(), disabledMcpServers: ['tynn'], ...(prompts ? { permissionPrompts: { tools: ['Bash'] } } : {}) };
       const driver = new ClaudeDriver(options); drivers.push(driver); driver.start();
       expect(settings?.deniedMcpServers).toEqual([{ serverName: 'tynn' }]);
       expect(args.filter((arg) => arg === '--settings')).toHaveLength(1);
-      if (hooks) expect(settings.hooks.PreToolUse).toHaveLength(1);
+      expect(Object.keys(settings)).toEqual(['deniedMcpServers', 'disableRemoteControl']);
       if (process.platform !== 'win32') expect(statSync(path!).mode & 0o777).toBe(0o600);
       driver.kill(); expect(existsSync(path!)).toBe(false);
     });
