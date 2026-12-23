@@ -784,6 +784,8 @@ export class ClaudeDriver {
             timeoutSeconds: this.#options.permissionPrompts.timeoutSeconds,
           }) : {}),
           ...(this.#options.disabledMcpServers!.length > 0 ? { deniedMcpServers: this.#options.disabledMcpServers!.map((name) => ({ serverName: name })) } : {}),
+          // Merged in last, no other option replaces it.
+          ...(this.#options.permissionPrompts !== undefined ? { disableAllHooks: false } : {}),
         });
         writeFileSync(settingsPath, JSON.stringify(settings), { mode: 0o600, flag: 'wx' });
         this.#approvalFiles.push(settingsPath);

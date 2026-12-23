@@ -703,6 +703,12 @@ unparseable or older versions, initialize errors/timeouts, and later system/init
 session. Versions 2.1.295–2.1.309 are accepted on Anthropic's documented `onFailure` semantics and have not been measured
 by this suite. `system/init` arrives after the first user prompt on 2.1.310, so its version alone cannot gate that prompt.
 
+The launch settings written for `permissionPrompts` now also state `disableAllHooks: false`. In launches with
+`permissionPrompts`, hooks from settings files and from enabled plugins run even if `disableAllHooks` is set in user,
+project or local settings. To keep a project's hooks out, pass `settingSources` without `project` and `local`; that also
+leaves out the project's other settings, its permission rules included, and the plugins enabled there. Hooks of plugins
+passed with `pluginDirs` run with every `settingSources` value.
+
 Inside Electron, the hook runs the app executable with `ELECTRON_RUN_AS_NODE=1` for that hook only. The script removes
 the flag before its worker or any child starts; the POSIX supervisor also removes its injected flag before starting
 a provider. Hook paths are passed as arguments rather than interpolated into shell commands. Windows uses an approval
