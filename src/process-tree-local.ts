@@ -4,6 +4,7 @@ import { closeSync, openSync } from 'node:fs';
 import { Socket } from 'node:net';
 import { PassThrough, Writable } from 'node:stream';
 import { finished } from 'node:stream/promises';
+import { within } from './bounded.js';
 import { untrackedClasses } from './stop-verdict.js';
 import { ProcessTreeError, type LaunchOptions, type ProcessTree, type ProviderProcess, type StopOptions, type StopVerdict } from './process-tree.js';
 
@@ -274,12 +275,12 @@ class LocalProvider implements ProviderProcess {
 
   async #stop(grace: number): Promise<StopVerdict> {
     this.io.stdin.end();
-    const graceful = this.#exited || await Promise.race([this.#exitPromise.then(() => true), this.#gonePromise.then(() => false), delay(grace).then(() => false)]);
+    const graceful = this.#exited || await within(grace, [this.#exitPromise.then(() => true), this.#gonePromise.then(() => false)], () => false);
     if (!this.#exited) this.kill();
-    const count = await Promise.race([this.#emptyPromise, this.#gonePromise.then(() => this.#emptyCount), delay(10_000).then(() => null)]);
+    const count = await within(10_000, [this.#emptyPromise, this.#gonePromise.then(() => this.#emptyCount)], () => null);
     if (count === null && !this.#gone) this.child.kill();
-    await Promise.race([this.#gonePromise, delay(10_000)]);
-    await Promise.race([this.closed, delay(DRAIN_MS)]);
+    await within(10_000, [this.#gonePromise], () => undefined);
+    await within(DRAIN_MS, [this.closed], () => undefined);
     return { graceful, treeEmpty: count === 0 || (count === null && this.#gone), treeSurvivors: count, treeVerified: count !== null, mayHaveUntrackedSurvivors: true, untrackedClasses: untrackedClasses() };
   }
 

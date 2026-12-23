@@ -172,7 +172,7 @@ describe.runIf(process.env.PRISM_ACP_CLAUDE_APPROVAL === '1')('native Claude per
   for (const fault of ['old version', 'no version']) it(`${fault}: refused before the first prompt and the first model request`, async () => {
     const ws = new Workspace(base);
     const r = await run(ws, { steps: [ws.bash('a')], faults: [fault] });
-    expect(r.errors.join(' ')).toMatch(/^Claude permission prompts require an initialize version of 2[.]1[.]310 or later/);
+    expect(r.errors.join(' ')).toBe(`Claude permission prompts require Claude Code 2.1.310 or later: the CLI named ${fault === 'no version' ? 'no version in its initialize answer' : '2.1.309, which cannot be used'}`);
     expect([r.requests, ws.seen().filter(f => f.kind === 'prompt').length, ws.ran('a')]).toEqual([0, 0, 0]);
   }, 60_000);
   for (const fault of ['init without version', 'init with another version']) it(`${fault}: closes the session, nothing runs`, async () => {

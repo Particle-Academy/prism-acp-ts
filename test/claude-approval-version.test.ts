@@ -44,10 +44,17 @@ describe('Claude approval version gate before any prompt',()=>{
   });
   for(const version of [undefined,null,{},'','2.1.294','2.1.295','2.1.309','2.0.999','1.99.999','2.1.310-dev','not-a-version','2.1.999999999999999999999'])it(`refuses missing/old/opaque version ${JSON.stringify(version)} without sending a prompt`,async()=>{
     const f=fixture();f.driver.prompt('never sent');f.reply(version);await flush();
-    expect(f.users()).toHaveLength(0);expect(f.stop).toHaveBeenCalled();expect(f.errors.join(' ')).toMatch(/^Claude permission prompts require an initialize version of 2[.]1[.]310 or later, consistent with system[/]init/);
+    expect(f.users()).toHaveLength(0);expect(f.stop).toHaveBeenCalled();
+    const found=version===undefined?'the CLI named no version in its initialize answer':typeof version==='string'&&/^\d+[.]\d{1,9}[.]\d{1,9}(-dev)?$/.test(version)?`the CLI named ${version}, which cannot be used`:'the CLI named something in its initialize answer that is not a version';
+    expect(f.errors).toEqual([`Claude permission prompts require Claude Code 2.1.310 or later: ${found}`]);
     expect(f.outcomes).toHaveLength(1);expect(f.outcomes[0]).toMatchObject({isError:true,stopReason:'refusal'});
     const startFailure={code:'unsupported_version',noToolRan:true,requiredVersion:'2.1.310',reportedVersion:typeof version==='string'&&/^\d+[.]\d{1,9}[.]\d{1,9}(-dev)?$/.test(version)?version:null};expect(f.details).toEqual([{recoverable:false,startFailure}]);expect(f.outcomes[0]!.startFailure).toEqual(startFailure);
     expect(()=>f.driver.prompt('still forbidden')).toThrow(/permission prompts/);
+  });
+  it('refuses two versions that differ, and says so',async()=>{
+    const f=fixture();f.driver.prompt('never sent');f.child.stdout.write(encodeLine({type:'system',subtype:'init',claude_code_version:'2.1.354',plugins:[{name:'guard',path:'builtin',source:'cc-plugin-sec-default@builtin'}]}));await flush();f.reply('2.1.355');await flush();
+    expect(f.users()).toHaveLength(0);expect(f.stop).toHaveBeenCalled();expect(f.errors).toEqual(['Claude permission prompts require Claude Code 2.1.310 or later: the CLI named 2.1.355 in its initialize answer and another version in system/init']);
+    expect(f.details).toEqual([{recoverable:false,startFailure:{code:'unsupported_version',noToolRan:true,requiredVersion:'2.1.310',reportedVersion:'2.1.355'}}]);
   });
   it('initialize error never falls back to sending the queued prompt',async()=>{
     const f=fixture();f.driver.prompt('never sent');f.reply('2.1.310','error');await flush();

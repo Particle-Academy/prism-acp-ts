@@ -242,6 +242,16 @@ const unsupportedVersion = (requiredVersion: string, answer: unknown): StartFail
   return { code: 'unsupported_version', noToolRan: true, requiredVersion, reportedVersion: typeof reported === 'string' && /^[0-9]{1,9}([.][0-9]{1,9}){1,3}(-[0-9A-Za-z.-]{1,40})?$/.test(reported) ? reported : null };
 };
 
+/** Says which of the cases it was. The refusal and its code are the same for all of them. */
+function versionRefusal(answer: unknown, failure: StartFailure, initVersion: string | null): string {
+  const reported = failure.reportedVersion ?? null, given = isObject(answer) && answer.claude_code_version !== undefined;
+  const found = !given ? 'the CLI named no version in its initialize answer'
+    : reported === null ? 'the CLI named something in its initialize answer that is not a version'
+    : approvalCliVersion(reported) !== null && initVersion !== null ? `the CLI named ${reported} in its initialize answer and another version in system/init`
+    : `the CLI named ${reported}, which cannot be used`;
+  return `Claude permission prompts require Claude Code ${APPROVAL_CLAUDE_VERSION} or later: ${found}`;
+}
+
 /**
  * Build the CLI arguments.
  *
@@ -968,7 +978,8 @@ export class ClaudeDriver {
       if (this.#options.permissionPrompts !== undefined) {
         const version = approvalCliVersion(isObject(response.response) ? response.response.claude_code_version : undefined);
         if (version === null || (this.#approvalInitVersion !== null && version !== this.#approvalInitVersion)) {
-          this.#refuseApprovals('Claude permission prompts require an initialize version of 2.1.310 or later, consistent with system/init', undefined, unsupportedVersion(APPROVAL_CLAUDE_VERSION, response.response));
+          const failure = unsupportedVersion(APPROVAL_CLAUDE_VERSION, response.response);
+          this.#refuseApprovals(versionRefusal(response.response, failure, this.#approvalInitVersion), undefined, failure);
           throw new ModelListError('unsupported Claude permission-hook version');
         }
         this.#approvalVersion = version;

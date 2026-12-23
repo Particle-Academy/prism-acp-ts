@@ -703,10 +703,11 @@ held until the CLI has confirmed this setup, and nobody is asked before the CLI'
 plugin guard is in place. Without the confirmation the session ends. A command that
 runs in the CLI's sandbox is asked about as well: the callback asks. The driver also turns the sandbox setting
 `autoAllowBashIfSandboxed` off. This is defence in depth, and for a command in the sandbox it carries the second check: with
-the value `true` or absent the CLI auto-allows a sandboxed command and an ask rule alone never reaches `can_use_tool`, so
-the driver forces it `false`. Measured on both CLIs: in the decider cells with the value `true` or absent the sandboxed
-command ran and `can_use_tool` was never reached; as shipped, with the value forced `false`, a no was honoured in all eight
-cells (sixteen runs, two per cell).
+the value `true` the CLI auto-allows a sandboxed command and an ask rule alone never reaches `can_use_tool`, so the driver
+forces it `false`. Measured with the sandbox on and no usable answer from the callback: with `true` the command ran on
+2.1.310 and on 2.1.354 without reaching `can_use_tool`; with no value it did so on 2.1.310 only, and on 2.1.354
+`can_use_tool` was reached and the command did not run. As shipped, with the value forced `false`, a no was honoured in all
+eight cells on both CLIs (sixteen runs, two per cell).
 
 **At launch only.** `permissionPrompts` and its guard are fixed when the CLI starts. To move between "all tools" and "ask"
 or "edits only", start a new driver that resumes the same conversation.
@@ -872,7 +873,7 @@ A session with `permissionPrompts` or `nativeTools: 'none'` holds its prompts un
 |---|---|
 | `spawn_failed` | the system refused to start the CLI, for example because the file is missing or may not be run, or the working folder does not exist. The text says which error. `reportedVersion` is `null` |
 | `initialize_timeout` | no answer within 30 seconds, by the driver's own clock. The driver does not know why; a slow server for managed settings is one possible cause |
-| `unsupported_version` | the CLI answered with a version that cannot be used. `requiredVersion` is `"2.1.310"`, the lowest that works, or with `nativeTools: 'none'` `"2.1.311"`, the only one. `reportedVersion` is what the CLI named, or `null` |
+| `unsupported_version` | the CLI answered with a version that cannot be used. `requiredVersion` is `"2.1.310"`, the lowest that works, or with `nativeTools: 'none'` `"2.1.311"`, the only one. `reportedVersion` is what the CLI named, or `null` when it named none or something that is not a version; with `permissionPrompts` the text says which. Claude Code 2.1.295 names none, 2.1.296 does (measured on Windows) |
 | `initialize_failed` | the CLI answered with an error or with no valid answer, or it ended before setup was complete, also when the host stopped it |
 
 **A start can fail in two ways, with the same object.** On Windows the driver looks for the CLI before it starts

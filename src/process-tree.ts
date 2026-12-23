@@ -5,6 +5,7 @@ import { createServer, type Server, type Socket } from 'node:net';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, extname, isAbsolute, join } from 'node:path';
 import type { Readable, Writable } from 'node:stream';
+import { within } from './bounded.js';
 import { launchWindowsLocal } from './process-tree-local.js';
 import type { StartFailure } from './acp/agent.js';
 import { SPAWN_FAILED } from './never-started.js';
@@ -269,30 +270,30 @@ class SupervisedProvider implements ProviderProcess {
   async #stop(graceMs: number): Promise<StopVerdict> {
     const emptied = this.#control.emptied;
     this.child.stdin?.end();
-    const graceful = this.#exited || await Promise.race([
+    const graceful = this.#exited || await within(graceMs, [
       this.#control.exitedPromise.then(() => true),
       this.#supervisorGone.then(() => false),
-      delay(graceMs).then(() => false),
-    ]);
+    ], () => false);
     if (!this.#exited) this.kill();
-    const reported = await Promise.race([
-      emptied,
+    const asked = performance.now();
+    let reported = await within<number | 'gone', null>(SUPERVISOR_REPORT_MS, [emptied, this.#supervisorGone.then(() => 'gone' as const)], () => null);
+    if (reported === 'gone') {
       // Its report can still be on the way when it has ended.
-      this.#supervisorGone.then(() => Promise.race([emptied, delay(LAST_OUTPUT_MS).then(() => this.#control.emptyCount)])),
-      delay(SUPERVISOR_REPORT_MS).then(() => null),
-    ]);
+      const left = Math.max(0, SUPERVISOR_REPORT_MS - (performance.now() - asked));
+      reported = await within(Math.min(LAST_OUTPUT_MS, left), [emptied], () => this.#control.emptyCount);
+    }
     if (reported === null) {
       // The supervisor did not answer: end it. On Windows that closes the job, and the kernel ends the tree.
       this.child.kill();
-      await Promise.race([this.#supervisorGone, delay(SUPERVISOR_REPORT_MS)]);
+      await within(SUPERVISOR_REPORT_MS, [this.#supervisorGone], () => undefined);
     } else {
       // The supervisor exits right after its report. Waiting for it means that when stop() resolves nothing of ours
       // is running: the supervisor's working directory is the provider's, and a host may remove it next.
-      await Promise.race([this.#supervisorGone, delay(SUPERVISOR_REPORT_MS)]);
+      await within(SUPERVISOR_REPORT_MS, [this.#supervisorGone], () => undefined);
     }
     // The drivers report the last turn and the exit when the output has closed, so a stop normally resolves after that.
     // Bounded, because a process outside the tree can hold the output open for as long as it lives.
-    await Promise.race([this.#outputClosed, delay(LAST_OUTPUT_MS)]);
+    await within(LAST_OUTPUT_MS, [this.#outputClosed], () => undefined);
     const untracked = { mayHaveUntrackedSurvivors: true, untrackedClasses: untrackedClasses() };
     if (typeof reported === 'number') return { graceful, treeEmpty: reported === 0, treeSurvivors: reported, treeVerified: true, ...untracked };
     return { graceful, treeEmpty: this.#windows, treeSurvivors: null, treeVerified: false, ...untracked };
@@ -384,10 +385,6 @@ class ControlChannel {
       this.#resolveEmpty(this.emptyCount);
     }
   }
-}
-
-function delay(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms).unref());
 }
 
 const b64 = (value: string) => Buffer.from(value, 'utf8').toString('base64');
