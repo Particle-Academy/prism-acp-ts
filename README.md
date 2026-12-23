@@ -704,8 +704,9 @@ plugin guard is in place. Without the confirmation the session ends. A command t
 runs in the CLI's sandbox is asked about as well: the callback asks. The driver also turns the sandbox setting
 `autoAllowBashIfSandboxed` off. This is defence in depth, and for a command in the sandbox it carries the second check: with
 the value `true` or absent the CLI auto-allows a sandboxed command and an ask rule alone never reaches `can_use_tool`, so
-the driver forces it `false`. Measured over the decider's sixteen cells on both CLIs: with the value `true` or absent the
-sandboxed command ran and `can_use_tool` was never reached; with the forced `false` a no was honoured in every cell.
+the driver forces it `false`. Measured on both CLIs: in the decider cells with the value `true` or absent the sandboxed
+command ran and `can_use_tool` was never reached; as shipped, with the value forced `false`, a no was honoured in all eight
+cells (sixteen runs, two per cell).
 
 **At launch only.** `permissionPrompts` and its guard are fixed when the CLI starts. To move between "all tools" and "ask"
 or "edits only", start a new driver that resumes the same conversation.

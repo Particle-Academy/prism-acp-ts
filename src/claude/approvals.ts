@@ -113,8 +113,8 @@ export function approvalHooks(tools: readonly string[], timeoutSeconds?: number)
  * The sandbox value belongs to both settings: a command in Claude's sandbox is a tool call like any other, and a person
  * decides about it. The PreToolUse callback is what asks; this value is defence in depth. For a command in the sandbox it
  * is load-bearing: with it `true` or absent the CLI auto-allows the command and an ask rule alone never reaches the second
- * check, so the driver forces it `false`. Measured: value true/absent ran sandboxed with can_use_tool never reached;
- * forced false honoured a no in all sixteen decider cells, on both CLIs.
+ * check, so the driver forces it `false`. Measured on both CLIs: value true/absent ran sandboxed with can_use_tool never
+ * reached; as shipped (forced false) a no was honoured in all eight cells, sixteen runs, two per cell.
  */
 export function approvalSettingsRequest(tools: readonly string[], shellLines: ShellLines): Record<string, unknown> {
   const block = shellLines === 'block';
