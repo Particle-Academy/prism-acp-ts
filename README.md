@@ -702,7 +702,10 @@ call (with the default `shellLines: 'block'`). That second answer allows only a 
 held until the CLI has confirmed this setup, and nobody is asked before the CLI's `system/init` has shown that its own
 plugin guard is in place. Without the confirmation the session ends. A command that
 runs in the CLI's sandbox is asked about as well: the callback asks. The driver also turns the sandbox setting
-`autoAllowBashIfSandboxed` off, as a second layer.
+`autoAllowBashIfSandboxed` off. This is defence in depth, and for a command in the sandbox it carries the second check: with
+the value `true` or absent the CLI auto-allows a sandboxed command and an ask rule alone never reaches `can_use_tool`, so
+the driver forces it `false`. Measured over the decider's sixteen cells on both CLIs: with the value `true` or absent the
+sandboxed command ran and `can_use_tool` was never reached; with the forced `false` a no was honoured in every cell.
 
 **At launch only.** `permissionPrompts` and its guard are fixed when the CLI starts. To move between "all tools" and "ask"
 or "edits only", start a new driver that resumes the same conversation.
@@ -2195,10 +2198,12 @@ with every way to close a session; a process created through WMI does not. A fit
 the commands it started were stopped. A program it started through a system service, or deliberately cut loose, can still
 be running."
 
-Such a program need not come from a tool call, and nobody need have been asked about it: hooks of the workspace, for example
-a `SessionStart` hook, and MCP servers of the project start without a question, see
-[what a client has to know](#what-a-client-has-to-know). That is one more reason why `mayHaveUntrackedSurvivors` is `true`
-for every session that was started.
+A program can start with no permission prompt at all: a workspace `SessionStart` hook and a project `.mcp.json` MCP server
+are startup configuration the CLI trusts, outside the tool gate (see
+[what a client has to know](#what-a-client-has-to-know)). Such a program is still part of the tree, so a real `stop()` or
+`kill()` reaches it and tears it down within tens of milliseconds, like any other process of the tree; it outlives only
+`cancel only`, which is not a stop. `mayHaveUntrackedSurvivors` is `true` for a different reason: the classes above, which
+no tree of this platform is sure to hold.
 
 A process outside the tree that still holds the session's output pipe delays the verdict by about a second. `onExit` then
 comes only when that process has ended, so wait for the promise of `stop()`, not for `onExit`.
