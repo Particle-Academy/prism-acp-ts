@@ -33,6 +33,7 @@ import { NdjsonFramer, encodeLine } from '../ndjson.js';
 import { ModelListError, claudeModelsOf, type SessionModelState } from '../models.js';
 import { ShellLinesSwitch } from './shell-lines.js';
 import { pluginGuard, PluginGuardError, pluginPermissions, pluginPolicyJson, pluginLaunchSettings, pluginProblem, policyState, refuseDevMods, type DroppedMarketplace, type PluginGuard, type PluginPermissions, type PluginProblem } from './plugin-guard.js';
+import { claudeAttribution, type ClaudeAttribution } from './attribution.js';
 import { SPAWN_FAILED, neverStarted } from '../never-started.js';
 import { ProcessTreeError, launchProvider, createWindowsPrivateDirectory, type ProcessTree, type ProcessTreeOptions, type ProviderIo, type ProviderProcess, type StopOptions, type StopVerdict } from '../process-tree.js';
 import { type AcpUpdate, ClaudeToAcp } from './to-acp.js';
@@ -190,6 +191,13 @@ export interface ClaudeDriverOptions {
    * `claude import` and `/skill-doctor`. `CLAUDE_CODE_DISABLE_FEATURE_FLAGS` needs Claude Code 2.1.319 or later.
    */
   readonly disableFeatureFlags?: boolean;
+  /**
+   * The lines Claude Code asks the model to put into commit messages and pull request descriptions, for this launch
+   * only. `''` asks for none; give both fields for none at all, see {@link ClaudeAttribution}. Left out, the person's
+   * settings and the CLI's default apply. Passed in the launch's `--settings`; this package reads and writes no settings
+   * file of the person for it.
+   */
+  readonly attribution?: ClaudeAttribution;
 }
 
 export interface ClaudeDriverEvents {
@@ -275,13 +283,15 @@ function versionRefusal(answer: unknown, failure: StartFailure, initVersion: str
 //
 // Remote control is forced off on every argv this returns (G-319): with no settings file, `--settings` carries
 // `{"disableRemoteControl":true}` inline; a settings file passed here MUST already carry it -- build its contents
-// with claudeLaunchSettings(), as ClaudeDriver does. There is exactly one `--settings`, so nothing can follow ours.
+// with claudeLaunchSettings(), as ClaudeDriver does, `attribution` included. There is exactly one `--settings`, so
+// nothing can follow ours.
 export function claudeArgs(options: ClaudeDriverOptions, mcpConfigPath?: string, settingsPath?: string, guard?: PluginGuard, shellLines?: ShellLines): string[] {
   const restricted = nativeToolsDisabled(options);
   const settingSources = claudeSettingSources(options.settingSources);
   assertStrictMcpConfig(options.strictMcpConfig);
   const appendSystemPromptFile = claudeAppendFile(options.appendSystemPromptFile);
   const pluginDirs = claudePluginDirs(options.pluginDirs, restricted);
+  const settings = launchSettings(options, guard);
   const args = [
     '--print',
     '--output-format',
@@ -317,9 +327,15 @@ export function claudeArgs(options: ClaudeDriverOptions, mcpConfigPath?: string,
   // Plain paths on every platform. No shell runs the CLI any more (process-tree.ts quotes the argv itself), so the
   // quotes this once added for cmd.exe would now reach the CLI as part of the path.
   if (mcpConfigPath !== undefined) args.push('--mcp-config', mcpConfigPath);
-  args.push('--settings', settingsPath ?? claudeForcedSettingsJson(pluginLaunchSettings(guard)));
+  args.push('--settings', settingsPath ?? claudeForcedSettingsJson(settings));
 
   return args;
+}
+
+/** The settings a launch adds beside the forced ones. */
+function launchSettings(options: ClaudeDriverOptions, guard?: PluginGuard | null): Record<string, unknown> {
+  const attribution = claudeAttribution(options.attribution);
+  return { ...pluginLaunchSettings(guard), ...(attribution === undefined ? {} : { attribution }) };
 }
 
 export class ClaudeToolRuleError extends Error {
@@ -763,6 +779,7 @@ export class ClaudeDriver {
     const disallowedTools = Object.freeze(claudeToolRules(options.disallowedTools, 'disallowedTools'));
     assertNoRemoteControlArgs('claude', options.binaryArgs);
     claudeFeatureFlagEnv(options.disableFeatureFlags);
+    const attribution = claudeAttribution(options.attribution);
     if (options.permissionPrompts?.nodePath !== undefined && !isAbsolute(options.permissionPrompts.nodePath)) {
       throw new Error('permissionPrompts.nodePath must be an absolute executable path');
     }
@@ -783,7 +800,7 @@ export class ClaudeDriver {
       if (options.credentials?.mode === 'apiKey') throw new Error('configDir cannot be combined with API-key credentials, which bring their own home');
     }
     this.#mcpServers = readMcpServers(options.mcpServers);
-    this.#options = { ...options, ...(options.binaryArgs === undefined ? {} : { binaryArgs: Object.freeze([...options.binaryArgs]) }), allowedTools, disallowedTools, appendSystemPromptFile, pluginDirs, ...(settingSources === undefined ? {} : { settingSources }), ...(options.permissionPrompts === undefined ? {} : { permissionPrompts: { ...options.permissionPrompts, tools: [...options.permissionPrompts.tools], plugins } }), mcpServers: this.#mcpServers, disabledMcpServers: readDisabledMcpServers(options.disabledMcpServers, this.#mcpServers) };
+    this.#options = { ...options, ...(options.binaryArgs === undefined ? {} : { binaryArgs: Object.freeze([...options.binaryArgs]) }), allowedTools, disallowedTools, appendSystemPromptFile, pluginDirs, attribution, ...(settingSources === undefined ? {} : { settingSources }), ...(options.permissionPrompts === undefined ? {} : { permissionPrompts: { ...options.permissionPrompts, tools: [...options.permissionPrompts.tools], plugins } }), mcpServers: this.#mcpServers, disabledMcpServers: readDisabledMcpServers(options.disabledMcpServers, this.#mcpServers) };
     if (options.processTree?.windowsStdio === 'local-pipes' && ((!restricted && this.#mcpServers.length > 0) || options.permissionPrompts !== undefined || this.#options.disabledMcpServers!.length > 0)) {
       throw new ProcessTreeError('LOCAL transport does not support generated Claude MCP configuration or permission hooks');
     }
@@ -897,7 +914,7 @@ export class ClaudeDriver {
         this.#settingsDirectory = privateMcpDirectory();
         settingsPath = join(this.#settingsDirectory, 'settings.json');
         // disableRemoteControl is merged in LAST (claudeLaunchSettings), so this file can never omit or override it.
-        const settings = claudeLaunchSettings({ ...pluginLaunchSettings(this.#plugins), deniedMcpServers: this.#options.disabledMcpServers!.map((name) => ({ serverName: name })) });
+        const settings = claudeLaunchSettings({ ...launchSettings(this.#options, this.#plugins), deniedMcpServers: this.#options.disabledMcpServers!.map((name) => ({ serverName: name })) });
         writeFileSync(settingsPath, JSON.stringify(settings), { mode: 0o600, flag: 'wx' });
         this.#settingsPath = settingsPath;
       }

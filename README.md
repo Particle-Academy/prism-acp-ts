@@ -388,6 +388,30 @@ different append file retains the conversation's original prompt. Passing a new
 file does not immediately replace that recorded text. The driver preserves the
 CLI's snapshot policy.
 
+### Attribution in commits and pull requests
+
+Claude Code asks the model to end commit messages and pull request descriptions
+with lines that name Claude. A host can leave them out, or give its own, for the
+sessions it starts:
+
+```ts
+new ClaudeDriver({ cwd, attribution: { commit: '', pr: '' } });
+```
+
+An empty string asks for no line. Without the option, the person's settings and the
+CLI's default apply. A field that is left out stays with the person's `attribution`
+setting. Give both fields when neither line is wanted: with one of them given,
+Claude Code ignores the older `includeCoAuthoredBy: false` and uses its default for
+the other. The values are Claude Code's [`attribution` setting](https://code.claude.com/docs/en/settings-reference#attribution),
+passed in the launch's one `--settings`; this package reads and writes no
+settings file for it. A managed setting still comes first. A value that is no text and a key other
+than `commit` and `pr` are refused with a `ClaudeAttributionError` before anything
+starts.
+
+A resumed session follows the option of its own launch: Claude Code tells the
+model which lines hold from then on. This is an instruction to the model, not a
+filter on what it writes. Measured on Claude Code 2.1.310 and 2.1.354.
+
 ## API keys instead of a subscription
 
 A deployment uses either the person's subscription or API keys, and an app may

@@ -81,11 +81,11 @@ describe.runIf(process.env.PRISM_ACP_CLAUDE_APPROVAL === '1')('native Claude per
   afterAll(() => { if (base) rmSync(base, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 }); });
 
   async function run(ws: Workspace, spec: Run) {
-    const steps = [...spec.steps]; const results: string[] = [], texts: string[] = []; let requests = 0;
+    const steps = [...spec.steps]; const results: string[] = [], texts: string[] = [], bodies: Row[] = []; let requests = 0;
     const model = createServer(async (req, res) => {
       let raw = ''; for await (const chunk of req) raw += chunk;
       if (!req.url?.includes('/messages')) { res.writeHead(404); res.end('{}'); return; }
-      const body = JSON.parse(raw) as Row; requests += 1;
+      const body = JSON.parse(raw) as Row; requests += 1; bodies.push(body);
       for (const [, text] of JSON.stringify(body.messages).matchAll(/Before[.] Out: ([^]*?) After[.]/g)) { const plain = (JSON.parse(`"${text!}"`) as string).trim(); if (!texts.includes(plain)) texts.push(plain); }
       for (const message of body.messages as Row[]) if (Array.isArray(message.content)) for (const c of message.content as Row[]) if (c.type === 'tool_result') { const text = JSON.stringify(c.content); if (!results.includes(text)) results.push(text); }
       let step: Step | undefined = (body.tools ?? []).length > 0 ? steps.shift() : undefined;
@@ -134,7 +134,7 @@ describe.runIf(process.env.PRISM_ACP_CLAUDE_APPROVAL === '1')('native Claude per
         }
       }
       await spec.after?.();
-      return { asked, errors, outcomes, updates, results, texts, requests, sessionId: driver.cliSessionId };
+      return { asked, errors, outcomes, updates, results, texts, requests, bodies, sessionId: driver.cliSessionId };
     } finally { await driver.stop({ graceMs: 0 }); model.closeAllConnections(); model.close(); }
   }
   const wait = (ms: number) => new Promise<void>(resolve => { setTimeout(resolve, ms); });
@@ -364,4 +364,51 @@ describe.runIf(process.env.PRISM_ACP_CLAUDE_APPROVAL === '1')('native Claude per
     const again = await run(ws, { steps: ['end'], prompts: ['/owned-skill', '/clear', '/owned-skill'], options: { resumeSessionId: first.sessionId! } });
     expect([ws.ran('line'), again.texts, again.errors]).toEqual([0, [PLACEHOLDER], []]);
   }, 90_000);
+
+  /** The text blocks about attribution the model got, oldest first, without the memory folder's path. */
+  const told = (bodies: Row[]) => (bodies.at(-1)!.messages as Row[]).flatMap(message => (Array.isArray(message.content) ? message.content as Row[] : [])).map(part => String(part.text ?? '')).filter(text => /attribution/i.test(text));
+  const OWN = { commit: 'Owned-Commit: yes', pr: 'Owned "pull" \u20ac\nsecond line' };
+  const DEFAULT = /Co-Authored-By: Claude|Generated with \[Claude Code\]/;
+  for (const tools of [[], ['Bash']]) describe(`attribution, ${tools.length > 0 ? 'with' : 'without'} permission prompts`, () => {
+    const session = async (ws: Workspace, attribution?: Row, resumeSessionId?: string | null) => {
+      const r = await run(ws, { steps: ['end'], tools, options: { ...(attribution === undefined ? {} : { attribution }), ...(resumeSessionId ? { resumeSessionId } : {}) } });
+      expect([r.errors, r.requests]).toEqual([[], 1]);
+      return { told: told(r.bodies), all: JSON.stringify(r.bodies), id: r.sessionId };
+    };
+
+    it("left out: the CLI's own lines; empty: none; own text: that text and none of the CLI's", async () => {
+      const unset = await session(new Workspace(base)), empty = await session(new Workspace(base), { commit: '', pr: '' }), own = await session(new Workspace(base), OWN);
+      expect(unset.told.join()).toMatch(/Co-Authored-By: Claude[^]*Generated with \[Claude Code\]/);
+      expect([empty.told, DEFAULT.test(empty.all)]).toEqual([[], false]);
+      expect(own.told.join()).toContain(OWN.commit); expect(own.told.join()).toContain(OWN.pr);
+      expect(DEFAULT.test(own.all)).toBe(false);
+    }, 90_000);
+
+    it('a resumed session follows the new launch, not the recorded one', async () => {
+      const ws = new Workspace(base), first = await session(ws), second = await session(ws, { commit: '', pr: '' }, first.id), third = await session(ws, OWN, first.id);
+      expect([second.id, third.id]).toEqual([first.id, first.id]);
+      expect(second.told.at(-1)).toMatch(/do not add attribution lines/);
+      expect(DEFAULT.test(second.told.at(-1)!)).toBe(false);
+      expect(third.told.at(-1)).toContain(OWN.commit); expect(third.told.at(-1)).toContain(OWN.pr);
+    }, 90_000);
+
+    it.each([[{ attribution: false }, false], [{ includeCoAuthoredBy: false }, true]])('the person switched it off with %j: with one field given the default of the other is back: %s; with both it is off', async (theirs, back) => {
+      const seen: Row = {};
+      for (const [name, given] of Object.entries({ none: undefined, one: { commit: '' }, both: { commit: '', pr: '' } })) {
+        const ws = new Workspace(base); ws.write('settings.json', theirs, ws.home);
+        const { all } = await session(ws, given);
+        seen[name] = [/Co-Authored-By: Claude/.test(all), /Generated with \[Claude Code\]/.test(all)];
+      }
+      expect(seen).toEqual({ none: [false, false], one: [false, back], both: [false, false] });
+    }, 90_000);
+
+    it('a field that is left out stays with the settings of the person', async () => {
+      const ws = new Workspace(base), theirs = JSON.stringify({ attribution: { commit: 'Their-Commit: yes', pr: 'Their pull' } });
+      ws.write('settings.json', theirs, ws.home);
+      const r = await session(ws, { commit: '' });
+      expect(r.told.join()).toContain('Their pull');
+      expect(r.all).not.toContain('Their-Commit');
+      expect(readFileSync(join(ws.home, 'settings.json'), 'utf8')).toBe(theirs);
+    }, 60_000);
+  });
 });
