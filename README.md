@@ -2097,13 +2097,20 @@ until the session is closed (see [below](#ending-a-session-ends-its-process-tree
     Each prompt now has a fresh UUID: receipt-listed UUIDs end locally with
     `cancelled`; the active prompt ends through its own result. Callbacks keep
     submission order. A new prompt written after cancel can still run normally.
-    Lifecycle metadata is consumed silently and only corroborates the receipt.
-    A cancel sends an interrupt when a turn is open and a prompt was written to
-    the CLI since the last interrupt, also while that one is still unanswered. A
-    repeated or idle cancel sends none. A missing receipt for the last interrupt
-    (30s control deadline) or inconsistent accounting ends every unfinished prompt
-    with the fixed raw marker `cancel accounting mismatch` and stops the uncertain
-    process. The host receives `onProtocolError` with the fixed reason
+    Lifecycle metadata is consumed silently and never ends a prompt by itself.
+    If a receipt leaves more than one open prompt of its interrupt unnamed, each
+    of them counts as running only if the CLI has reported it as started;
+    otherwise the state is uncertain. A cancel sends an interrupt when a prompt
+    written to the CLI since the last interrupt is still open, also while that
+    interrupt is unanswered. A repeated or idle cancel sends none. The state is
+    uncertain when the receipt for the last interrupt is missing (30s control
+    deadline) or cannot be read, or when the accounting is inconsistent. It is
+    also uncertain when the receipt for an earlier interrupt is missing or
+    cannot be read, and the last receipt does not name an open prompt of that
+    earlier interrupt which the CLI has not reported as started. The driver then
+    ends every unfinished prompt with the fixed raw marker
+    `cancel accounting mismatch` and stops the uncertain process. The host
+    receives `onProtocolError` with the fixed reason
     `cancel state uncertain; driver stopped`; later `prompt()` calls throw the
     exported `ClaudeCancelStateError` (`code: 'claude_cancel_state_uncertain'`)
     with the same reason. Start a new driver afterwards. Older serial CLI
