@@ -2098,8 +2098,10 @@ until the session is closed (see [below](#ending-a-session-ends-its-process-tree
     `cancelled`; the active prompt ends through its own result. Callbacks keep
     submission order. A new prompt written after cancel can still run normally.
     Lifecycle metadata is consumed silently and only corroborates the receipt.
-    Repeated or idle cancel sends no extra interrupt. A missing receipt (30s
-    control deadline) or inconsistent accounting ends every unfinished prompt
+    A cancel sends an interrupt when a turn is open and a prompt was written to
+    the CLI since the last interrupt, also while that one is still unanswered. A
+    repeated or idle cancel sends none. A missing receipt for the last interrupt
+    (30s control deadline) or inconsistent accounting ends every unfinished prompt
     with the fixed raw marker `cancel accounting mismatch` and stops the uncertain
     process. The host receives `onProtocolError` with the fixed reason
     `cancel state uncertain; driver stopped`; later `prompt()` calls throw the
