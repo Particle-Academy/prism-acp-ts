@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ClaudeDriver, type ClaudeDriverOptions, type TurnOutcome } from '../src/claude/driver.js';
+import { pluginGuard, PluginGuardError } from '../src/claude/plugin-guard.js';
 import { launchProvider, prepareProcessTree } from '../src/process-tree.js';
 import { encodeLine } from '../src/ndjson.js';
 import type { PermissionOutcome, PermissionRequest } from '../src/acp/agent.js';
@@ -878,6 +879,14 @@ describe('text the CLI supplies in what the host is told', () => {
       }
       expect(s.stop).toHaveBeenCalled();
     }
+  });
+  it.each(hostile.filter(([, value]) => typeof value !== 'string').concat([['nothing', undefined], ['a symbol', Symbol('s')], ['a big number', 1n]]))('a plugin directory that is %s is refused with an error of this package', (_name, value) => {
+    const refused = (act: () => unknown) => { try { act(); } catch (cause) { return cause as Error; } throw new Error('not refused'); };
+    const guard = refused(() => pluginGuard([value as string], {}, process.cwd(), process.cwd()));
+    expect(guard).toBeInstanceOf(PluginGuardError);
+    expect(guard).toMatchObject({ code: 'host_plugin_dir_unusable', message: 'with permissionPrompts a plugin directory must be an existing folder: ""' });
+    // The driver looks at the option before that, when it is made.
+    expect(refused(() => new ClaudeDriver({ cwd: process.cwd(), pluginDirs: [value as string], permissionPrompts: { tools: ['Bash'] } })).message).toMatch(/^pluginDirs must be an absolute path/);
   });
   it('the denial of a tool that is not named repeats only a tool name', async () => {
     const s = await session();

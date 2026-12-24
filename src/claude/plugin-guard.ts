@@ -227,8 +227,9 @@ export function pluginProblem(init: Readonly<Record<string, unknown>>, guard: Pl
 
 /** Text the CLI supplied, cut to `max` characters; anything that is not text is empty. */
 function textOf(value: unknown, max: number): string { return typeof value === 'string' ? value.slice(0, max) : ''; }
-/** A name or path for a message: in quotes, every sign that does not print as an escape, cut to 300 characters. */
-function quoted(text: string): string {
+/** A name or path for a message: in quotes, every sign that does not print as an escape, cut to 300 characters. Never throws. */
+function quoted(value: unknown): string {
+  const text = typeof value === 'string' ? value : '';
   return JSON.stringify(text.length > 300 ? `${text.slice(0, 300)}...` : text).replace(/[\p{C}\p{Zl}\p{Zp}]/gu, sign => `\\u{${sign.codePointAt(0)!.toString(16)}}`);
 }
 function real(path: string): string | null {

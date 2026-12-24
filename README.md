@@ -2246,19 +2246,26 @@ the suspended launch, Job Object containment and host-death cleanup.
 It requires no loopback exemption or network capability. The default transport
 for ordinary Windows hosts is unchanged.
 
-The embedding application creates the AppContainer and grants its profile SID
-access to the trusted executables, package files, supervisor directory and
-assigned writable workspace/home. Build the supervisor with
-`prepareProcessTree({ directory })` before entering the AppContainer, then make
-its directory read-only to the contained processes. Call the same preparation
-method in the worker to verify that prepared copy. A missing or changed copy is
-refused if it cannot be rebuilt; there is no uncontained fallback.
+The supervisor ships with the package; nothing is built, copied or cached. The
+embedding application creates the AppContainer and grants its profile SID:
+
+- read and execute, not write, on the trusted executables (Node, the provider)
+  and on the installed package, its `native` folder included: the supervisor
+  and the manifest it is checked against are read before every launch;
+- modify on the assigned workspace and home.
+
+Call `prepareProcessTree()` in the contained process before the first launch. It
+checks the supervisor there and refuses a missing, unreadable or altered one;
+there is no uncontained fallback. A host that ships its own signed copy passes
+`{ executable }` instead (see [above](#the-process-supervisor-inside-electron))
+and grants read and execute on that file as well. A `directory` that is still
+passed is ignored, with one deprecation warning.
 
 ```ts
 import { childEnv, launchProvider, prepareProcessTree } from '@particle-academy/prism-acp';
 
 // Paths, trusted command/arguments and byte handlers are supplied by the application.
-await prepareProcessTree({ directory: assignedSupervisorDirectory });
+await prepareProcessTree();
 const { env } = childEnv(process.env);
 const provider = launchProvider(trustedExecutable, trustedArguments, {
   cwd: assignedWorkspace,
@@ -2289,8 +2296,8 @@ connect/authentication is additionally capped at five seconds per channel.
 defaults to 30 seconds and accepts the same range; idle sessions are allowed.
 Both deadline options require LOCAL mode. LOCAL mode is rejected on non-Windows
 platforms. Resolve
-trusted binaries and prepare the supervisor before a time-sensitive session;
-the deadline does not interrupt synchronous compilation or filesystem access.
+trusted binaries and call `prepareProcessTree()` before a time-sensitive session;
+the deadline does not interrupt synchronous filesystem access.
 
 API-key homes must already exist with application-provisioned container ACLs;
 LOCAL mode refuses to create them through the ordinary Windows ACL helper.
