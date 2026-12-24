@@ -649,11 +649,10 @@ function privateMcpDirectory(transport?: ProcessTreeOptions): string {
   }
 }
 
-/** One request to cancel: its targets, those of them that waited behind the running turn, and its deadline. */
+/** One request to cancel: the turns that were open then, and its deadline. */
 interface Interrupt {
   readonly id: string;
   readonly targets: ReadonlySet<string>;
-  readonly waiting: ReadonlySet<string>;
   received: boolean;
   readonly timer: ReturnType<typeof setTimeout>;
 }
@@ -1264,8 +1263,7 @@ export class ClaudeDriver {
     const targets = new Set(this.#writtenTurns);
     const timer = setTimeout(() => { if (this.#interrupt?.id === id) { this.#cancelMismatch(); this.#flushOutcomes(); } }, 30_000);
     timer.unref();
-    // The first one runs, unless the CLI is in a turn of its own. The others wait.
-    this.#interrupt = { id, targets, waiting: new Set([...targets].slice(this.#unsolicitedLive ? 0 : 1)), received: false, timer };
+    this.#interrupt = { id, targets, received: false, timer };
     const request = encodeLine({
       type: 'control_request',
       request_id: id,
@@ -1346,9 +1344,10 @@ export class ClaudeDriver {
     // list them all, or the result handler fails closed.
     const unaccounted = remaining.length > 1 && remaining.some(id => !this.#turns.get(id)!.started);
     // The CLI answers in order: an earlier receipt that is still missing is lost. It alone would have named a prompt that
-    // its interrupt dropped, so an unnamed one that waited then counts as running only when the CLI said it started.
-    // Receipts in another order were never seen; that they can end here as uncertain is on purpose.
-    const maybeDropped = remaining.some(id => !this.#turns.get(id)!.started && [...this.#lateReceipts.values()].some(late => late.waiting.has(id)));
+    // its interrupt dropped, so an unnamed target of it counts as running only when the CLI said it started. MEASURED on
+    // 2026-12-24: 2.1.295, 2.1.310, 2.1.311 and 2.1.354 say so for every prompt that runs; 2.1.203 does not, and sends no
+    // receipt that can be read either. Receipts in another order were never seen; that they can end here is on purpose.
+    const maybeDropped = remaining.some(id => !this.#turns.get(id)!.started && [...this.#lateReceipts.values()].some(late => late.targets.has(id)));
     if (maybeDropped || all.some(id => !this.#writtenTurns.has(id)) || [...cancelled].some(id => queued.has(id)) || queuedBeforeCancel || unaccounted || unaccountedLifecycle || this.#turnsInFlight !== [...this.#turns.values()].filter(turn => turn.outcome === null).length) { this.#cancelMismatch(); return; }
     interrupt.received = true;
     clearTimeout(interrupt.timer);
@@ -1369,6 +1368,8 @@ export class ClaudeDriver {
   #lateReceipt(response: Record<string, unknown>, interrupt: Interrupt): void {
     const lists = receiptLists(response);
     if (lists === null) return;
+    // Only a missing receipt leaves a doubt. Kept after this one as well, its targets would end healthy double cancels where
+    // the CLI does not say what has started.
     this.#lateReceipts.delete(interrupt.id);
     const dropped = [...lists.cancelled].filter(id => this.#writtenTurns.has(id));
     if ([...lists.queued].some(id => this.#writtenTurns.has(id)) || dropped.some(id => !interrupt.targets.has(id))) { this.#cancelMismatch(); return; }
