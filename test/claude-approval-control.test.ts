@@ -809,7 +809,7 @@ describe('the second check', () => {
 });
 
 describe('tools the host names by an earlier name of the CLI', () => {
-  const RENAMED = [['Task', 'Agent'], ['KillShell', 'TaskStop'], ['KillBash', 'TaskStop'], ['ListPeers', 'ListAgents'], ['Brief', 'SendUserMessage'], ['ProposeGoal', 'SetGoal'],
+  const RENAMED = [['Task', 'Agent'], ['KillShell', 'TaskStop'], ['KillBash', 'TaskStop'], ['ListPeers', 'ListAgents'], ['Brief', 'SendUserMessage'], ['ProposeGoal', 'SetGoal'], ['RunWorkflow', 'Workflow'],
     ['ListMcpResources', 'ListMcpResourcesTool'], ['ReadMcpResource', 'ReadMcpResourceTool'], ['ReadMcpResourceDir', 'ReadMcpResourceDirTool']] as const;
   it.each(RENAMED)('%s: a call the CLI names %s is asked about once under that name; a yes runs it and a no does not', async (given, now) => {
     for (const outcome of [YES, NO]) {

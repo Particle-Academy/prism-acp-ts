@@ -691,6 +691,9 @@ new ClaudeDriver({ cwd, permissionPrompts: { tools: ['Bash', 'WebFetch'] } }, {
 });
 ```
 
+`tools` takes earlier names of the CLI's tools too, such as `Task` for `Agent` or `RunWorkflow` for `Workflow`: the tool is
+then asked about under its present name, which is the one the request shows.
+
 Each matching call waits for the answer: **Allow once** runs it, anything else (Deny, a cancel, an unknown option, no
 handler) denies it, and the denial reason reaches the model. The driver waits until the other PreToolUse hooks
 announced for a call have ended, shows the input they leave behind, and answers with that input. A yes counts for one
@@ -826,7 +829,7 @@ strings are stable:
 
 | `code` | `reason` | meaning |
 |---|---|---|
-| `plugin_not_allowed` | | a plugin was loaded that the host does not permit; `plugin` has its name, path and source |
+| `plugin_not_allowed` | | a plugin was loaded that the host does not permit; `plugin` has its name, path and source, cut to a bounded length and otherwise as the CLI names them: escape them before you show or log them. The error text has them escaped |
 | `plugin_guard_not_effective` | `our_policy_not_in_force` | at the start the CLI does not list the launch policy, or gives no answer: another policy replaced it or the CLI ignored the flag. Known before the first prompt |
 | `plugin_guard_not_effective` | `policy_displaced` | the policy was listed at the start and is not any more |
 | `plugin_guard_not_effective` | `guard_absent` | `system/init` does not show the CLI's guard. The CLI sends it after it has received a prompt, before the first tool call |

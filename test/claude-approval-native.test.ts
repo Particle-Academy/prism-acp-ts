@@ -306,6 +306,14 @@ describe.runIf(process.env.PRISM_ACP_CLAUDE_APPROVAL === '1')('native Claude per
     }
   }, 120_000);
 
+  for (const tools of [['RunWorkflow'], ['RunWorkflow', 'Workflow'], ['Workflow']]) it(`${tools.join(' and ')}: a workflow is asked about once, whichever name the model calls; a yes starts it and a no does not`, async () => {
+    for (const called of ['Workflow', 'RunWorkflow']) for (const outcome of [YES, NO]) {
+      const script = `export const meta = { name: 'probe', description: 'Probe' };\nreturn '${called}';`;
+      const r = await run(new Workspace(base), { tools, steps: [{ tool: called, input: { script } }], ask: () => outcome });
+      expect([called, r.asked.map(i => i.script), r.results.filter(text => /launched/i.test(text)).length, r.errors]).toEqual([called, [script], outcome === YES ? 1 : 0, []]);
+    }
+  }, 120_000);
+
   it('a host may name tools this system does not have', async () => {
     const ws = new Workspace(base);
     ws.skillWithLine('line');

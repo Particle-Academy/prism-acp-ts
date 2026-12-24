@@ -89,13 +89,18 @@ export function approvalShellLines(value: unknown): ShellLines {
 const TOOL_NAME = /^[A-Za-z][A-Za-z0-9_]*$/;
 
 /**
- * Tools the CLI has renamed. It still takes the earlier name in a rule, but its calls, its hooks and `can_use_tool` carry
- * the present one. Measured by giving every name found in 2.1.310 and 2.1.354 as an ask rule and reading back the CLI's
- * list: these are the names it rewrites, the same on both, except `ProposeGoal`, which only 2.1.354 does.
+ * Earlier names of tools of the CLI. A call, its hooks and `can_use_tool` carry the present name, whichever the model used.
+ * There are two kinds. Names the CLI rewrites in a rule, found by giving every name in the files of 2.1.310 and 2.1.354 as
+ * an ask rule and reading back the CLI's list: all but the last pair, the same on both, except `ProposeGoal`, which only
+ * 2.1.354 rewrites. And aliases a tool declares, which count for a call and not for a rule: `RunWorkflow` is the only one
+ * that is not of the first kind as well. Found by reading the declarations in the file of 2.1.310, whose code is readable,
+ * and by letting a model call every one of those names on both. The list can be incomplete: a tool that was not available
+ * in those sessions can have an alias on 2.1.354 that neither way shows.
  */
 const RENAMED_TOOLS: ReadonlyMap<string, string> = new Map([
   ['Task', 'Agent'], ['KillShell', 'TaskStop'], ['KillBash', 'TaskStop'], ['ListPeers', 'ListAgents'], ['Brief', 'SendUserMessage'], ['ProposeGoal', 'SetGoal'],
   ['ListMcpResources', 'ListMcpResourcesTool'], ['ReadMcpResource', 'ReadMcpResourceTool'], ['ReadMcpResourceDir', 'ReadMcpResourceDirTool'],
+  ['RunWorkflow', 'Workflow'],
 ]);
 
 /** The tools that are asked about: those the host names, and the present name of each that was renamed. Each once. */
