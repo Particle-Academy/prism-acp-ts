@@ -88,10 +88,21 @@ export function approvalShellLines(value: unknown): ShellLines {
 /** A tool name that could widen the callback's matcher (a regex) is refused. */
 const TOOL_NAME = /^[A-Za-z][A-Za-z0-9_]*$/;
 
+/**
+ * Tools the CLI has renamed. It still takes the earlier name in a rule, but its calls, its hooks and `can_use_tool` carry
+ * the present one. Measured by giving every name found in 2.1.310 and 2.1.354 as an ask rule and reading back the CLI's
+ * list: these are the names it rewrites, the same on both, except `ProposeGoal`, which only 2.1.354 does.
+ */
+const RENAMED_TOOLS: ReadonlyMap<string, string> = new Map([
+  ['Task', 'Agent'], ['KillShell', 'TaskStop'], ['KillBash', 'TaskStop'], ['ListPeers', 'ListAgents'], ['Brief', 'SendUserMessage'], ['ProposeGoal', 'SetGoal'],
+  ['ListMcpResources', 'ListMcpResourcesTool'], ['ReadMcpResource', 'ReadMcpResourceTool'], ['ReadMcpResourceDir', 'ReadMcpResourceDirTool'],
+]);
+
+/** The tools that are asked about: those the host names, and the present name of each that was renamed. Each once. */
 export function approvalTools(tools: readonly string[]): readonly string[] {
   if (!Array.isArray(tools) || tools.length === 0) throw new Error('permission prompts need at least one tool name');
   for (const t of tools) if (typeof t !== 'string' || !TOOL_NAME.test(t)) throw new Error(`refusing tool name ${JSON.stringify(t)}: a tool name is a single identifier`);
-  return Object.freeze([...tools]);
+  return Object.freeze([...new Set([...tools, ...tools.flatMap(tool => RENAMED_TOOLS.get(tool) ?? [])])]);
 }
 
 /** The `hooks` of the control `initialize` request. The CLI's own limit lies behind ours, so our denial comes first. */
@@ -115,8 +126,8 @@ export function approvalHooks(tools: readonly string[], timeoutSeconds?: number)
  * is load-bearing: with it `true` the CLI auto-allows the command and an ask rule alone never reaches the second check, so
  * the driver forces it `false`. Measured with the sandbox on and no usable answer from the callback: `true` ran the command
  * on 2.1.310 and 2.1.354 without reaching can_use_tool; no value did so on 2.1.310 only, on 2.1.354 can_use_tool was reached
- * and the command did not run. As shipped (forced false) a no was honoured in all eight cells on both CLIs, sixteen runs, two
- * per cell.
+ * and the command did not run. As shipped (forced false) a no was honoured in all eight cells on both CLIs, sixteen runs per
+ * CLI, two per cell.
  */
 export function approvalSettingsRequest(tools: readonly string[], shellLines: ShellLines): Record<string, unknown> {
   const block = shellLines === 'block';
@@ -124,7 +135,7 @@ export function approvalSettingsRequest(tools: readonly string[], shellLines: Sh
     subtype: 'apply_flag_settings',
     settings: {
       disableSkillShellExecution: block ? true : null,
-      permissions: block ? { ask: [...tools] } : null,
+      permissions: block ? { ask: [...approvalTools(tools)] } : null,
       sandbox: { autoAllowBashIfSandboxed: false },
     },
   };
@@ -422,7 +433,7 @@ export class ClaudeApprovals {
 
   #permission(requestId: string, request: Record<string, unknown>): void {
     const id = request.tool_use_id;
-    const tool = typeof request.tool_name === 'string' ? request.tool_name : 'this tool';
+    const tool = typeof request.tool_name === 'string' && /^[\w-]{1,200}$/.test(request.tool_name) ? request.tool_name : 'this tool';
     const deny = (reason: string) => this.#send(requestId, { to: 'permission', decision: 'deny', reason, ...(typeof id === 'string' ? { toolUseId: id } : {}) });
     if (!this.#tools.has(tool)) return deny(`Claude requested permissions to use ${tool}, but you haven't granted it yet.`);
     const call = typeof id === 'string' ? this.#calls.get(id) : undefined;

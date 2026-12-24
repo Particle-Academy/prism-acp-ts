@@ -43,15 +43,18 @@ import { LivenessGate, pingTimeoutMs, type PingOptions } from '../liveness.js';
 import { assertNoRemoteControlArgs, claudeFeatureFlagEnv, claudeForcedSettingsJson, claudeLaunchSettings } from '../remote-control.js';
 
 const SETTINGS_ID = 'prism-acp-settings-';
+/** Stands for a message that is no object or has no type. */
+const MALFORMED = Object.freeze({});
 
 /**
  * The CLI's answer about its effective settings holds everything the person has set, environment values included. This
  * replaces it by two yes/no values in the step that parses the line, before any other code sees the frame, so that
- * nothing can keep, show or report the rest. An answer that is broken or comes too late is replaced as well.
+ * nothing can keep, show or report the rest. An answer that is broken or comes too late is replaced as well, and a message
+ * that is none of the protocol by {@link MALFORMED}.
  */
 function settingsTaken(frame: ReturnType<NdjsonFramer['push']>[number]): typeof frame {
   if (!frame.ok) return frame;
-  if (!isObject(frame.value) || typeof frame.value.type !== 'string') return { ok: true, value: { type: 'control_response' } };
+  if (!isObject(frame.value) || typeof frame.value.type !== 'string') return { ok: true, value: MALFORMED };
   if (frame.value.type !== 'control_response') return frame;
   const answer = isObject(frame.value.response) ? frame.value.response : {};
   const id = answer.request_id;
@@ -1510,6 +1513,8 @@ export class ClaudeDriver {
           continue;
         }
       }
+      // It could have been a broken answer about the effective settings, so nothing is said about it.
+      if (frame.value === MALFORMED) continue;
 
       if (this.#options.permissionPrompts !== undefined && isObject(frame.value) && frame.value.type === 'system' && frame.value.subtype === 'init') {
         const version = approvalCliVersion(frame.value.claude_code_version);

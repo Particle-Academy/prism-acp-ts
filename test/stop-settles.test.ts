@@ -10,6 +10,8 @@ interface Ran { readonly code: number | null; readonly told: Told | null; readon
 const PROVIDER = {
   /** Runs for a while and holds none of the pipes. */
   'output closed': "for (const n of [0, 1, 2]) require('fs').closeSync(n); setTimeout(() => {}, 15000)",
+  /** The same for longer than every limit of a stop together. */
+  'output closed, runs on': "for (const n of [0, 1, 2]) require('fs').closeSync(n); setTimeout(() => {}, 40000)",
   /** Ends when its input ends. */
   'ends by itself': "process.stdin.resume().on('end', () => process.exit(0))",
   /** Does not care that its input ends. */
@@ -62,7 +64,7 @@ function settled(ran: Ran, verdict: Record<string, unknown>, longest: number) {
 describe('stop() settles in a host that has nothing else to wait for', () => {
   for (const graceMs of [0, 5_000]) {
     it(`the supervisor had ended before stop(), grace ${graceMs}`, async () => {
-      settled(await host('output closed', `killSupervisor(); await wait(400); return stop(${graceMs});`), UNVERIFIED, 4_000);
+      settled(await host('output closed', `killSupervisor(); await wait(400); return stop(${graceMs});`), { ...UNVERIFIED, treeEmpty: process.platform === 'win32' }, 4_000);
     }, 45_000);
   }
   it('the supervisor ends during stop(), within the grace', async () => {
@@ -73,6 +75,17 @@ describe('stop() settles in a host that has nothing else to wait for', () => {
     const ran = await host('output closed', 'const stopping = stop(0); killSupervisor(); return stopping;');
     settled(ran, ran.told?.verdict?.treeVerified === true ? VERIFIED : UNVERIFIED, 5_000);
   }, 45_000);
+  it.runIf(process.platform === 'win32')('a supervisor that neither answers nor ends: the tree is not called empty', async () => {
+    // The host's request and its last resort both have no effect.
+    const ran = await host('output closed, runs on', `
+      const { Socket } = await import('node:net');
+      const write = Socket.prototype.write;
+      Socket.prototype.write = function (data, ...rest) { return String(data).trim() === 'kill' ? true : write.call(this, data, ...rest); };
+      provider.child.kill = () => true;
+      return stop(0);`);
+    settled(ran, { ...UNVERIFIED, treeEmpty: false }, 30_000);
+    expect(ran.told!.alive).toBe(true);
+  }, 60_000);
   it.runIf(process.platform !== 'win32')('the provider is still alive: the verdict says that nothing was verified', async () => {
     const ran = await host('output closed', 'killSupervisor(); await wait(400); return stop(0);');
     settled(ran, { ...UNVERIFIED, treeEmpty: false }, 4_000);

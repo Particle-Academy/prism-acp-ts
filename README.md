@@ -698,7 +698,9 @@ call.
 
 Everything travels on the CLI's own stdin and stdout. The driver registers a PreToolUse callback in the control
 `initialize` request and sets an ask rule for the same tools, so the CLI asks the driver a second time right before the
-call (with the default `shellLines: 'block'`). That second answer allows only a call the person has approved. Prompts are
+call (with the default `shellLines: 'block'`). That second answer allows only a call the person has approved. A
+`PermissionRequest` hook of the workspace can answer in its place; in the measured cases nothing ran without the person's
+yes. Prompts are
 held until the CLI has confirmed this setup, and nobody is asked before the CLI's `system/init` has shown that its own
 plugin guard is in place. Without the confirmation the session ends. A command that
 runs in the CLI's sandbox is asked about as well: the callback asks. The driver also turns the sandbox setting
@@ -707,7 +709,7 @@ the value `true` the CLI auto-allows a sandboxed command and an ask rule alone n
 forces it `false`. Measured with the sandbox on and no usable answer from the callback: with `true` the command ran on
 2.1.310 and on 2.1.354 without reaching `can_use_tool`; with no value it did so on 2.1.310 only, and on 2.1.354
 `can_use_tool` was reached and the command did not run. As shipped, with the value forced `false`, a no was honoured in all
-eight cells on both CLIs (sixteen runs, two per cell).
+eight cells on both CLIs (sixteen runs per CLI, two per cell).
 
 **At launch only.** `permissionPrompts` and its guard are fixed when the CLI starts. To move between "all tools" and "ask"
 or "edits only", start a new driver that resumes the same conversation.
@@ -2155,14 +2157,9 @@ subprocesses they start, `detached` ones included -- and never through a shell. 
 [what a stop does not reach](#what-a-stop-does-not-reach).
 
 - **Windows:** the CLI is created suspended inside a Job Object (`KILL_ON_JOB_CLOSE`, no breakaway) before it runs a
-  single instruction. The supervisor is built once per install with the `csc.exe` of .NET Framework 4, into
-  `%LOCALAPPDATA%/prism-acp/supervisor-<source hash>/`, and its SHA-256 is checked before every launch. If it cannot be
-  built or verified the driver refuses to start, naming the cause, rather than run uncontained. Call
-  `prepareProcessTree({ directory? })` at startup so that surfaces once, before the first session.
-  Concurrent first launches publish hash-named executables without replacing existing files, then atomically
-  rename a temporary current-hash pointer in the same directory. Readers bind that digest to the executable's
-  name and verify its bytes before using it. This avoids mixing one compiler's executable with another's hash;
-  a genuinely altered cache is rebuilt once or refused. Old generations remain available to running sessions.
+  single instruction. The supervisor is a [shipped executable](#the-process-supervisor-inside-electron) that is
+  verified before every launch. If it is missing or altered the driver refuses to start, naming the cause, rather than run
+  uncontained. Call `prepareProcessTree()` at startup so that surfaces once, before the first session.
 - **Linux:** the CLI leads its own process group, and descendants that leave it are found through `/proc` by parent, by a
   per-launch `PRISM_ACP_TREE_ID` cookie in their environment, and by a per-launch value of a resource limit (real-time
   CPU time, at a value that limits nothing), which stays when a process clears its environment. The limit is set with
@@ -2207,7 +2204,8 @@ are startup configuration the CLI trusts, outside the tool gate (see
 `cancel only`, which is not a stop. `mayHaveUntrackedSurvivors` is `true` for a different reason: the classes above, which
 no tree of this platform is sure to hold.
 
-A process outside the tree that still holds the session's output pipe delays the verdict by about a second. `onExit` then
+A process outside the tree that still holds the session's output pipe delays the verdict by about a second with the
+default pipes. `onExit` then
 comes only when that process has ended, so wait for the promise of `stop()`, not for `onExit`.
 
 Both drivers accept an optional `onStopVerdict(verdict)` event. It receives an
@@ -2222,7 +2220,8 @@ The ACP host can observe the same result through
 the owning session ID; it adds no ACP method or notification. `StopVerdict` is
 exported from the package root. Preserve `treeVerified: false` and a null survivor
 count when the supervisor could not report, including custom Codex transports
-without `stop()`. Even `treeEmpty: true` can accompany an unverified count; do not
+without `stop()`. Even `treeEmpty: true` can accompany an unverified count (on Windows,
+when the supervisor has ended without a report); do not
 turn that into observed zero survivors. Direct Codex interrupt refusal still
 rejects without stopping its running driver; explicitly call `stop()` when the
 host intends to end that driver.

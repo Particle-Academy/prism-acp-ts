@@ -294,6 +294,18 @@ describe.runIf(process.env.PRISM_ACP_CLAUDE_APPROVAL === '1')('native Claude per
     expect(r.texts).not.toContain(PLACEHOLDER);
   }, 60_000);
 
+  // The CLI answers to earlier names of its tools; a host may still use one.
+  const helper = { tool: 'Agent', input: { description: 'helper', prompt: 'Use your tool.', subagent_type: 'general-purpose', run_in_background: false } };
+  for (const tools of [['Task'], ['Task', 'Agent'], ['Agent']]) it(`${tools.join(' and ')}: a subagent is asked about once; a yes starts it and a no does not`, async () => {
+    for (const outcome of [YES, NO]) {
+      const ws = new Workspace(base);
+      const r = await run(ws, { tools: [...tools, 'Bash'], steps: [helper, ws.bash('a')], ask: input => (input.description === 'helper' ? outcome : YES) });
+      expect(r.asked.map(i => i.description)).toEqual(['helper', 'a']);
+      // Only a subagent that ran hands its last text back as the result of the call.
+      expect([r.errors, ws.ran('a'), r.results.some(text => text.includes('done'))]).toEqual([[], 1, outcome === YES]);
+    }
+  }, 120_000);
+
   it('a host may name tools this system does not have', async () => {
     const ws = new Workspace(base);
     ws.skillWithLine('line');

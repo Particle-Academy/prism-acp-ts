@@ -807,6 +807,113 @@ describe('the second check', () => {
   });
 });
 
+describe('tools the host names by an earlier name of the CLI', () => {
+  const RENAMED = [['Task', 'Agent'], ['KillShell', 'TaskStop'], ['KillBash', 'TaskStop'], ['ListPeers', 'ListAgents'], ['Brief', 'SendUserMessage'], ['ProposeGoal', 'SetGoal'],
+    ['ListMcpResources', 'ListMcpResourcesTool'], ['ReadMcpResource', 'ReadMcpResourceTool'], ['ReadMcpResourceDir', 'ReadMcpResourceDirTool']] as const;
+  it.each(RENAMED)('%s: a call the CLI names %s is asked about once under that name; a yes runs it and a no does not', async (given, now) => {
+    for (const outcome of [YES, NO]) {
+      const s = await session({ prompts: { tools: [given] } });
+      const id = s.cli.callback('t1', { prompt: 'p' }, { tool: now });
+      await flush();
+      expect(s.asks.map(ask => ask.request.toolCall.title!.split(':')[0])).toEqual([now]);
+      s.asks[0]!.answer(outcome);
+      await flush();
+      const can = s.cli.permission('t1', { prompt: 'p' }, now);
+      await flush();
+      expect([s.hookAnswer(id)?.permissionDecision, s.hostAnswer(can)?.behavior, s.asks.length]).toEqual(outcome === YES ? ['ask', 'allow', 1] : ['deny', 'deny', 1]);
+    }
+  });
+  it.each([[['Task']], [['Task', 'Agent']], [['Agent', 'Task']], [['Agent', 'Agent', 'Task']]])('%j: one matcher and one ask rule for each name, and the earlier name still counts', async tools => {
+    const s = await session({ prompts: { tools } });
+    const names = [...new Set([...tools, 'Agent'])];
+    expect([s.hooks()!.PreToolUse.length, s.hooks()!.PreToolUse[0].matcher.split('|')]).toEqual([1, names]);
+    expect(s.ruleRequests()).toEqual([BLOCK(names)]);
+    s.cli.callback('t1', { prompt: 'p' }, { tool: 'Agent' }); s.cli.callback('t2', { prompt: 'p' }, { tool: 'Task' });
+    await flush();
+    expect(s.asks).toHaveLength(2);
+  });
+  it('the hooks of the workspace count for the call under its new name', async () => {
+    const s = await session({ prompts: { tools: ['Task'] } });
+    s.cli.hookStarted('h1', 'Agent');
+    s.cli.callback('t1', { prompt: 'first' }, { tool: 'Agent' });
+    await flush();
+    expect(s.asks).toHaveLength(0);
+    s.cli.hookEnded('h1', rewrite({ prompt: 'second' }), 'Agent');
+    await flush();
+    expect(s.asks.map(ask => ask.request.toolCall.rawInput)).toEqual([{ prompt: 'second' }]);
+  });
+  it('no other tool is allowed or asked about, and a new name does not bring its earlier one', async () => {
+    const s = await session({ prompts: { tools: ['Task'] } });
+    const answers = ['Bash', 'TaskStop', 'TaskOutput', 'Tasks', 'task'].map((tool, i) => [s.cli.callback(`a${i}`, {}, { tool }), s.cli.permission(`b${i}`, {}, tool)] as const);
+    await flush();
+    expect(answers.map(([callback, can]) => [s.hookAnswer(callback)?.permissionDecision, s.hostAnswer(can)?.behavior])).toEqual(answers.map(() => ['deny', 'deny']));
+    expect(s.asks).toHaveLength(0);
+    expect((await session({ prompts: { tools: ['Agent', 'Bash'] } })).ruleRequests()).toEqual([BLOCK(['Agent', 'Bash'])]);
+  });
+});
+
+describe('text the CLI supplies in what the host is told', () => {
+  const at = (from: number, to: number) => String.fromCharCode(...Array.from({ length: to - from + 1 }, (_, i) => from + i));
+  const SIGNS = `${at(0, 31)}${at(127, 159)}\u200b\u202e\u2028\u2029\u2066\ufeff\u{E0041}"`;
+  const hostile: Array<[string, unknown]> = [['control and direction signs', `n${SIGNS}m`], ['a very long text', 'x'.repeat(5_000_000)], ['an object without toString', { toString: null }], ['an object with fields', { toString: 1, valueOf: 1, toJSON: 1 }],
+    ['a list', [{ toString: null }]], ['a number', 7], ['true', true], ['null', null], ['half a character', '\ud800']];
+  it.each(hostile)('a refused plugin with %s as name, path and source: the session ends with a bounded text of printable characters', async (_name, value) => {
+    for (const plugin of [{ name: value, path: value, source: value }, { name: value, path: 'p', source: 's' }, { name: 'n', path: value, source: 's' }, { name: 'n', path: 'p', source: value }]) {
+      const s = await session({ plugins: null });
+      s.driver.prompt('go');
+      s.cli.init([plugin as Row]);
+      await flush();
+      expect(s.outcomes).toHaveLength(1);
+      expect(s.outcomes[0]).toMatchObject({ isError: true, stopReason: 'refusal', pluginGuard: { code: 'plugin_not_allowed', noToolRan: true } });
+      const shown = (s.details[0]!.pluginGuard as Row).plugin as Row;
+      for (const field of ['name', 'path', 'source']) {
+        expect(typeof shown[field]).toBe('string');
+        expect(shown[field].length).toBeLessThanOrEqual(field === 'path' ? 4096 : 200);
+        if (typeof (plugin as Row)[field] !== 'string') expect(shown[field]).toBe('');
+      }
+      expect(s.errors).toHaveLength(1);
+      for (const text of [s.errors[0]!, String(s.outcomes[0]!.raw)]) {
+        expect(text.length).toBeLessThan(6_000);
+        expect(text).toMatch(/^[^\p{C}\p{Zl}\p{Zp}]*$/u);
+      }
+      expect(s.stop).toHaveBeenCalled();
+    }
+  });
+  it('the denial of a tool that is not named repeats only a tool name', async () => {
+    const s = await session();
+    const [plain, odd, long] = ['mcp__a-b__c', `x${SIGNS}`, 'x'.repeat(5_000)].map((tool, i) => s.cli.permission(`t${i}`, {}, tool));
+    await flush();
+    expect(s.hostAnswer(plain!)).toMatchObject({ behavior: 'deny', message: "Claude requested permissions to use mcp__a-b__c, but you haven't granted it yet." });
+    for (const id of [odd!, long!]) expect(s.hostAnswer(id)).toMatchObject({ behavior: 'deny', message: "Claude requested permissions to use this tool, but you haven't granted it yet." });
+  });
+});
+
+describe('a message that is none of the protocol', () => {
+  const CANARY = 'canary-51c0-value';
+  const lines: Array<[string, string]> = [['an object without a type', JSON.stringify({ hello: CANARY })], ['a type that is no text', JSON.stringify({ type: 1, hello: CANARY })], ['a number', '5'], ['a text', JSON.stringify(CANARY)], ['a list', JSON.stringify([CANARY])], ['null', 'null']];
+  it.each(lines)("%s ends a session without native tools, and nothing of it is passed on", async (_name, line) => {
+    const s = await session({ version: '2.1.311', plugins: null, options: { nativeTools: 'none', permissionMode: 'manual' } });
+    s.driver.prompt('go');
+    s.child.stdout.write(line + '\n');
+    await flush();
+    expect(s.errors).toEqual(['Claude app MCP only refused a malformed protocol message']);
+    expect(s.outcomes[0]).toMatchObject({ isError: true, stopReason: 'refusal' });
+    expect(s.stop).toHaveBeenCalled();
+    expect(s.users()).toBe(0);
+    expect(JSON.stringify([s.errors, s.details, s.outcomes, s.updates, s.driver.unmapped, s.driver.stderr, s.child.sent])).not.toContain(CANARY);
+  });
+  it.each(lines)('%s is dropped without a word in a session with native tools', async (_name, line) => {
+    const s = await session();
+    const before = [s.updates.length, s.driver.unmapped.length];
+    s.child.stdout.write(line + '\n');
+    await flush();
+    expect([s.errors, s.details, s.updates.length, s.driver.unmapped.length, s.stop.mock.calls.length]).toEqual([[], [], ...before, 0]);
+    s.cli.callback('t1', cmd('x'));
+    await flush();
+    expect(s.asks).toHaveLength(1);
+  });
+});
+
 describe('modes', () => {
   it.each(['default', 'acceptEdits', 'auto', 'bypassPermissions'])('%s: the person is asked', async mode => {
     const s = await session();

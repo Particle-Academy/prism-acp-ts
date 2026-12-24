@@ -70,8 +70,9 @@ export interface StopVerdict {
   /** Processes of the tree the supervisor still counted after terminating it; null when it could not count. */
   readonly treeSurvivors: number | null;
   /**
-   * The supervisor confirmed the count of the tree itself. False when it ended without reporting (it was killed): on
-   * Windows the kernel still ends the job with it, so `treeEmpty` is true but was not observed.
+   * The supervisor confirmed the count of the tree itself. False when it did not report. If it has ended (it was
+   * killed), the kernel of Windows has ended the job with it, so `treeEmpty` is true there but was not observed. If it has
+   * not ended either, `treeEmpty` is false.
    */
   readonly treeVerified: boolean;
   /**
@@ -214,6 +215,7 @@ class SupervisedProvider implements ProviderProcess {
   #tree: ProcessTree | null = null;
   #exited = false;
   #verdict: Promise<StopVerdict> | null = null;
+  #gone = false;
   /** The supervisor has ended. A process that is not in the tree can still hold its output pipes open. */
   #supervisorGone: Promise<void>;
   /** Those pipes are closed as well, and everything in them was read. */
@@ -226,6 +228,7 @@ class SupervisedProvider implements ProviderProcess {
     this.#outputClosed = new Promise((resolve) => child.once('close', () => resolve()));
     // A supervisor that could not be started has no 'exit'.
     this.#supervisorGone = Promise.race([new Promise<void>((resolve) => child.once('exit', () => resolve())), this.#outputClosed]);
+    void this.#supervisorGone.then(() => { this.#gone = true; });
     let spawnErrored = false;
     child.once('error', () => { spawnErrored = true; });
     this.started = new Promise<ProcessTree>((resolve, reject) => {
@@ -296,7 +299,8 @@ class SupervisedProvider implements ProviderProcess {
     await within(LAST_OUTPUT_MS, [this.#outputClosed], () => undefined);
     const untracked = { mayHaveUntrackedSurvivors: true, untrackedClasses: untrackedClasses() };
     if (typeof reported === 'number') return { graceful, treeEmpty: reported === 0, treeSurvivors: reported, treeVerified: true, ...untracked };
-    return { graceful, treeEmpty: this.#windows, treeSurvivors: null, treeVerified: false, ...untracked };
+    // Only the end of the supervisor closes the job.
+    return { graceful, treeEmpty: this.#windows && this.#gone, treeSurvivors: null, treeVerified: false, ...untracked };
   }
 }
 

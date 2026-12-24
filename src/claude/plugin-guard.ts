@@ -90,7 +90,7 @@ export interface PluginProblem {
   readonly reason?: PluginGuardReason;
   /** Set with `our_policy_not_in_force`. */
   readonly unprotected?: readonly PluginUnprotected[];
-  /** The plugin that is not permitted, with its real path when it has one. */
+  /** The plugin that is not permitted, with its real path when it has one. As the CLI names it: escape it before showing it. */
   readonly plugin?: { readonly name: string; readonly path: string; readonly source: string };
 }
 
@@ -133,8 +133,8 @@ export function pluginGuard(pluginDirs: readonly string[], permissions: PluginPe
   const inWorkspace = (path: string) => writable.some(folder => inside(path, folder) || inside(folder, path));
   const dirs = pluginDirs.map(given => {
     const path = real(given);
-    if (path === null || !isFolder(path)) throw new PluginGuardError('host_plugin_dir_unusable', `with permissionPrompts a plugin directory must be an existing folder: ${given}`);
-    if (inWorkspace(path)) throw new PluginGuardError('host_plugin_dir_in_workspace', `a plugin directory must not lie in a folder the agent writes to: ${given} is ${path}`);
+    if (path === null || !isFolder(path)) throw new PluginGuardError('host_plugin_dir_unusable', `with permissionPrompts a plugin directory must be an existing folder: ${quoted(given)}`);
+    if (inWorkspace(path)) throw new PluginGuardError('host_plugin_dir_in_workspace', `a plugin directory must not lie in a folder the agent writes to: ${quoted(given)} is ${quoted(path)}`);
     return path;
   });
   const marketplaces: Record<string, unknown>[] = [], dropped: DroppedMarketplace[] = [];
@@ -165,7 +165,7 @@ export function refuseDevMods(configDir: string, sessionId: string): void {
   try { lstatSync(folder); }
   catch (cause) { if ((cause as NodeJS.ErrnoException).code === 'ENOENT') return; }
   try { if (readdirSync(folder).length === 0) return; } catch { /* not readable, or not a folder */ }
-  throw new PluginGuardError('dev_mods_present_on_resume', `the session has modules of its own that would be loaded with it: ${folder}`);
+  throw new PluginGuardError('dev_mods_present_on_resume', `the session has modules of its own that would be loaded with it: ${quoted(folder)}`);
 }
 
 /**
@@ -218,13 +218,19 @@ export function pluginProblem(init: Readonly<Record<string, unknown>>, guard: Pl
       if (source.endsWith('@inline') && guard.pluginDirs.some(folder => inside(found, folder))) continue;
       if (guard.allowed.some(entry => entry.path === found && entry.source === source)) continue;
     }
-    const shown = { name: String(name ?? ''), path: found ?? String(path ?? ''), source: String(source ?? '') };
-    const what = `${shown.name} from ${shown.path} (${shown.source})`;
+    const shown = { name: textOf(name, 200), path: textOf(found ?? path, 4096), source: textOf(source, 200) };
+    const what = `${quoted(shown.name)} from ${quoted(shown.path)} (${quoted(shown.source)})`;
     return { code: 'plugin_not_allowed', plugin: shown, message: `Claude loaded a plugin the host does not permit: ${what}; the session was ended` };
   }
   return null;
 }
 
+/** Text the CLI supplied, cut to `max` characters; anything that is not text is empty. */
+function textOf(value: unknown, max: number): string { return typeof value === 'string' ? value.slice(0, max) : ''; }
+/** A name or path for a message: in quotes, every sign that does not print as an escape, cut to 300 characters. */
+function quoted(text: string): string {
+  return JSON.stringify(text.length > 300 ? `${text.slice(0, 300)}...` : text).replace(/[\p{C}\p{Zl}\p{Zp}]/gu, sign => `\\u{${sign.codePointAt(0)!.toString(16)}}`);
+}
 function real(path: string): string | null {
   try { return realpathSync.native(path); } catch { return null; }
 }
