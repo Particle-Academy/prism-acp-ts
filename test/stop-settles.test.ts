@@ -14,6 +14,10 @@ const PROVIDER = {
   'output closed, runs on': "for (const n of [0, 1, 2]) require('fs').closeSync(n); setTimeout(() => {}, 40000)",
   /** Ends when its input ends. */
   'ends by itself': "process.stdin.resume().on('end', () => process.exit(0))",
+  /** Ends a little after its input. */
+  'ends soon': "process.stdin.resume().on('end', () => setTimeout(() => process.exit(0), 150))",
+  /** Writes a last word when its input ends, then ends. */
+  'last word': "process.stdin.resume().on('end', () => process.stdout.write('last', () => process.exit(0)))",
   /** Does not care that its input ends. */
   'does not end by itself': 'setTimeout(() => {}, 15000)',
   /** Has written more than anybody has read. */
@@ -100,6 +104,18 @@ describe('stop() settles in a host that has nothing else to wait for', () => {
   it('a report that is read only after the supervisor has ended still counts', async () => {
     // The host does nothing at all while the supervisor ends the tree, reports and exits.
     settled(await host('does not end by itself', 'const stopping = stop(0); await wait(20); Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 2000); return stopping;'), VERIFIED, 10_000);
+  }, 45_000);
+  // The host is busy until after the grace; the provider ends and the supervisor reports in that time.
+  const busy = (graceMs: number, first: string, ms: number) => `const stopping = stop(${graceMs}); await ${first}; Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ${ms}); return stopping;`;
+  it('a report that arrived while the host was busy is read before the tree is ended', async () => {
+    settled(await host('ends by itself', busy(20, 'new Promise(setImmediate)', 500)), { ...VERIFIED, graceful: true }, 10_000);
+  }, 45_000);
+  it.runIf(process.platform === 'win32')('local pipes: a report that arrived while the host was busy is read before the tree is ended', async () => {
+    // The end of the input reaches the provider about 50 ms after the call.
+    settled(await host('ends soon', busy(300, 'wait(120)', 800), "windowsStdio: 'local-pipes'"), { ...VERIFIED, graceful: true }, 10_000);
+  }, 45_000);
+  it.runIf(process.platform === 'win32')('local pipes, nobody calls stop() and the output is paused: `closed` settles after its limit', async () => {
+    settled(await host('last word', 'from = performance.now(); io.stdout.pause(); io.stdin.end(); await provider.closed; return {};', "windowsStdio: 'local-pipes'"), {}, 7_000);
   }, 45_000);
   it('output that nobody reads', async () => {
     settled(await host('output unread', 'return stop(0);'), VERIFIED, 9_000);

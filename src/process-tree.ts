@@ -5,7 +5,7 @@ import { createServer, type Server, type Socket } from 'node:net';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, extname, isAbsolute, join } from 'node:path';
 import type { Readable, Writable } from 'node:stream';
-import { within } from './bounded.js';
+import { arrived, within } from './bounded.js';
 import { launchWindowsLocal } from './process-tree-local.js';
 import type { StartFailure } from './acp/agent.js';
 import { SPAWN_FAILED } from './never-started.js';
@@ -70,9 +70,9 @@ export interface StopVerdict {
   /** Processes of the tree the supervisor still counted after terminating it; null when it could not count. */
   readonly treeSurvivors: number | null;
   /**
-   * The supervisor confirmed the count of the tree itself. False when it did not report. If it has ended (it was
-   * killed), the kernel of Windows has ended the job with it, so `treeEmpty` is true there but was not observed. If it has
-   * not ended either, `treeEmpty` is false.
+   * The supervisor confirmed the count of the tree itself. False when no report arrived: the supervisor was killed or
+   * does not answer, or its report was lost on the way. If it has ended, the kernel of Windows has ended the job
+   * with it, so `treeEmpty` is true there but was not observed. If it has not ended either, `treeEmpty` is false.
    */
   readonly treeVerified: boolean;
   /**
@@ -273,10 +273,13 @@ class SupervisedProvider implements ProviderProcess {
   async #stop(graceMs: number): Promise<StopVerdict> {
     const emptied = this.#control.emptied;
     this.child.stdin?.end();
-    const graceful = this.#exited || await within(graceMs, [
+    const waited = this.#exited || await within(graceMs, [
       this.#control.exitedPromise.then(() => true),
       this.#supervisorGone.then(() => false),
     ], () => false);
+    // A request to a supervisor that has reported and ended would lose the report that nobody has read yet.
+    if (!waited) await arrived();
+    const graceful = waited || this.#exited;
     if (!this.#exited) this.kill();
     const asked = performance.now();
     let reported = await within<number | 'gone', null>(SUPERVISOR_REPORT_MS, [emptied, this.#supervisorGone.then(() => 'gone' as const)], () => null);

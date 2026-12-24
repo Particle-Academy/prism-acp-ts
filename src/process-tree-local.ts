@@ -11,7 +11,6 @@ import { ProcessTreeError, type LaunchOptions, type ProcessTree, type ProviderPr
 const PIPE_PREFIX = '\\\\.\\pipe\\LOCAL\\prism-acp-';
 const BUFFER_BYTES = 65_536;
 const DRAIN_MS = 5_000;
-const delay = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms).unref());
 const mac = (token: string, text: string) => createHmac('sha256', token).update(text).digest('hex');
 const same = (left: string, right: string) => {
   const a = Buffer.from(left), b = Buffer.from(right);
@@ -221,10 +220,8 @@ class LocalProvider implements ProviderProcess {
     this.closed = this.#gonePromise.then(async () => {
       this.io.stdin.destroy();
       for (const output of [this.io.stdout, this.io.stderr]) if (output.listenerCount('data') === 0 && output.listenerCount('readable') === 0) output.resume();
-      await Promise.race([
-        Promise.all([finished(this.io.stdout, { writable: false }), finished(this.io.stderr, { writable: false })]).catch(() => {}),
-        delay(DRAIN_MS),
-      ]);
+      // The supervisor is gone: only this timer keeps a host alive that has nothing else to wait for.
+      await within(DRAIN_MS, [Promise.all([finished(this.io.stdout, { writable: false }), finished(this.io.stderr, { writable: false })]).catch(() => {})], () => undefined);
       this.#cleanup();
     });
   }
