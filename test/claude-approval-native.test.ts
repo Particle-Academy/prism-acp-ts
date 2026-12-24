@@ -67,7 +67,7 @@ interface Run {
   ask?: (input: Row, n: number) => PermissionOutcome | Promise<PermissionOutcome>;
   tools?: string[]; permissions?: Row; options?: Partial<ClaudeDriverOptions>;
   faults?: string[];
-  between?: (driver: ClaudeDriver, turn: number) => unknown; after?: () => Promise<void>;
+  between?: (driver: ClaudeDriver, turn: number) => unknown; after?: (outcomes: TurnOutcome[]) => Promise<void>;
 }
 
 describe.runIf(process.env.PRISM_ACP_CLAUDE_APPROVAL === '1')('native Claude permission prompts', () => {
@@ -133,11 +133,29 @@ describe.runIf(process.env.PRISM_ACP_CLAUDE_APPROVAL === '1')('native Claude per
           await new Promise<void>(resolve => { wake = resolve; setTimeout(resolve, 250); });
         }
       }
-      await spec.after?.();
+      await spec.after?.(outcomes);
       return { asked, errors, outcomes, updates, results, texts, requests, bodies, sessionId: driver.cliSessionId };
     } finally { await driver.stop({ graceMs: 0 }); model.closeAllConnections(); model.close(); }
   }
   const wait = (ms: number) => new Promise<void>(resolve => { setTimeout(resolve, ms); });
+
+  // The driver relies on this order: see ClaudeDriver.cancel().
+  it.each([['still open', 'dropped by cancel'], ['over', 'aborted_streaming']])('cancel, a second prompt and cancel again, the first turn %s: both end, and a third prompt runs with its question', async (first, raw) => {
+    const ws = new Workspace(base);
+    let driver!: ClaudeDriver;
+    const second = async () => { await driver.cancel(); driver.prompt('second'); };
+    const third = async () => { await driver.cancel(); driver.prompt('third'); };
+    // The model does not answer before the CLI has read the cancel.
+    const held = (act: () => Promise<void>): Step => ({ before: async () => { await act(); await wait(2_000); }, step: 'end' });
+    const r = await run(ws, {
+      permissions: { shellLines: 'run' },
+      between: started => { driver = started; },
+      steps: [...(first === 'over' ? [held(second), held(third)] : [held(async () => { await second(); await third(); })]), ws.bash('third'), 'end'],
+      after: async outcomes => { for (let n = 0; n < 200 && outcomes.length < 3; n++) await wait(100); },
+    });
+    expect(r.outcomes.map(o => [o.stopReason, o.raw])).toEqual([['cancelled', 'aborted_streaming'], ['cancelled', raw], ['end_turn', 'end_turn']]);
+    expect([r.asked.length, ws.ran('third'), r.errors]).toEqual([1, 1, []]);
+  }, 60_000);
 
   for (const permissionMode of ['bypassPermissions', 'auto', 'manual', 'acceptEdits'] as const) {
     it(`${permissionMode}: a yes runs the call that was shown, a no runs nothing`, async () => {

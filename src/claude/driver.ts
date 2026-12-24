@@ -707,6 +707,8 @@ export class ClaudeDriver {
   #unsolicitedLive = false;
   #spawnFailed = false;
   #interrupt: { id: string; targets: Set<string>; received: boolean; timer: ReturnType<typeof setTimeout> } | null = null;
+  /** Interrupts that a later one has replaced, with their targets. Kept until the receipt comes. */
+  readonly #lateReceipts = new Map<string, Set<string>>();
   #controlSequence = 0;
   /** This driver's own control requests awaiting the CLI's control_response, by request_id. */
   readonly #controlWaiters = new Map<string, { resolve: (response: Record<string, unknown>) => void; reject: (cause: Error) => void }>();
@@ -930,8 +932,8 @@ export class ClaudeDriver {
           },
           ask: this.#events.onRequestPermission,
           strict: () => this.shellLines === 'block',
-          // While a cancel is under way nobody is asked: a yes would come too late for that turn.
-          ready: () => this.#interrupt === null && this.#approvalReady && this.#approvalInitVersion !== null && this.#approvalFailure === null && !this.#approvalStopped,
+          // While a cancelled turn has not ended nobody is asked: a yes would come too late for it.
+          ready: () => !this.#cancelling && this.#approvalReady && this.#approvalInitVersion !== null && this.#approvalFailure === null && !this.#approvalStopped,
           confirm: () => this.#policyListed(),
           fault: (reason) => this.#refuseApprovals(reason),
         });
@@ -1209,10 +1211,13 @@ export class ClaudeDriver {
    * therefore carries a fresh UUID: dropped UUIDs finish locally, the active prompt through its own result. Lifecycle
    * metadata corroborates the receipt only. ACP still accepts one turn per session; direct embedders can queue notices.
    *
-   * Resolves once written, with outcomes delivered in submission order after output updates. Repeated cancel while
-   * the same interrupt is outstanding is a no-op. A missing/inconsistent receipt settles its remaining targets with
-   * a distinct fixed marker (30s control deadline) and stops the process. onProtocolError reports the fixed reason
-   * 'cancel state uncertain; driver stopped'; future prompt() calls throw ClaudeCancelStateError with that reason.
+   * Resolves once written, with outcomes delivered in submission order after output updates. Repeated cancel is a no-op
+   * unless a prompt was written since: then it sends a request of its own, for every turn that is open, also while the
+   * turns or the receipt of the one before are outstanding. MEASURED on 2026-12-24 with Claude Code 2.1.310 and 2.1.354:
+   * the CLI answers both requests in order, the second receipt names the prompt written between them if it was still
+   * queued, and a prompt written after the second request runs. A missing/inconsistent receipt settles its remaining
+   * targets with a distinct fixed marker (30s control deadline) and stops the process. onProtocolError reports the fixed
+   * reason 'cancel state uncertain; driver stopped'; future prompt() calls throw ClaudeCancelStateError with that reason.
    * The host must start a new driver. Valid receipts keep the CLI alive; idle cancel sends nothing.
    */
   cancel(): Promise<void> {
@@ -1229,7 +1234,14 @@ export class ClaudeDriver {
     if (this.#turnsInFlight === 0 || stdin === null || stdin === undefined || stdin.destroyed) {
       return Promise.resolve();
     }
-    if (this.#interrupt !== null) return Promise.resolve();
+    const last = this.#interrupt;
+    if (last !== null) {
+      if ([...this.#writtenTurns].every(id => last.targets.has(id))) return Promise.resolve();
+      // The new interrupt is for every turn that is open, so the receipt of the last one is not awaited any more,
+      // deliberately: if it never comes, the new one still has a receipt and a deadline of its own. See #lateReceipt.
+      if (!last.received) this.#lateReceipts.set(last.id, last.targets);
+      this.#clearInterrupt();
+    }
     this.#controlSequence += 1;
     const id = `prism-acp-interrupt-${this.#controlSequence}`;
     const targets = new Set(this.#writtenTurns);
@@ -1248,6 +1260,11 @@ export class ClaudeDriver {
         reject(new Error('failed to write the Claude interrupt request'));
       });
     });
+  }
+
+  /** A turn of the interrupt under way has not ended yet. */
+  get #cancelling(): boolean {
+    return this.#interrupt !== null && [...this.#interrupt.targets].some(id => this.#writtenTurns.has(id));
   }
 
   #clearInterrupt(): void {
@@ -1283,7 +1300,6 @@ export class ClaudeDriver {
   }
 
   #cancelMismatch(): void {
-    if (this.#interrupt === null) return;
     // An untrustworthy receipt cannot tell whether a newly written prompt was dropped either.
     // End every unfinished prompt and stop the uncertain process, before callbacks can submit more work.
     const targets = [...this.#turns].filter(([, turn]) => turn.outcome === null).map(([id]) => id);
@@ -1321,6 +1337,19 @@ export class ClaudeDriver {
       this.#settleTurn(id, { stopReason: 'cancelled', isError: false, raw: 'dropped by cancel' });
     }
     if (![...interrupt.targets].some(id => this.#writtenTurns.has(id))) this.#clearInterrupt();
+  }
+
+  /**
+   * The receipt of an interrupt that a later one has replaced. Nothing is awaited from it, but it is the only one that
+   * names the prompts it dropped. An open prompt that was written after it, or that it calls still queued, may have been
+   * dropped as well, and then no result would ever come for it: that state is uncertain.
+   */
+  #lateReceipt(response: Record<string, unknown>, targets: ReadonlySet<string>): void {
+    const body = isObject(response.response) ? response.response : {};
+    const open = (ids: unknown) => (Array.isArray(ids) ? ids as unknown[] : []).filter((id): id is string => typeof id === 'string' && this.#writtenTurns.has(id));
+    const dropped = open(body.cancelled);
+    if (open(body.still_queued).length > 0 || dropped.some(id => !targets.has(id))) { this.#cancelMismatch(); return; }
+    for (const id of dropped) this.#settleTurn(id, { stopReason: 'cancelled', isError: false, raw: 'dropped by cancel' });
   }
 
   /**
@@ -1586,6 +1615,11 @@ export class ClaudeDriver {
         const response = isObject(frame.value.response) ? frame.value.response : undefined;
         const id = typeof response?.request_id === 'string' ? response.request_id : undefined;
         if (response !== undefined && id === this.#interrupt?.id) this.#interruptReceipt(response);
+        else if (response !== undefined && id !== undefined && this.#lateReceipts.has(id)) {
+          const targets = this.#lateReceipts.get(id)!;
+          this.#lateReceipts.delete(id);
+          this.#lateReceipt(response, targets);
+        }
         if (id === undefined) this.#events.onProtocolError?.('Claude sent a control response without a usable id; it was ignored', { recoverable: true });
         const waiter = id === undefined ? undefined : this.#controlWaiters.get(id);
         if (waiter !== undefined && id !== undefined && response !== undefined) {

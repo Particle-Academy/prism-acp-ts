@@ -111,6 +111,7 @@ describe('stop() settles in a host that has nothing else to wait for', () => {
     settled(await host('ends by itself', busy(20, 'new Promise(setImmediate)', 500)), { ...VERIFIED, graceful: true }, 10_000);
   }, 45_000);
   it.runIf(process.platform === 'win32')('local pipes: a report that arrived while the host was busy is read before the tree is ended', async () => {
+    // A guard, with no fix behind it: local pipes read such a report before this package looked for it in stop() as well.
     // The end of the input reaches the provider about 50 ms after the call.
     settled(await host('ends soon', busy(300, 'wait(120)', 800), "windowsStdio: 'local-pipes'"), { ...VERIFIED, graceful: true }, 10_000);
   }, 45_000);

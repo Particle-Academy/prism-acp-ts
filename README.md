@@ -403,8 +403,8 @@ CLI's default apply. A field that is left out stays with the person's `attributi
 setting. Give both fields when neither line is wanted: with one of them given,
 Claude Code ignores the older `includeCoAuthoredBy: false` and uses its default for
 the other. The values are Claude Code's [`attribution` setting](https://code.claude.com/docs/en/settings-reference#attribution),
-passed in the launch's one `--settings`; this package reads and writes no
-settings file for it. A managed setting still comes first. A value that is no text and a key other
+passed in the launch's one `--settings`; none of the person's settings files is
+read or written for it. A managed setting still comes first. A value that is no text and a key other
 than `commit` and `pr` are refused with a `ClaudeAttributionError` before anything
 starts.
 
@@ -412,9 +412,11 @@ A resumed session follows the option of its own launch: Claude Code tells the
 model which lines hold from then on. This is an instruction to the model, not a
 filter on what it writes. Measured on Claude Code 2.1.310 and 2.1.354.
 
-The text travels on the command line. Windows allows 32,767 characters for all of it:
-a longer launch does not start, and the host sees `startFailure` with the code
-`spawn_failed` and `noToolRan: true`.
+The text travels on the command line; with `disabledMcpServers` it is in the session's
+private settings file instead, and the limits here do not apply. Windows allows 32,767
+characters for the whole command line: a longer launch does not start, and the host sees
+`startFailure` with the code `spawn_failed` and `noToolRan: true`. Linux documents a limit
+of 128 KiB for one argument ([execve(2)](https://man7.org/linux/man-pages/man2/execve.2.html)).
 
 ## API keys instead of a subscription
 
@@ -737,7 +739,7 @@ call (with the default `shellLines: 'block'`). That second answer allows only a 
 `PermissionRequest` hook of the workspace can answer in its place; in the measured cases nothing ran without the person's
 yes. If such a hook answers at the same moment as the driver, Claude Code may refuse a call the person has approved. The
 call then does not run, the model sees the refusal, and the driver does not report it (seen once in 24 runs with an HTTP
-hook). From `cancel()` until the turn has ended, further calls are denied without a question. Prompts are
+hook). From `cancel()` until the cancelled turns have ended, further calls are denied without a question. Prompts are
 held until the CLI has confirmed this setup, and nobody is asked before the CLI's `system/init` has shown that its own
 plugin guard is in place. Without the confirmation the session ends. A command that
 runs in the CLI's sandbox is asked about as well: the callback asks. The driver also turns the sandbox setting

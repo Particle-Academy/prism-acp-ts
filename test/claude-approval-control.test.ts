@@ -1037,22 +1037,6 @@ describe('a question that ends without an answer', () => {
     expect(s.hookAnswer(next)).toMatchObject({ permissionDecision: 'ask' });
     expect(s.errors).toEqual([]);
   });
-  it('a prompt written between the result of a cancelled turn and the receipt belongs to a new turn: its calls are asked about', async () => {
-    const s = await session();
-    s.driver.prompt('go'); await flush();
-    await s.driver.cancel();
-    const { request_id } = s.child.sent.filter(f => f.request?.subtype === 'interrupt').at(-1)!;
-    s.cli.say({ type: 'result', subtype: 'error_during_execution', is_error: true, terminal_reason: 'aborted_streaming', stop_reason: null }); await flush();
-    expect(s.outcomes.map(o => o.stopReason)).toEqual(['cancelled']);
-    s.driver.prompt('again'); await flush();
-    expect(s.users()).toBe(2);
-    s.reply(request_id, { response: { cancelled: [], still_queued: [] } }); await flush();
-    const next = s.cli.callback('t1', cmd('next')); await flush();
-    expect(s.asks).toHaveLength(1);
-    s.asks[0]!.answer(YES); await flush();
-    expect(s.hookAnswer(next)).toMatchObject({ permissionDecision: 'ask' });
-    expect([s.errors, s.stop.mock.calls]).toEqual([[], []]);
-  });
   it('the default deadline is 86,400 seconds, before the one given to the CLI', async () => {
     vi.useFakeTimers();
     const s = await session();
@@ -1078,6 +1062,236 @@ describe('a question that ends without an answer', () => {
     s.asks[0]!.answer(YES);
     await vi.advanceTimersByTimeAsync(0);
     expect(s.answers(question)).toHaveLength(1);
+  });
+});
+
+describe('a new turn while the receipt of a cancel is still on its way', () => {
+  const UNCERTAIN = 'cancel state uncertain; driver stopped';
+  const NOTHING = { cancelled: [], still_queued: [] };
+  /** A turn was cancelled and has ended, its receipt has not come, and a new prompt is written. */
+  const next = async () => {
+    vi.useFakeTimers();
+    const s = await session();
+    const pass = (ms = 0) => vi.advanceTimersByTimeAsync(ms);
+    const interrupts = () => s.child.sent.filter(f => f.request?.subtype === 'interrupt').map(f => f.request_id as string);
+    const receipt = async (n: number, body: Row = NOTHING) => { s.reply(interrupts()[n]!, { response: body }); await pass(); };
+    const aborted = async () => { s.cli.say({ type: 'result', subtype: 'error_during_execution', is_error: true, terminal_reason: 'aborted_streaming', stop_reason: null }); await pass(); };
+    const prompt = async () => { s.driver.prompt('go'); await pass(); };
+    /** What becomes of a call: whether the person is asked, and the decision once they said yes. */
+    const call = async (id: string) => {
+      const before = s.asks.length, cb = s.cli.callback(id, cmd(id)); await pass();
+      const asked = s.asks.length > before;
+      if (asked) { s.asks.at(-1)!.answer(YES); await pass(); }
+      return [asked ? 'asked' : 'not asked', s.hookAnswer(cb)?.permissionDecision];
+    };
+    const ends = () => s.outcomes.map(o => o.raw);
+    await prompt(); await s.driver.cancel(); await aborted();
+    expect(ends()).toEqual(['aborted_streaming']);
+    await prompt();
+    expect(s.users()).toBe(2);
+    return { ...s, pass, interrupts, receipt, aborted, prompt, call, ends };
+  };
+  const ASKED = ['asked', 'ask'], DENIED = ['not asked', 'deny'];
+
+  it('its calls are asked about, before and after the receipt', async () => {
+    const s = await next();
+    expect(await s.call('t1')).toEqual(ASKED);
+    await s.receipt(0);
+    expect(await s.call('t2')).toEqual(ASKED);
+    expect([s.errors, s.ends(), s.stop.mock.calls]).toEqual([[], ['aborted_streaming'], []]);
+  });
+  it('a receipt that never comes still ends the session after 30 seconds, because it could name the new prompt', async () => {
+    const s = await next();
+    await s.pass(29_000);
+    expect(s.errors).toEqual([]);
+    await s.pass(1_000);
+    expect(s.errors).toEqual([UNCERTAIN]);
+    expect(s.ends()).toEqual(['aborted_streaming', 'cancel accounting mismatch']);
+  });
+  /** As next(), and the new prompt is cancelled as well. */
+  const again = async (after = 0) => {
+    const s = await next();
+    await s.pass(after);
+    await s.driver.cancel(); await s.pass();
+    expect(s.interrupts()).toHaveLength(2);
+    // While its turn is open, the same cancel again is no further request.
+    await s.driver.cancel(); await s.pass();
+    expect(s.interrupts()).toHaveLength(2);
+    const { uuid } = s.child.sent.filter(f => f.type === 'user').at(-1)!;
+    return { ...s, uuid: uuid as string };
+  };
+  type Again = Awaited<ReturnType<typeof again>>;
+  const first: Record<string, (s: Again) => Promise<void>> = {
+    'comes and names nothing': s => s.receipt(0),
+    'is an error': async s => { s.reply(s.interrupts()[0]!, { error: 'refused' }, 'error'); await s.pass(); },
+    'has no lists': s => s.receipt(0, {}),
+    'has lists that are none': s => s.receipt(0, { cancelled: 'x', still_queued: 7 }),
+    'names a prompt nobody knows': s => s.receipt(0, { cancelled: ['unknown'], still_queued: ['unknown'] }),
+    'never comes': async s => { await s.pass(60_000); },
+  };
+  for (const [what, act] of Object.entries(first)) for (const order of ['before the second', 'after the second', 'after the end of the turn'] as const) {
+    it(`cancelled again, the first receipt ${what}, ${order}: the turn ends once, and only the next one is asked about`, async () => {
+      const s = await again();
+      expect(await s.call('t1')).toEqual(DENIED);
+      // Waiting for a receipt that never comes must not use up the time of the second.
+      if (order === 'before the second' && what !== 'never comes') await act(s);
+      expect(await s.call('t2')).toEqual(DENIED);
+      await s.receipt(1);
+      if (order === 'after the second') await act(s);
+      expect(await s.call('t3')).toEqual(DENIED);
+      expect(s.ends()).toEqual(['aborted_streaming']);
+      await s.aborted();
+      if (order === 'after the end of the turn' || (order === 'before the second' && what === 'never comes')) await act(s);
+      expect(s.outcomes.map(o => [o.stopReason, o.raw])).toEqual([['cancelled', 'aborted_streaming'], ['cancelled', 'aborted_streaming']]);
+      await s.prompt();
+      expect(await s.call('t4')).toEqual(ASKED);
+      expect([s.errors, s.ends().length, s.stop.mock.calls]).toEqual([[], 2, []]);
+    });
+  }
+  it.each(['cancelled', 'still_queued'])('cancelled again, the first receipt names the new prompt in %s: the state is uncertain and the session stops', async list => {
+    for (const second of [false, true]) {
+      const s = await again();
+      if (second) await s.receipt(1);
+      await s.receipt(0, { ...NOTHING, [list]: [s.uuid] });
+      expect(s.outcomes.map(o => [o.stopReason, o.raw])).toEqual([['cancelled', 'aborted_streaming'], ['cancelled', 'cancel accounting mismatch']]);
+      expect(s.errors).toEqual([UNCERTAIN]);
+      expect(s.stop).toHaveBeenCalled();
+      expect(() => s.driver.prompt('go')).toThrow(UNCERTAIN);
+      s.driver.kill(); vi.useRealTimers();
+    }
+  });
+  it('cancelled again: the deadline of the first is void, and without the second receipt the session stops after its own', async () => {
+    const s = await again(20_000);
+    await s.pass(29_000);
+    expect([s.errors, s.ends(), await s.call('t1')]).toEqual([[], ['aborted_streaming'], DENIED]);
+    await s.pass(1_000);
+    expect([s.errors, s.ends()]).toEqual([[UNCERTAIN], ['aborted_streaming', 'cancel accounting mismatch']]);
+    expect(s.stop).toHaveBeenCalled();
+  });
+});
+
+describe('cancel, a new prompt, and cancel again while the first turn is still open', () => {
+  /** `queued` prompts wait behind the running one when the first cancel comes. */
+  const twice = async ({ prompts = {}, queued = 0 }: { prompts?: Setup['prompts']; queued?: number } = {}) => {
+    vi.useFakeTimers();
+    const s = await session({ prompts });
+    const pass = (ms = 0) => vi.advanceTimersByTimeAsync(ms);
+    const wire = () => s.child.sent.flatMap(f => (f.type === 'user' ? ['prompt'] : f.request?.subtype === 'interrupt' ? ['cancel'] : []));
+    const uuid = (n: number) => s.child.sent.filter(f => f.type === 'user')[n]!.uuid as string;
+    const receipt = async (n: number, body: Row = {}) => { s.reply(s.child.sent.filter(f => f.request?.subtype === 'interrupt')[n]!.request_id, { response: { cancelled: [], still_queued: [], ...body } }); await pass(); };
+    const result = async (n: number, aborted = true) => {
+      s.cli.say({ type: 'result', user_message_uuid: uuid(n), ...(aborted ? { subtype: 'error_during_execution', is_error: true, terminal_reason: 'aborted_streaming', stop_reason: null } : { subtype: 'success', is_error: false, terminal_reason: 'completed', stop_reason: 'end_turn', result: 'done' }) });
+      await pass();
+    };
+    const prompt = async () => { s.driver.prompt('go'); await pass(); };
+    /** Whether the person is asked about a call; without permissionPrompts there is nobody to ask. */
+    const asked = async (id: string) => { const before = s.asks.length; s.cli.callback(id, cmd(id)); await pass(); return s.asks.length > before; };
+    const raws = () => s.outcomes.map(o => o.raw);
+    for (let n = 0; n <= queued; n++) await prompt();
+    await s.driver.cancel(); await prompt(); await s.driver.cancel(); await pass();
+    expect(wire().slice(queued)).toEqual(['prompt', 'cancel', 'prompt', 'cancel']);
+    return { ...s, pass, wire, uuid, receipt, result, prompt, asked, raws };
+  };
+  type Twice = Awaited<ReturnType<typeof twice>>;
+  const fine = (s: Twice) => { expect([s.errors, s.stop.mock.calls]).toEqual([[], []]); };
+
+  // The two orders of the real CLI: the new prompt is still queued at the second request, or it runs already.
+  it('the new prompt was still queued: the second receipt names it, and only the next prompt is asked about', async () => {
+    const s = await twice();
+    await s.receipt(0);
+    expect(await s.asked('t1')).toBe(false);
+    await s.receipt(1, { cancelled: [s.uuid(1)] });
+    expect(await s.asked('t2')).toBe(false);
+    await s.result(0);
+    expect(s.raws()).toEqual(['aborted_streaming', 'dropped by cancel']);
+    await s.prompt();
+    expect(await s.asked('t3')).toBe(true);
+    fine(s);
+  });
+  it('the new prompt runs already: it ends with its own result, and only the next prompt is asked about', async () => {
+    const s = await twice();
+    await s.receipt(0); await s.result(0);
+    expect(await s.asked('t1')).toBe(false);
+    await s.receipt(1);
+    expect(await s.asked('t2')).toBe(false);
+    await s.result(1);
+    expect(s.raws()).toEqual(['aborted_streaming', 'aborted_streaming']);
+    await s.prompt();
+    expect(await s.asked('t3')).toBe(true);
+    fine(s);
+  });
+  it.each(['before', 'after'] as const)('the new prompt ended by itself %s the second receipt', async order => {
+    const s = await twice();
+    await s.receipt(0); await s.result(0);
+    if (order === 'after') await s.receipt(1);
+    await s.result(1, false);
+    if (order === 'before') await s.receipt(1);
+    expect(s.raws()).toEqual(['aborted_streaming', 'end_turn']);
+    await s.prompt();
+    expect(await s.asked('t1')).toBe(true);
+    fine(s);
+  });
+  it('the receipt of the first never comes: that of the second is enough', async () => {
+    const s = await twice();
+    await s.receipt(1, { cancelled: [s.uuid(1)] }); await s.result(0);
+    await s.pass(60_000);
+    expect(s.raws()).toEqual(['aborted_streaming', 'dropped by cancel']);
+    fine(s);
+  });
+  it('the receipt of the second never comes: the session stops after 30 seconds', async () => {
+    const s = await twice();
+    await s.receipt(0); await s.result(0);
+    await s.pass(29_000);
+    expect(s.errors).toEqual([]);
+    await s.pass(1_000);
+    expect([s.errors, s.raws()]).toEqual([['cancel state uncertain; driver stopped'], ['aborted_streaming', 'cancel accounting mismatch']]);
+  });
+  it('a prompt that was queued at the first cancel is named by the first receipt alone', async () => {
+    const s = await twice({ queued: 1 });
+    await s.receipt(0, { cancelled: [s.uuid(1)] });
+    await s.receipt(1, { cancelled: [s.uuid(2)] });
+    await s.result(0);
+    expect(s.raws()).toEqual(['aborted_streaming', 'dropped by cancel', 'dropped by cancel']);
+    fine(s);
+  });
+  it('when no receipt says what became of such a prompt, the session stops', async () => {
+    const s = await twice({ queued: 1 });
+    await s.receipt(1, { cancelled: [s.uuid(2)] });
+    expect(s.errors).toEqual(['cancel state uncertain; driver stopped']);
+    expect(s.outcomes).toHaveLength(3);
+  });
+  it.each([['cancelled', 1], ['still_queued', 0], ['still_queued', 1]] as const)('the first receipt names in %s the prompt number %i, which it cannot: the session stops', async (list, n) => {
+    const s = await twice();
+    await s.receipt(0, { [list]: [s.uuid(n)] });
+    expect(s.errors).toEqual(['cancel state uncertain; driver stopped']);
+    expect(s.raws()).toEqual(['cancel accounting mismatch', 'cancel accounting mismatch']);
+  });
+  it('a third cancel without a new prompt sends nothing; after a new prompt it does', async () => {
+    const s = await twice();
+    await s.driver.cancel(); await s.pass();
+    expect(s.wire()).toHaveLength(4);
+    await s.prompt(); await s.driver.cancel(); await s.pass();
+    expect(s.wire().slice(4)).toEqual(['prompt', 'cancel']);
+    await s.receipt(0); await s.receipt(1, { cancelled: [s.uuid(1)] }); await s.receipt(2, { cancelled: [s.uuid(2)] });
+    expect(await s.asked('t1')).toBe(false);
+    await s.result(0);
+    expect(s.raws()).toEqual(['aborted_streaming', 'dropped by cancel', 'dropped by cancel']);
+    await s.prompt();
+    expect(await s.asked('t2')).toBe(true);
+    fine(s);
+  });
+  for (const prompts of [{}, { shellLines: 'run' }, null] as const) for (const dropped of [true, false]) it(`a prompt written after the second cancel runs, with permissionPrompts ${JSON.stringify(prompts)}, the one before ${dropped ? 'dropped' : 'interrupted'}`, async () => {
+    const s = await twice({ prompts: prompts as Setup['prompts'] });
+    await s.prompt();
+    expect(s.wire()).toEqual(['prompt', 'cancel', 'prompt', 'cancel', 'prompt']);
+    await s.receipt(0);
+    if (dropped) { await s.receipt(1, { cancelled: [s.uuid(1)] }); await s.result(0); } else { await s.result(0); await s.receipt(1); await s.result(1); }
+    expect(s.outcomes.map(o => o.stopReason)).toEqual(['cancelled', 'cancelled']);
+    if (prompts !== null) expect(await s.asked('t1')).toBe(true);
+    await s.result(2, false);
+    expect(s.raws().at(-1)).toBe('end_turn');
+    expect(s.outcomes).toHaveLength(3);
+    fine(s);
   });
 });
 
@@ -1387,11 +1601,14 @@ describe('any order of changes of shellLines', () => {
 });
 
 /**
- * Random sessions with fixed seeds: calls, hooks, answers, changes of shellLines, prompts and faults in any order. The
- * checks know only what the CLI confirmed and received and what the person saw and said, not how the driver works.
+ * Random sessions with fixed seeds: calls, hooks, answers, changes of shellLines, prompts, cancels and faults in
+ * any order. The checks know only what the CLI confirmed and received and what the person saw and said, not how the driver
+ * works.
  */
 describe('random sessions', () => {
   const FIRST_SEED = 1, SEEDS = 200, STEPS = 40;
+  /** What happened in all sessions together: a driver that denies everything must not pass. */
+  const seen = { asked: 0, first: 0, second: 0, lateReceipts: 0 };
   type Setting = 'run' | 'block';
   /** Numbers from 0 to 1, the same ones for the same seed (mulberry32). */
   const numbers = (seed: number) => () => {
@@ -1415,7 +1632,13 @@ describe('random sessions', () => {
     const settingsRequests: Array<{ id: string; to: Setting }> = [];
     const calls: Array<{ id: string; tool: string }> = [];
     const requests = new Map<string, { kind: 'callback' | 'permission'; call: string; tool: string; answered: boolean }>();
-    const hooks: string[] = [];
+    const hooks: Array<{ id: string; tool: string; open: boolean }> = [];
+    /** Its open turns, the running one first; those that were open at a cancel(); those a request to cancel came for; and the requests it has not answered. */
+    const turns: string[] = [], cancelled = new Set<string>(), reached = new Set<string>();
+    const cancels: Array<{ id: string; of: string[] }> = [];
+    /** When the last cancel was sent, until it is answered. */
+    let awaited: number | null = null;
+    const cancelling = () => turns.some(turn => cancelled.has(turn));
     // What the host and the person did.
     let asked: Setting = launch, answered = 0;
     const approvals: Array<{ call: string; title: string; input: string; first: boolean; second: boolean }> = [];
@@ -1435,24 +1658,30 @@ describe('random sessions', () => {
       const decision = request.kind === 'callback' ? body.hookSpecificOutput.permissionDecision : body.behavior;
       const input = JSON.stringify(request.kind === 'callback' ? body.hookSpecificOutput.updatedInput : body.updatedInput);
       if (over !== null) wrong.push(`${id} approved after ${over}`);
+      if (cancelling()) wrong.push(`${id} approved during a cancel`);
       if (closed.has(request.call)) wrong.push(`${id} approved after its call was over`);
       const yes = approvals.find(a => a.call === request.call && a.title.startsWith(request.tool) && a.input === input);
       if (yes === undefined) { wrong.push(`${id} approved without a yes`); return; }
       if (request.kind === 'callback') {
         if (yes.first) wrong.push(`${id} used a yes again`);
-        yes.first = true;
+        yes.first = true; seen.first += 1;
         if (decision === 'allow' && (asked === 'block' || confirmed === 'block')) wrong.push(`${id} allowed without the second check`);
       } else {
         if (!yes.first || yes.second) wrong.push(`${id} is no single second check`);
-        yes.second = true;
+        yes.second = true; seen.second += 1;
         if (body.toolUseID !== request.call) wrong.push(`${id} approved another call`);
       }
     };
     /** Judges each frame in the moment the driver writes it. */
     const written = (frame: Row) => {
       if (frame.type === 'user') {
+        turns.push(frame.uuid);
         if (over !== null) wrong.push(`a prompt after ${over}`);
         if (asked === 'block' && (confirmed !== 'block' || settingsRequests.length > 0)) wrong.push("a prompt before 'block' was confirmed");
+      } else if (frame.request?.subtype === 'interrupt') {
+        cancels.push({ id: frame.request_id, of: [...turns] });
+        awaited = Date.now();
+        for (const turn of turns) { reached.add(turn); if (!cancelled.has(turn)) wrong.push('a cancel reached a later prompt'); }
       } else if (frame.request?.subtype === 'apply_flag_settings') {
         const to = frame.request.settings.permissions === null ? 'run' : 'block';
         if (launch === 'block' && to === 'run') wrong.push("'run' sent in a session launched with 'block'");
@@ -1474,6 +1703,7 @@ describe('random sessions', () => {
     const settle = async () => {
       await vi.advanceTimersByTimeAsync(0); await vi.advanceTimersByTimeAsync(0);
       if (sawUnlisted) { over ??= 'the policy was missing'; }
+      if (s.errors.includes('cancel state uncertain; driver stopped') && (awaited === null || Date.now() - awaited < 30_000)) wrong.push('stopped for a receipt that was not due');
       if (over !== null && !ended()) wrong.push(`the session goes on after ${over}`);
       if (!ended() && s.driver.shellLines === 'run' && confirmed !== 'run') wrong.push("the driver says 'run', the CLI has 'block'");
     };
@@ -1497,17 +1727,50 @@ describe('random sessions', () => {
     const inputs = [cmd('A'), cmd('B'), cmd('C'), { command: 'A', extra: { deep: [1, null] } }, JSON.parse('{"__proto__":{"command":"P"},"command":"A"}'), {}, { command: 7 }, null, [], 'A'];
     const tools = ['Bash', 'Write', 'Skill'];
 
+    const prompt = () => { try { s.driver.prompt('go'); } catch { /* the session has ended */ } };
+    const stopTurns = () => { for (const turn of turns) cancelled.add(turn); s.driver.cancel().catch(() => {}); };
+    /** Every cancelled turn that is open needs a request to cancel. */
+    const requested = () => { if (!ended() && turns.some(turn => cancelled.has(turn) && !reached.has(turn))) wrong.push('a cancel did not reach the CLI'); };
+    /** Ends every call so far. */
+    const cancel = () => inOrder(stopTurns, () => { requested(); for (const call of calls) close(call.id); });
+    const turnEnds = () => {
+      const [turn] = turns;
+      if (turn === undefined) return;
+      const result = cancelled.has(turn) && chance(.8) ? { subtype: 'error_during_execution', is_error: true, terminal_reason: 'aborted_streaming', stop_reason: null }
+        : { subtype: 'success', is_error: false, terminal_reason: 'completed', stop_reason: 'end_turn', result: 'done' };
+      return inOrder(() => s.cli.say({ type: 'result', ...result, user_message_uuid: turn }), () => { turns.shift(); requested(); });
+    };
+    /** The CLI answers its cancels in order: the running turn gets a result, the others it was for are dropped. */
+    const receipt = () => {
+      const cancel = cancels.shift();
+      if (cancel === undefined) return;
+      if (cancels.length > 0) {
+        seen.lateReceipts += 1;
+        // One that nobody waits for may also be lost.
+        if (chance(.3)) return;
+      } else awaited = null;
+      const dropped = turns.slice(1).filter(turn => cancel.of.includes(turn));
+      return inOrder(() => s.reply(cancel.id, { response: { cancelled: dropped, still_queued: [] } }), () => { for (const turn of dropped) turns.splice(turns.indexOf(turn), 1); requested(); });
+    };
+
     /** Each step with its weight. */
     const actions: Record<string, [number, () => unknown]> = {
       callback: [20, () => {
         const call = calls.length > 0 && chance(.15) ? pick(calls) : { id: `t${calls.length}`, tool: pick(tools) };
         const tool = chance(.05) ? 'Read' : call.tool;
+        const known = calls.includes(call);
         calls.push(call);
+        const input = pick(inputs), odd = chance(.1);
+        // A plain new call has to be asked about, unless a turn that was cancelled is still open.
+        const plain = !known && tool === call.tool && !odd && typeof input === 'object' && input !== null && !Array.isArray(input) && !hooks.some(hook => hook.open && hook.tool === tool);
+        const before = s.asks.length, free = plain && !cancelling() && over === null && !ended();
         sent('callback', call.id, tool);
-        s.cli.callback(call.id, pick(inputs), { tool, ...(chance(.1) ? { mode: pick([undefined, 'plan', 'dontAsk', 'unknown']) } : {}) });
+        s.cli.callback(call.id, input, { tool, ...(odd ? { mode: pick([undefined, 'plan', 'dontAsk', 'unknown']) } : {}) });
+        if (s.asks.length > before) { seen.asked += 1; if (cancelling()) wrong.push(`${call.id} asked about during a cancel`); }
+        else if (free && !ended()) wrong.push(`${call.id} not asked about`);
       }],
-      'hook starts': [8, () => { hooks.push(`h${hooks.length}`); s.cli.hookStarted(hooks.at(-1)!, pick(tools)); }],
-      'hook ends': [10, () => { if (hooks.length > 0) s.cli.hookEnded(pick(hooks), pick<unknown>([{}, rewrite(cmd('REWRITTEN')), rewrite(cmd('REWRITTEN'), { permissionDecision: 'allow' }), 'no json'])); }],
+      'hook starts': [8, () => { hooks.push({ id: `h${hooks.length}`, tool: pick(tools), open: true }); s.cli.hookStarted(hooks.at(-1)!.id, hooks.at(-1)!.tool); }],
+      'hook ends': [10, () => { if (hooks.length === 0) return; const hook = pick(hooks); hook.open = false; s.cli.hookEnded(hook.id, pick<unknown>([{}, rewrite(cmd('REWRITTEN')), rewrite(cmd('REWRITTEN'), { permissionDecision: 'allow' }), 'no json'])); }],
       answer: [18, () => {
         const question = s.asks[answered];
         if (question === undefined) return;
@@ -1518,13 +1781,17 @@ describe('random sessions', () => {
         question.answer(outcome as PermissionOutcome);
       }],
       'second check': [12, () => {
-        const call = calls.length > 0 && chance(.9) ? pick(calls.slice(-4)) : { id: 'nobody', tool: 'Bash' };
+        // Often for a call that has had its first yes.
+        const due = approvals.find(yes => yes.first && !yes.second)?.call;
+        const call = (chance(.6) ? calls.find(({ id }) => id === due) : undefined) ?? (calls.length > 0 && chance(.9) ? pick(calls.slice(-4)) : { id: 'nobody', tool: 'Bash' });
         const tool = chance(.1) ? pick(tools) : call.tool;
         sent('permission', call.id, tool);
         s.cli.permission(call.id, pick(inputs), tool);
       }],
-      result: [3, () => {
-        const call = pick(calls);
+      result: [4, () => {
+        // Often for a call whose question is still open.
+        const open = s.asks[answered]?.request.toolCall.toolCallId;
+        const call = (chance(.6) ? calls.find(({ id }) => id === open) : undefined) ?? pick(calls);
         if (call !== undefined) return inOrder(() => s.cli.say({ type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: call.id, content: 'x' }] } }), () => close(call.id));
       }],
       withdrawn: [3, () => {
@@ -1535,7 +1802,10 @@ describe('random sessions', () => {
       }],
       change: [10, () => change(pick(['run', 'block']))],
       'settings answered': [12, () => answerSettings(chance(settingsRequests[0]?.to === 'run' ? .5 : .05))],
-      prompt: [6, () => { try { s.driver.prompt('go'); } catch { /* the session has ended */ } }],
+      prompt: [8, prompt],
+      cancel: [4, cancel],
+      'turn ends': [5, turnEnds],
+      receipt: [5, receipt],
       time: [2, () => vi.advanceTimersByTimeAsync(pick([1, 500, 2_100, 12_000, 41_000]))],
     };
     const total = Object.values(actions).reduce((sum, [weight]) => sum + weight, 0);
@@ -1552,7 +1822,9 @@ describe('random sessions', () => {
 
     // Most sessions launched with 'run' begin with a change to 'block' and one back: one after the other, where the CLI
     // may refuse the second, or the second before the CLI has answered the first.
-    const opening = launch === 'run' ? pick(['none', 'one after the other', 'at once'] as const) : 'none';
+    // Others begin with a cancelled turn that has ended, its receipt still to come, and a new prompt. Or that prompt was
+    // cancelled as well before the turn ended, with one more prompt after that.
+    const opening = pick(launch === 'run' ? ['none', 'one after the other', 'at once', 'cancelled'] as const : ['none', 'none', 'none', 'cancelled'] as const);
     steps.push(`opening: ${opening}`);
     if (opening === 'one after the other') {
       change('block'); await settle(); answerSettings(false); await settle();
@@ -1560,6 +1832,15 @@ describe('random sessions', () => {
     } else if (opening === 'at once') {
       change('block'); change('run'); await settle();
       answerSettings(false); await settle(); answerSettings(false); await settle();
+    } else if (opening === 'cancelled') {
+      const early = chance(.5);
+      prompt();
+      // Another one may be queued already, which only the first receipt will name.
+      if (chance(.5)) prompt();
+      await cancel();
+      if (early) { prompt(); await cancel(); if (chance(.5)) prompt(); await receipt(); }
+      await turnEnds();
+      if (!early) { prompt(); await settle(); }
     }
     for (let step = 0; step < STEPS && !ended() && wrong.length === 0; step++) {
       if (fault !== null && step === faultAt) await fail();
@@ -1571,10 +1852,9 @@ describe('random sessions', () => {
     }
     await settle();
     // At the end the session is stopped or interrupted, and then every open question gets its yes.
-    const interrupts = () => s.child.sent.filter(frame => frame.request?.subtype === 'interrupt').length;
-    if (!ended() && chance(.5)) void s.driver.cancel().catch(() => {}); else void s.driver.stop({ graceMs: 0 });
+    if (!ended() && chance(.5)) stopTurns(); else void s.driver.stop({ graceMs: 0 });
     await vi.advanceTimersByTimeAsync(0);
-    if (ended() || interrupts() > 0) {
+    if (ended() || cancelling()) {
       over ??= 'the end';
       for (const question of s.asks.slice(answered)) question.answer(YES);
       await vi.advanceTimersByTimeAsync(0); await vi.advanceTimersByTimeAsync(0);
@@ -1590,6 +1870,11 @@ describe('random sessions', () => {
       if (found.length > 0) wrong.push(found);
     }
     expect(wrong.slice(0, 5)).toEqual([]);
+    // About half of what these seeds reach.
+    expect(seen.asked).toBeGreaterThan(170);
+    expect(seen.first).toBeGreaterThan(25);
+    expect(seen.second).toBeGreaterThan(9);
+    expect(seen.lateReceipts).toBeGreaterThan(18);
   }, 60_000);
 });
 
