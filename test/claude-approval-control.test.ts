@@ -1037,6 +1037,22 @@ describe('a question that ends without an answer', () => {
     expect(s.hookAnswer(next)).toMatchObject({ permissionDecision: 'ask' });
     expect(s.errors).toEqual([]);
   });
+  it('a prompt written between the result of a cancelled turn and the receipt belongs to a new turn: its calls are asked about', async () => {
+    const s = await session();
+    s.driver.prompt('go'); await flush();
+    await s.driver.cancel();
+    const { request_id } = s.child.sent.filter(f => f.request?.subtype === 'interrupt').at(-1)!;
+    s.cli.say({ type: 'result', subtype: 'error_during_execution', is_error: true, terminal_reason: 'aborted_streaming', stop_reason: null }); await flush();
+    expect(s.outcomes.map(o => o.stopReason)).toEqual(['cancelled']);
+    s.driver.prompt('again'); await flush();
+    expect(s.users()).toBe(2);
+    s.reply(request_id, { response: { cancelled: [], still_queued: [] } }); await flush();
+    const next = s.cli.callback('t1', cmd('next')); await flush();
+    expect(s.asks).toHaveLength(1);
+    s.asks[0]!.answer(YES); await flush();
+    expect(s.hookAnswer(next)).toMatchObject({ permissionDecision: 'ask' });
+    expect([s.errors, s.stop.mock.calls]).toEqual([[], []]);
+  });
   it('the default deadline is 86,400 seconds, before the one given to the CLI', async () => {
     vi.useFakeTimers();
     const s = await session();
@@ -1368,6 +1384,213 @@ describe('any order of changes of shellLines', () => {
       }
     }, 60_000);
   }
+});
+
+/**
+ * Random sessions with fixed seeds: calls, hooks, answers, changes of shellLines, prompts and faults in any order. The
+ * checks know only what the CLI confirmed and received and what the person saw and said, not how the driver works.
+ */
+describe('random sessions', () => {
+  const FIRST_SEED = 1, SEEDS = 200, STEPS = 40;
+  type Setting = 'run' | 'block';
+  /** Numbers from 0 to 1, the same ones for the same seed (mulberry32). */
+  const numbers = (seed: number) => () => {
+    seed = (seed + 0x6D2B79F5) | 0;
+    let t = Math.imul(seed ^ (seed >>> 15), seed | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+
+  /** Plays one session and returns what was wrong in it, followed by its steps. */
+  async function play(seed: number): Promise<string[]> {
+    vi.useFakeTimers();
+    const random = numbers(seed);
+    const chance = (of: number) => random() < of;
+    const pick = <T,>(from: readonly T[]): T => from[Math.floor(random() * from.length)]!;
+    const wrong: string[] = [], steps: string[] = [];
+
+    // What the CLI knows.
+    const launch = pick<Setting>(['run', 'block']);
+    let confirmed: Setting = launch, listed = true, sawUnlisted = false;
+    const settingsRequests: Array<{ id: string; to: Setting }> = [];
+    const calls: Array<{ id: string; tool: string }> = [];
+    const requests = new Map<string, { kind: 'callback' | 'permission'; call: string; tool: string; answered: boolean }>();
+    const hooks: string[] = [];
+    // What the host and the person did.
+    let asked: Setting = launch, answered = 0;
+    const approvals: Array<{ call: string; title: string; input: string; first: boolean; second: boolean }> = [];
+    // From here on nothing may be approved: for one call, and for the session.
+    const closed = new Set<string>();
+    let over: string | null = null;
+
+    const s = await session({ prompts: { shellLines: launch, timeoutSeconds: 40 }, rule: (_settings, n) => (n === 1 ? 'success' : 'silent'),
+      listed: rule => { if (!listed) sawUnlisted = true; return listed ? [rule] : []; } });
+    const ended = () => s.stop.mock.calls.length > 0 || s.child.exitCode !== null;
+
+    /** Noted before it is sent, because the answer can come at once. The ids are those `cli` gives. */
+    const sent = (kind: 'callback' | 'permission', call: string, tool: string) => { requests.set(`${kind === 'callback' ? 'cb' : 'can'}-${requests.size + 1}`, { kind, call, tool, answered: false }); };
+    /** Judges an answer that lets a call go on: it needs a yes to exactly this call and input, unused in this role. */
+    const approved = (id: string, body: Row) => {
+      const request = requests.get(id)!;
+      const decision = request.kind === 'callback' ? body.hookSpecificOutput.permissionDecision : body.behavior;
+      const input = JSON.stringify(request.kind === 'callback' ? body.hookSpecificOutput.updatedInput : body.updatedInput);
+      if (over !== null) wrong.push(`${id} approved after ${over}`);
+      if (closed.has(request.call)) wrong.push(`${id} approved after its call was over`);
+      const yes = approvals.find(a => a.call === request.call && a.title.startsWith(request.tool) && a.input === input);
+      if (yes === undefined) { wrong.push(`${id} approved without a yes`); return; }
+      if (request.kind === 'callback') {
+        if (yes.first) wrong.push(`${id} used a yes again`);
+        yes.first = true;
+        if (decision === 'allow' && (asked === 'block' || confirmed === 'block')) wrong.push(`${id} allowed without the second check`);
+      } else {
+        if (!yes.first || yes.second) wrong.push(`${id} is no single second check`);
+        yes.second = true;
+        if (body.toolUseID !== request.call) wrong.push(`${id} approved another call`);
+      }
+    };
+    /** Judges each frame in the moment the driver writes it. */
+    const written = (frame: Row) => {
+      if (frame.type === 'user') {
+        if (over !== null) wrong.push(`a prompt after ${over}`);
+        if (asked === 'block' && (confirmed !== 'block' || settingsRequests.length > 0)) wrong.push("a prompt before 'block' was confirmed");
+      } else if (frame.request?.subtype === 'apply_flag_settings') {
+        const to = frame.request.settings.permissions === null ? 'run' : 'block';
+        if (launch === 'block' && to === 'run') wrong.push("'run' sent in a session launched with 'block'");
+        settingsRequests.push({ id: frame.request_id, to });
+      } else if (frame.type === 'control_response') {
+        const { request_id: id, response: body } = frame.response;
+        const request = requests.get(id);
+        if (request === undefined || request.answered) { wrong.push(`${id} answered twice or never asked`); return; }
+        request.answered = true;
+        const decision = request.kind === 'callback' ? body?.hookSpecificOutput?.permissionDecision : body?.behavior;
+        if (decision === 'allow' || (decision === 'ask' && request.kind === 'callback')) approved(id, body);
+        else if (decision !== 'deny') wrong.push(`${id} got no usable answer`);
+      }
+    };
+    const write = s.child.stdin.write.bind(s.child.stdin);
+    s.child.stdin.write = ((line: string) => { written(JSON.parse(line)); return write(line); }) as never;
+
+    /** Everything that is on its way arrives; then the state is judged. */
+    const settle = async () => {
+      await vi.advanceTimersByTimeAsync(0); await vi.advanceTimersByTimeAsync(0);
+      if (sawUnlisted) { over ??= 'the policy was missing'; }
+      if (over !== null && !ended()) wrong.push(`the session goes on after ${over}`);
+      if (!ended() && s.driver.shellLines === 'run' && confirmed !== 'run') wrong.push("the driver says 'run', the CLI has 'block'");
+    };
+    const change = (to: Setting) => {
+      // A session launched with 'block' refuses 'run' at once.
+      if (launch === 'run' || to === 'block') asked = to;
+      s.driver.setShellLines(to).then(
+        () => { if (confirmed !== to) wrong.push(`the change to '${to}' reported as done under '${confirmed}'`); },
+        cause => { if (to === 'run' && !/later change/.test(cause.message)) asked = 'block'; });
+    };
+    const answerSettings = (refuse: boolean) => {
+      const request = settingsRequests.shift();
+      if (request === undefined) return;
+      if (!refuse) confirmed = request.to;
+      s.reply(request.id, refuse ? { error: 'refused' } : {}, refuse ? 'error' : 'success');
+    };
+    /** Only a call the person was asked about can be over: before that its id may still come. */
+    const close = (call: string) => { if (s.asks.some(question => question.request.toolCall.toolCallId === call)) closed.add(call); };
+    /** What ends a call or shows a fault counts once it has arrived. */
+    const inOrder = async (say: () => void, then: () => void) => { await settle(); say(); await settle(); then(); };
+    const inputs = [cmd('A'), cmd('B'), cmd('C'), { command: 'A', extra: { deep: [1, null] } }, JSON.parse('{"__proto__":{"command":"P"},"command":"A"}'), {}, { command: 7 }, null, [], 'A'];
+    const tools = ['Bash', 'Write', 'Skill'];
+
+    /** Each step with its weight. */
+    const actions: Record<string, [number, () => unknown]> = {
+      callback: [20, () => {
+        const call = calls.length > 0 && chance(.15) ? pick(calls) : { id: `t${calls.length}`, tool: pick(tools) };
+        const tool = chance(.05) ? 'Read' : call.tool;
+        calls.push(call);
+        sent('callback', call.id, tool);
+        s.cli.callback(call.id, pick(inputs), { tool, ...(chance(.1) ? { mode: pick([undefined, 'plan', 'dontAsk', 'unknown']) } : {}) });
+      }],
+      'hook starts': [8, () => { hooks.push(`h${hooks.length}`); s.cli.hookStarted(hooks.at(-1)!, pick(tools)); }],
+      'hook ends': [10, () => { if (hooks.length > 0) s.cli.hookEnded(pick(hooks), pick<unknown>([{}, rewrite(cmd('REWRITTEN')), rewrite(cmd('REWRITTEN'), { permissionDecision: 'allow' }), 'no json'])); }],
+      answer: [18, () => {
+        const question = s.asks[answered];
+        if (question === undefined) return;
+        answered += 1;
+        const { toolCallId, title, rawInput } = question.request.toolCall;
+        const outcome = pick<unknown>([YES, YES, YES, NO, null, { outcome: 'selected' }, { outcome: 'cancelled', optionId: 'allow_once' }, { outcome: 'selected', optionId: ['allow_once'] }]);
+        if (outcome === YES) approvals.push({ call: toolCallId!, title: title!, input: JSON.stringify(rawInput), first: false, second: false });
+        question.answer(outcome as PermissionOutcome);
+      }],
+      'second check': [12, () => {
+        const call = calls.length > 0 && chance(.9) ? pick(calls.slice(-4)) : { id: 'nobody', tool: 'Bash' };
+        const tool = chance(.1) ? pick(tools) : call.tool;
+        sent('permission', call.id, tool);
+        s.cli.permission(call.id, pick(inputs), tool);
+      }],
+      result: [3, () => {
+        const call = pick(calls);
+        if (call !== undefined) return inOrder(() => s.cli.say({ type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: call.id, content: 'x' }] } }), () => close(call.id));
+      }],
+      withdrawn: [3, () => {
+        const open = [...requests].filter(([, request]) => request.kind === 'callback' && !request.answered);
+        if (open.length === 0) return;
+        const [id, request] = pick(open);
+        return inOrder(() => s.cli.say({ type: 'control_cancel_request', request_id: id }), () => close(request.call));
+      }],
+      change: [10, () => change(pick(['run', 'block']))],
+      'settings answered': [12, () => answerSettings(chance(settingsRequests[0]?.to === 'run' ? .5 : .05))],
+      prompt: [6, () => { try { s.driver.prompt('go'); } catch { /* the session has ended */ } }],
+      time: [2, () => vi.advanceTimersByTimeAsync(pick([1, 500, 2_100, 12_000, 41_000]))],
+    };
+    const total = Object.values(actions).reduce((sum, [weight]) => sum + weight, 0);
+    const draw = () => { let left = random() * total; return Object.entries(actions).find(([, [weight]]) => (left -= weight) < 0)!; };
+
+    // One fault of the session at most, at a random step.
+    const fault = pick([null, null, 'guard gone', 'foreign plugin', 'policy gone'] as const), faultAt = 3 + Math.floor(random() * STEPS / 2);
+    const fail = async () => {
+      steps.push(fault!);
+      if (fault === 'policy gone') { listed = false; return; }
+      await inOrder(() => { if (fault === 'guard gone') s.cli.init([], false); else s.cli.init([{ name: 'x', path: process.cwd(), source: 'x@y' }]); }, () => { over ??= fault; });
+      await settle();
+    };
+
+    // Most sessions launched with 'run' begin with a change to 'block' and one back: one after the other, where the CLI
+    // may refuse the second, or the second before the CLI has answered the first.
+    const opening = launch === 'run' ? pick(['none', 'one after the other', 'at once'] as const) : 'none';
+    steps.push(`opening: ${opening}`);
+    if (opening === 'one after the other') {
+      change('block'); await settle(); answerSettings(false); await settle();
+      change('run'); await settle(); answerSettings(chance(.6)); await settle();
+    } else if (opening === 'at once') {
+      change('block'); change('run'); await settle();
+      answerSettings(false); await settle(); answerSettings(false); await settle();
+    }
+    for (let step = 0; step < STEPS && !ended() && wrong.length === 0; step++) {
+      if (fault !== null && step === faultAt) await fail();
+      const [name, [, act]] = draw();
+      steps.push(name);
+      await act();
+      // Now and then the next step comes before this one has been dealt with.
+      if (chance(.75)) await settle();
+    }
+    await settle();
+    // At the end the session is stopped or interrupted, and then every open question gets its yes.
+    const interrupts = () => s.child.sent.filter(frame => frame.request?.subtype === 'interrupt').length;
+    if (!ended() && chance(.5)) void s.driver.cancel().catch(() => {}); else void s.driver.stop({ graceMs: 0 });
+    await vi.advanceTimersByTimeAsync(0);
+    if (ended() || interrupts() > 0) {
+      over ??= 'the end';
+      for (const question of s.asks.slice(answered)) question.answer(YES);
+      await vi.advanceTimersByTimeAsync(0); await vi.advanceTimersByTimeAsync(0);
+    }
+    s.driver.kill(); vi.useRealTimers();
+    return wrong.length === 0 ? [] : [`seed ${seed}`, ...new Set(wrong), `steps: ${steps.join(', ')}`];
+  }
+
+  it('nothing is approved without its yes, and every setting and plugin holds as the CLI confirmed it', async () => {
+    const wrong: string[][] = [];
+    for (let seed = FIRST_SEED; seed < FIRST_SEED + SEEDS; seed++) {
+      const found = await play(seed);
+      if (found.length > 0) wrong.push(found);
+    }
+    expect(wrong.slice(0, 5)).toEqual([]);
+  }, 60_000);
 });
 
 describe('an answer of the CLI without a usable id', () => {
