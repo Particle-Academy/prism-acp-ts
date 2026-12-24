@@ -154,6 +154,23 @@ describe('describe(): what is signed in, asked of the CLI', () => {
     });
   });
 
+  it.each([['max', 'max_20x'], ['max', 'a_value_of_tomorrow'], ['pro', undefined]])('the plan %s with the tier %s is passed on unchanged, and nothing is made up', async (subscriptionType, planTier) => {
+    const account = tmp();
+    const { planTier: _, ...rest } = SUBSCRIPTION;
+    const status = await describeClaudeAccount(account, { ...standIn({ [account]: { ...rest, subscriptionType, ...(planTier === undefined ? {} : { planTier }) } }), cwd: tmp() });
+    expect([status.subscriptionType, status.planTier, 'planTier' in status]).toEqual([subscriptionType, planTier, planTier !== undefined]);
+  });
+
+  it.each([null, 20, true, {}, ['max'], '', ' '])('a tier that is no text, here %j, is left out', planTier => {
+    expect('planTier' in claudeAccountStatusOf({ ...SUBSCRIPTION, planTier }, null)).toBe(false);
+  });
+
+  it('a tier is cleaned and bounded like every other field', () => {
+    const { planTier } = claudeAccountStatusOf({ ...SUBSCRIPTION, planTier: `\u001b[31mtier${'x'.repeat(100_000)}` }, null);
+    expect(planTier).toMatch(/^tierx+/);
+    expect(planTier!.length).toBeLessThan(5_000);
+  });
+
   it('credentials in the parent never reach the CLI, so its login is what status reports; only NAMES come back', async () => {
     const account = tmp();
     const cli = standIn({ [account]: SUBSCRIPTION });

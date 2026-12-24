@@ -77,6 +77,11 @@ export interface ClaudeAccountStatus {
   readonly organizationName?: string;
   /** `max`, `pro`, ... as the CLI reports it. A billing hint, not a contract. */
   readonly subscriptionType?: string;
+  /**
+   * The CLI's own, finer value for the size of the plan; undefined when it prints none. An identifier of the CLI, not a
+   * name to show: the plans are called Max and Ultra. A value the host does not know says nothing about the size.
+   */
+  readonly planTier?: string;
   /** The NAME of where an API key came from (`ANTHROPIC_API_KEY`, ...). Never a value. */
   readonly apiKeySource?: string;
   /**
@@ -222,6 +227,7 @@ export function claudeAccountStatusOf(value: unknown, configDir: ClaudeConfigDir
     ...optional('organizationId', field(raw.orgId)),
     ...optional('organizationName', field(raw.orgName)),
     ...optional('subscriptionType', field(raw.subscriptionType)),
+    ...optional('planTier', field(raw.planTier)),
     ...optional('apiKeySource', apiKeySource),
     ...optional('configDirectory', reported),
     // Older CLIs (before 2.1.268) do not report the directory; absence is not evidence of a mismatch.

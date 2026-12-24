@@ -490,8 +490,12 @@ new ClaudeDriver({ cwd, configDir: work.configDir });
   environment that a launch gets. It returns `signedIn`, the `method`
   (`subscription`, `console`, `apiKey`, `none` or `other`, with the CLI's raw
   `cliAuthMethod`), a `billing` hint, and the `email`, organization and plan
-  when the CLI prints them. It reads only named fields, so a field the CLI adds
-  later never reaches you through it. It also returns `configDirectoryMatches`,
+  when the CLI prints them. The plan is two values of the CLI, passed on as they are:
+  `subscriptionType`, and `planTier` for the size of the plan. Both are identifiers,
+  not names to show (the plans are called Max and Ultra), and `planTier` is undefined
+  when the CLI prints none. Do not guess a plan from a value you do not know. It reads
+  only named fields, so a field the CLI adds later never reaches you through it. It
+  also returns `configDirectoryMatches`,
   which compares the directory the CLI says it used with the one you asked for,
   and `requestedConfigDir`, the directory the status was taken for (`null` for
   the default).
