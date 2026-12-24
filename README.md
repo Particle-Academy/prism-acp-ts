@@ -412,6 +412,10 @@ A resumed session follows the option of its own launch: Claude Code tells the
 model which lines hold from then on. This is an instruction to the model, not a
 filter on what it writes. Measured on Claude Code 2.1.310 and 2.1.354.
 
+The text travels on the command line. Windows allows 32,767 characters for all of it:
+a longer launch does not start, and the host sees `startFailure` with the code
+`spawn_failed` and `noToolRan: true`.
+
 ## API keys instead of a subscription
 
 A deployment uses either the person's subscription or API keys, and an app may
