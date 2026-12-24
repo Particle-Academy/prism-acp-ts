@@ -1,3 +1,5 @@
+# Sources go into the package: the same bytes from every checkout.
+* text=auto eol=lf
 *.sh text eol=lf
 native/supervisor-manifest.json text eol=lf
 tools/supervisor-native/signing-verifier-manifest.json text eol=lf
