@@ -930,7 +930,8 @@ export class ClaudeDriver {
           },
           ask: this.#events.onRequestPermission,
           strict: () => this.shellLines === 'block',
-          ready: () => this.#approvalReady && this.#approvalInitVersion !== null && this.#approvalFailure === null && !this.#approvalStopped,
+          // While a cancel is under way nobody is asked: a yes would come too late for that turn.
+          ready: () => this.#interrupt === null && this.#approvalReady && this.#approvalInitVersion !== null && this.#approvalFailure === null && !this.#approvalStopped,
           confirm: () => this.#policyListed(),
           fault: (reason) => this.#refuseApprovals(reason),
         });
@@ -1585,6 +1586,7 @@ export class ClaudeDriver {
         const response = isObject(frame.value.response) ? frame.value.response : undefined;
         const id = typeof response?.request_id === 'string' ? response.request_id : undefined;
         if (response !== undefined && id === this.#interrupt?.id) this.#interruptReceipt(response);
+        if (id === undefined) this.#events.onProtocolError?.('Claude sent a control response without a usable id; it was ignored', { recoverable: true });
         const waiter = id === undefined ? undefined : this.#controlWaiters.get(id);
         if (waiter !== undefined && id !== undefined && response !== undefined) {
           this.#controlWaiters.delete(id);

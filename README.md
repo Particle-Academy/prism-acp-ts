@@ -735,7 +735,9 @@ Everything travels on the CLI's own stdin and stdout. The driver registers a Pre
 `initialize` request and sets an ask rule for the same tools, so the CLI asks the driver a second time right before the
 call (with the default `shellLines: 'block'`). That second answer allows only a call the person has approved. A
 `PermissionRequest` hook of the workspace can answer in its place; in the measured cases nothing ran without the person's
-yes. Prompts are
+yes. If such a hook answers at the same moment as the driver, Claude Code may refuse a call the person has approved. The
+call then does not run, the model sees the refusal, and the driver does not report it (seen once in 24 runs with an HTTP
+hook). From `cancel()` until the turn has ended, further calls are denied without a question. Prompts are
 held until the CLI has confirmed this setup, and nobody is asked before the CLI's `system/init` has shown that its own
 plugin guard is in place. Without the confirmation the session ends. A command that
 runs in the CLI's sandbox is asked about as well: the callback asks. The driver also turns the sandbox setting

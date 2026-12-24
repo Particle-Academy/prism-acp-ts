@@ -1018,6 +1018,25 @@ describe('a question that ends without an answer', () => {
     for (const can of cans) expect(s.answers(can).filter(a => a.response?.behavior === 'allow')).toEqual([]);
     if (how === 'interrupt' || how === 'cancelled by the CLI') for (const can of cans) expect(s.hostAnswer(can)).toMatchObject({ behavior: 'deny' });
   });
+  it('after cancel() a call is denied without a question until the turn has ended, and asked about in the next one', async () => {
+    const s = await session();
+    s.driver.prompt('go'); await flush();
+    await s.driver.cancel();
+    const { request_id } = s.child.sent.filter(f => f.request?.subtype === 'interrupt').at(-1)!;
+    const before = s.cli.callback('t1', cmd('before the receipt')); await flush();
+    s.reply(request_id, { response: { cancelled: [], still_queued: [] } }); await flush();
+    const after = s.cli.callback('t2', cmd('after the receipt')); await flush();
+    expect(s.asks).toEqual([]);
+    for (const id of [before, after]) expect(s.answers(id).map(a => a.response.hookSpecificOutput.permissionDecision)).toEqual(['deny']);
+    s.cli.say({ type: 'result', subtype: 'error_during_execution', is_error: true, terminal_reason: 'aborted_streaming', stop_reason: null }); await flush();
+    expect(s.outcomes.map(o => o.stopReason)).toEqual(['cancelled']);
+    s.driver.prompt('again'); await flush();
+    const next = s.cli.callback('t3', cmd('next')); await flush();
+    expect(s.asks).toHaveLength(1);
+    s.asks[0]!.answer(YES); await flush();
+    expect(s.hookAnswer(next)).toMatchObject({ permissionDecision: 'ask' });
+    expect(s.errors).toEqual([]);
+  });
   it('the default deadline is 86,400 seconds, before the one given to the CLI', async () => {
     vi.useFakeTimers();
     const s = await session();
@@ -1349,6 +1368,23 @@ describe('any order of changes of shellLines', () => {
       }
     }, 60_000);
   }
+});
+
+describe('an answer of the CLI without a usable id', () => {
+  const SAID = 'Claude sent a control response without a usable id; it was ignored';
+  for (const prompts of [undefined, null]) it.each([[7], [null], [undefined], [['prism-acp-control-1']], [{}]])(`permissionPrompts ${prompts === null ? 'left out' : 'set'}, id %j: reported once, without its content`, async request_id => {
+    const s = await session(prompts === null ? { prompts } : {});
+    s.cli.say({ type: 'control_response', response: { subtype: 'success', request_id, response: { secret: 'must-not-appear' } } }); await flush();
+    expect([s.errors, s.details]).toEqual([[SAID], [{ recoverable: true }]]);
+    expect(JSON.stringify([s.updates, s.driver.unmapped])).not.toContain('must-not-appear');
+    s.driver.prompt('go'); await flush();
+    expect(s.users()).toBe(1);
+  });
+  it('an answer without a body is reported as well; an id nobody waits for is not', async () => {
+    const s = await session();
+    s.cli.say({ type: 'control_response' }); s.cli.say({ type: 'control_response', response: { subtype: 'success', request_id: 'late' } }); await flush();
+    expect(s.errors).toEqual([SAID]);
+  });
 });
 
 describe('the marker for a call that was denied for its length', () => {
