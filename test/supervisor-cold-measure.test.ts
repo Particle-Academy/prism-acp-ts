@@ -39,7 +39,7 @@ describe.runIf(process.platform==='win32'&&process.env.PRISM_ACP_SUPERVISOR_COLD
      try{codes=await Promise.race([Promise.all(closed),new Promise<never>((_,reject)=>{timer=setTimeout(()=>reject(Error('owned cold workers deadline')),60000);})]);}
      finally{clearTimeout(timer);}
      const result=outputs.map((output,i)=>{try{const receipt=JSON.parse(output.trim());
-       if(receipt.success===true&&(codes[i]!==0||!receipt.stop?.treeVerified||!receipt.stop?.treeEmpty||receipt.stop?.treeSurvivors!==0))return{success:false,message:'worker exit/stop receipt was invalid',receipt,code:codes[i]};
+       if(receipt.success===true&&(codes[i]!==0||receipt.stop?.verified!==true||receipt.stop?.empty!==true||receipt.stop?.survivors!==0))return{success:false,message:'worker exit/stop receipt was invalid',receipt,code:codes[i]};
        return receipt;
       }catch{return{success:false,message:'worker did not return one JSON receipt',output:output.slice(0,1000)};}});
      const failures=result.filter(receipt=>receipt.success!==true);

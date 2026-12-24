@@ -22,6 +22,10 @@ const slash = (path: string) => path.replaceAll('\\', '/');
 /** What Claude Code puts in the place of a shell line. */
 const PLACEHOLDER = '[shell command execution disabled by policy]';
 
+/** Scripts of the workspace. Their text is constant: a name comes from the file name, values from the .json file beside the script. */
+const LEAVE_A_LETTER = "const p=require('path');require('fs').appendFileSync(p.join(__dirname,p.basename(__filename,'.cjs').replace('run-','ran-')),'x')";
+const PRINT_LATER = "const v=JSON.parse(require('fs').readFileSync(__filename.replace('.cjs','.json'),'utf8'));process.stdin.resume().on('end',()=>setTimeout(()=>console.log(JSON.stringify(v.output)),v.delay));";
+
 class Workspace {
   readonly root: string; readonly cwd: string; readonly home: string; readonly frames: string;
   constructor(base: string) {
@@ -36,14 +40,15 @@ class Workspace {
   }
   /** A command that leaves one letter in a file each time it runs. */
   command(name: string): string {
-    this.write(`run-${name}.cjs`, `require('fs').appendFileSync(${JSON.stringify(slash(join(this.cwd, `ran-${name}`)))},'x')`);
+    this.write(`run-${name}.cjs`, LEAVE_A_LETTER);
     return `node run-${name}.cjs`;
   }
   bash(name: string) { return { tool: 'Bash', input: { command: this.command(name), description: name } }; }
   ran(name: string): number { const file = join(this.cwd, `ran-${name}`); return existsSync(file) ? readFileSync(file, 'utf8').length : 0; }
   /** A hook that prints `output` after `delay` ms. */
   hook(name: string, delay: number, output: unknown) {
-    this.write(`${name}.cjs`, `process.stdin.resume().on('end',()=>setTimeout(()=>console.log(${JSON.stringify(JSON.stringify(output))}),${delay}));`);
+    this.write(`${name}.json`, { output, delay });
+    this.write(`${name}.cjs`, PRINT_LATER);
     return { type: 'command', command: `"${slash(process.execPath)}" "${slash(this.cwd)}/${name}.cjs"` };
   }
   settings(value: Row): void { this.write('.claude/settings.json', value); }

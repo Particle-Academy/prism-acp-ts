@@ -1,7 +1,7 @@
 // The baseline is immutable released code with the measured mixed-generation bug. Execute it, never fake its result.
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { cpSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -50,13 +50,28 @@ function measure(label,moduleUrl){
  const scheduledHashRefusals=batches[0].failures.filter(failure=>failure.schedule?.role===0&&failure.schedule.events.includes('prepared-failed')&&!failure.schedule.events.includes('prepared-ok')&&coldHashFailureKind(failure)).length;
  return{exit:result.status,...summary,varianceValid,scheduleValid,scheduledHashRefusals,hashRefusals:hashEvidence.length,hashEvidence};
 }
-let oldSource=run('git',['show',baseline+':src/process-tree.ts']);
-if(oldSource.status!==0){
- const fetched=run('git',['fetch','--no-tags','--depth=1','https://github.com/Particle-Academy/prism-acp-ts.git',baseline]);
- if(fetched.status!==0)throw Error('Cannot fetch immutable released baseline');
- oldSource=run('git',['show',baseline+':src/process-tree.ts']);
+// Every file of a historical copy comes from the one immutable commit, byte for byte. Nothing of today's src is mixed in.
+function releasedSource(commit,directory){
+ const list=()=>run('git',['ls-tree','-r','-z','--name-only',commit,'--','src']);
+ let listed=list();
+ if(listed.status!==0){
+  const fetched=run('git',['fetch','--no-tags','--depth=1','https://github.com/Particle-Academy/prism-acp-ts.git',commit]);
+  if(fetched.status!==0)throw Error('Cannot fetch immutable release '+commit);
+  listed=list();
+ }
+ const files=listed.status===0?listed.stdout.split('\0').filter(Boolean):[];
+ if(!files.includes('src/process-tree.ts'))throw Error('Immutable release source is missing: '+commit);
+ for(const file of files){
+  const blob=run('git',['cat-file','blob',commit+':'+file],{encoding:'buffer'});
+  if(blob.status!==0)throw Error('Immutable release file is missing: '+commit+':'+file);
+  const target=join(directory,file);mkdirSync(dirname(target),{recursive:true});writeFileSync(target,blob.stdout);
+ }
+ const publisher=readFileSync(join(directory,'src','process-tree.ts'));
+ if(!publisher.includes('function windowsSupervisor()'))throw Error('Immutable release has no compiling publisher: '+commit);
+ const tree=run('git',['rev-parse',commit+':src']);
+ if(tree.status!==0)throw Error('Immutable release tree is missing: '+commit);
+ return{sourceTree:tree.stdout.trim(),publisherSha256:hash(publisher)};
 }
-if(oldSource.status!==0||!oldSource.stdout.includes('function windowsSupervisor()'))throw Error('Immutable baseline source is missing');
 const temporaryParent=realpathSync(tmpdir());
 const owned=mkdtempSync(join(temporaryParent,'prism-cold-baseline-'));
 const project=join(owned,'baseline');
@@ -65,21 +80,12 @@ let before,after,baselineError,currentError;
 try{
  // Compile the immutable old publisher in its own package copy. The production
  // source is never swapped, stamped or instrumented, including during baseline.
- cpSync(join(root,'src'),join(project,'src'),{recursive:true});
- writeFileSync(join(project,'src','process-tree.ts'),oldSource.stdout);
+ const oldSource=releasedSource(baseline,project);
  writeFileSync(join(project,'package.json'),'{"type":"module"}\n');
  const baselineConfig=join(project,'tsconfig.json');
  writeFileSync(baselineConfig,JSON.stringify(coldBaselineConfig(project,root),null,2)+'\n');
  build(baselineConfig,'baseline-build');
- let repairedSource=run('git',['show',lastCompilerPublisher+':src/process-tree.ts']);
- if(repairedSource.status!==0){
-  const fetched=run('git',['fetch','--no-tags','--depth=1','https://github.com/Particle-Academy/prism-acp-ts.git',lastCompilerPublisher]);
-  if(fetched.status!==0)throw Error('Cannot fetch immutable released 0.40 publisher');
-  repairedSource=run('git',['show',lastCompilerPublisher+':src/process-tree.ts']);
- }
- if(repairedSource.status!==0||!repairedSource.stdout.includes('function windowsSupervisor()'))throw Error('Immutable released 0.40 publisher is missing');
- cpSync(join(root,'src'),join(repairedProject,'src'),{recursive:true});
- writeFileSync(join(repairedProject,'src','process-tree.ts'),repairedSource.stdout);
+ const repairedSource=releasedSource(lastCompilerPublisher,repairedProject);
  writeFileSync(join(repairedProject,'package.json'),'{"type":"module"}\n');
  const repairedConfig=join(repairedProject,'tsconfig.json');
  writeFileSync(repairedConfig,JSON.stringify(coldBaselineConfig(repairedProject,root),null,2)+'\n');
@@ -88,7 +94,7 @@ try{
  try{before=measure('baseline',pathToFileURL(join(project,'dist','process-tree.js')).href);}catch(error){baselineError=error.message;}
  try{after=measure('repaired-040',pathToFileURL(join(repairedProject,'dist','process-tree.js')).href);}catch(error){currentError=error.message;}
  const productionUnchanged=hash(readFileSync(source))===originalHash&&hash(readFileSync(supervisorSource))===originalSupervisorHash;
- writeFileSync(join(logs,'summary.json'),JSON.stringify({baselineRef:baseline,repairedRef:lastCompilerPublisher,repairedSourceSha256:hash(Buffer.from(repairedSource.stdout)),baselineSourceSha256:hash(Buffer.from(oldSource.stdout)),currentSourceSha256:originalHash,supervisorSourceSha256:originalSupervisorHash,restored:productionUnchanged,productionUnchanged,before,after,baselineError,currentError,historicalOnly:true,shippedSupervisorProof:false},null,2)+'\n');
+ writeFileSync(join(logs,'summary.json'),JSON.stringify({baselineRef:baseline,repairedRef:lastCompilerPublisher,repairedSourceSha256:repairedSource.publisherSha256,baselineSourceSha256:oldSource.publisherSha256,repairedSourceTree:repairedSource.sourceTree,baselineSourceTree:oldSource.sourceTree,currentSourceSha256:originalHash,supervisorSourceSha256:originalSupervisorHash,restored:productionUnchanged,productionUnchanged,before,after,baselineError,currentError,historicalOnly:true,shippedSupervisorProof:false},null,2)+'\n');
  if(!productionUnchanged)throw Error('Production publisher or supervisor source changed during the cold oracle');
  if(baselineError||!before||!before.varianceValid||!before.scheduleValid||before.scheduledHashRefusals!==1||before.exit!==1||before.failed<1||before.hashRefusals<1)throw Error('The old producer did not reproduce a proven hash refusal under valid compiler variance and the native publication schedule');
  if(currentError||!after||!after.varianceValid||!after.scheduleValid||after.exit!==0||after.failed!==0||after.approvalVerified!==160)throw Error('Current producer failed the cold-cache/approval oracle, publication schedule or compiler-variance precondition');

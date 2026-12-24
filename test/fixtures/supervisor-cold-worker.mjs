@@ -32,7 +32,8 @@ try{
  await provider.started;
  await new Promise(r=>setTimeout(r,200));
  const stop=await provider.stop({graceMs:0});
- if(!stop.treeVerified||!stop.treeEmpty||stop.treeSurvivors!==0)throw Error('inner provider tree was not verified empty');
+ // The measured releases, 0.31.0 and 0.40.0, report these names.
+ if(stop.verified!==true||stop.empty!==true||stop.survivors!==0)throw Error('inner provider tree was not verified empty');
  console.log(JSON.stringify({coldWorker:true,success:true,approval:{allowExit:allowed.status,denyExit:denied.status,hashVerified:true},compiledDigests,compilerAttempts,generationDigest:digest,stop,schedule:coordination?{role:Number(role),events:scheduleEvents}:null}));
 }catch(cause){console.log(JSON.stringify({coldWorker:true,success:false,name:cause?.name,message:cause?.message,
  code:cause?.code,observedSha256:cause?.observedSha256,recordedSha256:cause?.recordedSha256,compiledDigests,compilerAttempts,schedule:coordination?{role:Number(role),events:scheduleEvents}:null}));process.exitCode=1;}

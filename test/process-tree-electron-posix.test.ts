@@ -21,8 +21,8 @@ describe.runIf(process.platform !== 'win32')('the POSIX supervisor started by an
     Object.defineProperty(process,'execPath',{...execDescriptor,value:electron});
     Object.defineProperty(process.versions,'electron',{configurable:true,value:'fixture'});
     try {
-      const code=`const {spawnSync}=require('child_process');const child=spawnSync(${JSON.stringify(realNode)},['-p','JSON.stringify(process.env.ELECTRON_RUN_AS_NODE??null)'],{encoding:'utf8'});console.log(JSON.stringify({provider:process.env.ELECTRON_RUN_AS_NODE??null,grandchild:JSON.parse(child.stdout)}));`;
-      provider=launchProvider(realNode,['-e',code],{cwd:root,env});
+      const code=`const {spawnSync}=require('child_process');const child=spawnSync(process.argv[1],['-p','JSON.stringify(process.env.ELECTRON_RUN_AS_NODE??null)'],{encoding:'utf8'});console.log(JSON.stringify({provider:process.env.ELECTRON_RUN_AS_NODE??null,grandchild:JSON.parse(child.stdout)}));`;
+      provider=launchProvider(realNode,['-e',code,realNode],{cwd:root,env});
     } finally {
       Object.defineProperty(process,'execPath',execDescriptor);
       if(versionDescriptor)Object.defineProperty(process.versions,'electron',versionDescriptor);else delete process.versions.electron;

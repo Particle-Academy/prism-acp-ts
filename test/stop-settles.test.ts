@@ -22,9 +22,9 @@ const PROVIDER = {
 
 function host(provider: keyof typeof PROVIDER, body: string, options = ''): Promise<Ran> {
   const code = `
-    const { launchProvider } = await import(${JSON.stringify(builtModule('process-tree.js'))});
+    const { launchProvider } = await import(process.argv[1]);
     const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-    const provider = launchProvider(process.execPath, ['-e', ${JSON.stringify(PROVIDER[provider])}], { cwd: process.cwd(), env: process.env, ${options} });
+    const provider = launchProvider(process.execPath, ['-e', process.argv[2]], { cwd: process.cwd(), env: process.env, ${options} });
     const io = provider.io ?? provider.child;
     io.stdout.on('data', () => {}); io.stderr.on('data', () => {});
     ${provider === 'output unread' ? 'io.stdout.pause();' : ''}
@@ -40,7 +40,7 @@ function host(provider: keyof typeof PROVIDER, body: string, options = ''): Prom
     process.stdout.write(JSON.stringify(told) + '\\n');
   `;
   return new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, ['--input-type=module', '-e', code], { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+    const child = spawn(process.execPath, ['--input-type=module', '-e', code, builtModule('process-tree.js'), PROVIDER[provider]], { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
     let stdout = '', stderr = '', at = 0;
     const deadline = setTimeout(() => child.kill('SIGKILL'), 40_000);
     child.stdout.on('data', chunk => { if (at === 0) at = performance.now(); stdout += String(chunk); });

@@ -31,11 +31,14 @@ vi.mock('../src/process-tree.js', async () => ({
 /** A Claude stand-in that answers the control `initialize` with one model. */
 class ClaudeChild extends EventEmitter {
   readonly stdin = new PassThrough(); readonly stdout = new PassThrough(); readonly stderr = new PassThrough(); exitCode: number | null = null;
+  /** Every line the driver wrote to the CLI. */
+  readonly frames: Array<Record<string, unknown>> = [];
   constructor() {
     super();
     this.stdin.on('data', (chunk: Buffer) => {
       for (const line of chunk.toString().split('\n').filter(Boolean)) {
         const frame = JSON.parse(line);
+        this.frames.push(frame);
         if (frame.type === 'control_request') queueMicrotask(() => this.stdout.write(encodeLine({ type: 'control_response', response: { subtype: 'success', request_id: frame.request_id, response: { models: [{ value: 'fixture', displayName: 'Fixture' }] } } })));
       }
     });
@@ -44,7 +47,7 @@ class ClaudeChild extends EventEmitter {
   kill(): boolean { this.exitCode = 0; this.emit('close', 0, null); return true; }
 }
 
-interface Launch { argv: string[]; env: Record<string, string>; settings: Record<string, unknown> }
+interface Launch { argv: string[]; env: Record<string, string>; settings: Record<string, unknown>; frames: ReadonlyArray<Record<string, unknown>> }
 const launches: Launch[] = [];
 const drivers: ClaudeDriver[] = [];
 beforeEach(() => {
@@ -55,8 +58,9 @@ beforeEach(() => {
     const value = args[args.indexOf('--settings') + 1]!;
     // Inline JSON, or the path of the driver's private file: read it while it exists (it is removed at exit).
     const settings = JSON.parse(value.trimStart().startsWith('{') ? value : readFileSync(value, 'utf8')) as Record<string, unknown>;
-    launches.push({ argv: args, env: options.env, settings });
-    return new ClaudeChild() as unknown as ChildProcess;
+    const child = new ClaudeChild();
+    launches.push({ argv: args, env: options.env, settings, frames: child.frames });
+    return child as unknown as ChildProcess;
   }) as never);
 });
 afterEach(() => { for (const driver of drivers.splice(0)) driver.kill(); });
@@ -82,8 +86,8 @@ const PATHS: Array<[string, Partial<ClaudeDriverOptions>]> = [
   ['restricted (nativeTools none)', { nativeTools: 'none' }],
   ['supplied MCP servers', { mcpServers: [server()] }],
   ['selective MCP deny', { disabledMcpServers: ['tynn'] }],
-  ...(process.platform === 'win32' ? [] : [['approval hooks', { permissionPrompts: { tools: ['Bash'] } }] as [string, Partial<ClaudeDriverOptions>]]),
-  ...(process.platform === 'win32' ? [] : [['approval hooks and MCP deny', { permissionPrompts: { tools: ['Bash'] }, disabledMcpServers: ['tynn'] }] as [string, Partial<ClaudeDriverOptions>]]),
+  ['approval hooks', { permissionPrompts: { tools: ['Bash'] } }],
+  ['approval hooks and MCP deny', { permissionPrompts: { tools: ['Bash'] }, disabledMcpServers: ['tynn'] }],
 ];
 
 describe('Claude: disableRemoteControl on every launch path', () => {
@@ -98,11 +102,16 @@ describe('Claude: disableRemoteControl on every launch path', () => {
     expect(settings).toEqual({ deniedMcpServers: [{ serverName: 'tynn' }], disableRemoteControl: true });
   });
 
-  it.runIf(process.platform !== 'win32')('keeps the approval hook beside it', () => {
-    const { settings } = launch({ permissionPrompts: { tools: ['Bash'] }, disabledMcpServers: ['tynn'] });
+  it('keeps the approval hook beside it: the hook goes out in the control initialize request', async () => {
+    const { settings, frames } = launch({ permissionPrompts: { tools: ['Bash'] }, disabledMcpServers: ['tynn'] });
     expect(settings.disableRemoteControl).toBe(true);
-    expect((settings.hooks as { PreToolUse: unknown[] }).PreToolUse).toHaveLength(1);
     expect(settings.deniedMcpServers).toEqual([{ serverName: 'tynn' }]);
+    await vi.waitFor(() => expect(frames.length).toBeGreaterThan(0));
+    // The first line of all, so the CLI has the hook before it can get a prompt.
+    expect(frames[0]).toMatchObject({ type: 'control_request', request: { subtype: 'initialize' } });
+    expect((frames[0]!.request as { hooks?: unknown }).hooks).toEqual({
+      PreToolUse: [{ matcher: 'Bash', hookCallbackIds: [expect.any(String)], timeout: expect.any(Number), onFailure: 'block' }],
+    });
   });
 
   it('claudeArgs alone carries it inline when no settings file is given, across option combinations', () => {
