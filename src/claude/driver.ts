@@ -649,6 +649,23 @@ function privateMcpDirectory(transport?: ProcessTreeOptions): string {
   }
 }
 
+/** One request to cancel: its targets, those of them that waited behind the running turn, and its deadline. */
+interface Interrupt {
+  readonly id: string;
+  readonly targets: ReadonlySet<string>;
+  readonly waiting: ReadonlySet<string>;
+  received: boolean;
+  readonly timer: ReturnType<typeof setTimeout>;
+}
+
+/** The two lists of a receipt, or null when it is an error or cannot be read. */
+function receiptLists(response: Record<string, unknown>): { cancelled: Set<string>; queued: Set<string> } | null {
+  const body = response.response;
+  const ids = (value: unknown): value is string[] => Array.isArray(value) && value.every(id => typeof id === 'string') && new Set(value).size === value.length;
+  if (response.subtype !== 'success' || !isObject(body) || !ids(body.cancelled) || !ids(body.still_queued)) return null;
+  return { cancelled: new Set(body.cancelled), queued: new Set(body.still_queued) };
+}
+
 /**
  * Turn framed output into ACP updates, separating what mapped from what failed
  * to frame.
@@ -706,9 +723,9 @@ export class ClaudeDriver {
    */
   #unsolicitedLive = false;
   #spawnFailed = false;
-  #interrupt: { id: string; targets: Set<string>; received: boolean; timer: ReturnType<typeof setTimeout> } | null = null;
-  /** Interrupts that a later one has replaced, with their targets. Kept until the receipt comes. */
-  readonly #lateReceipts = new Map<string, Set<string>>();
+  #interrupt: Interrupt | null = null;
+  /** Interrupts that a later one has replaced. Each is kept until a receipt comes that can be read. */
+  readonly #lateReceipts = new Map<string, Interrupt>();
   #controlSequence = 0;
   /** This driver's own control requests awaiting the CLI's control_response, by request_id. */
   readonly #controlWaiters = new Map<string, { resolve: (response: Record<string, unknown>) => void; reject: (cause: Error) => void }>();
@@ -1239,7 +1256,7 @@ export class ClaudeDriver {
       if ([...this.#writtenTurns].every(id => last.targets.has(id))) return Promise.resolve();
       // The new interrupt is for every turn that is open, so the receipt of the last one is not awaited any more,
       // deliberately: if it never comes, the new one still has a receipt and a deadline of its own. See #lateReceipt.
-      if (!last.received) this.#lateReceipts.set(last.id, last.targets);
+      if (!last.received) this.#lateReceipts.set(last.id, last);
       this.#clearInterrupt();
     }
     this.#controlSequence += 1;
@@ -1247,7 +1264,8 @@ export class ClaudeDriver {
     const targets = new Set(this.#writtenTurns);
     const timer = setTimeout(() => { if (this.#interrupt?.id === id) { this.#cancelMismatch(); this.#flushOutcomes(); } }, 30_000);
     timer.unref();
-    this.#interrupt = { id, targets, received: false, timer };
+    // The first one runs, unless the CLI is in a turn of its own. The others wait.
+    this.#interrupt = { id, targets, waiting: new Set([...targets].slice(this.#unsolicitedLive ? 0 : 1)), received: false, timer };
     const request = encodeLine({
       type: 'control_request',
       request_id: id,
@@ -1315,11 +1333,9 @@ export class ClaudeDriver {
   #interruptReceipt(response: Record<string, unknown>): void {
     const interrupt = this.#interrupt;
     if (interrupt === null || interrupt.received) return;
-    const body = response.response;
-    const ids = (value: unknown): value is string[] => Array.isArray(value) && value.every(id => typeof id === 'string') && new Set(value).size === value.length;
-    if (response.subtype !== 'success' || !isObject(body) || !ids(body.cancelled) || !ids(body.still_queued)) { this.#cancelMismatch(); return; }
-    const cancelled = new Set(body.cancelled);
-    const queued = new Set(body.still_queued);
+    const lists = receiptLists(response);
+    if (lists === null) { this.#cancelMismatch(); return; }
+    const { cancelled, queued } = lists;
     const all = [...cancelled, ...queued];
     // The one active prompt gets a result. Every other pre-interrupt prompt must be named by the receipt.
     const remaining = [...interrupt.targets].filter(id => this.#writtenTurns.has(id) && !cancelled.has(id) && !queued.has(id));
@@ -1329,7 +1345,11 @@ export class ClaudeDriver {
     // folded into it (G-266; measured on 2.1.325, the receipt names neither). The interrupted turn's result must then
     // list them all, or the result handler fails closed.
     const unaccounted = remaining.length > 1 && remaining.some(id => !this.#turns.get(id)!.started);
-    if (all.some(id => !this.#writtenTurns.has(id)) || [...cancelled].some(id => queued.has(id)) || queuedBeforeCancel || unaccounted || unaccountedLifecycle || this.#turnsInFlight !== [...this.#turns.values()].filter(turn => turn.outcome === null).length) { this.#cancelMismatch(); return; }
+    // The CLI answers in order: an earlier receipt that is still missing is lost. It alone would have named a prompt that
+    // its interrupt dropped, so an unnamed one that waited then counts as running only when the CLI said it started.
+    // Receipts in another order were never seen; that they can end here as uncertain is on purpose.
+    const maybeDropped = remaining.some(id => !this.#turns.get(id)!.started && [...this.#lateReceipts.values()].some(late => late.waiting.has(id)));
+    if (maybeDropped || all.some(id => !this.#writtenTurns.has(id)) || [...cancelled].some(id => queued.has(id)) || queuedBeforeCancel || unaccounted || unaccountedLifecycle || this.#turnsInFlight !== [...this.#turns.values()].filter(turn => turn.outcome === null).length) { this.#cancelMismatch(); return; }
     interrupt.received = true;
     clearTimeout(interrupt.timer);
     for (const id of cancelled) {
@@ -1340,15 +1360,18 @@ export class ClaudeDriver {
   }
 
   /**
-   * The receipt of an interrupt that a later one has replaced. Nothing is awaited from it, but it is the only one that
-   * names the prompts it dropped. An open prompt that was written after it, or that it calls still queued, may have been
-   * dropped as well, and then no result would ever come for it: that state is uncertain.
+   * The receipt of an interrupt that a later one has replaced; normally it comes before that of the later one. Nothing is
+   * awaited from it, but it is the only one that names the prompts it dropped. That a prompt was written after it changes
+   * nothing. Only when it NAMES such a prompt, or calls any open one still queued, is the state uncertain: that prompt may
+   * have been dropped, and then no result would ever come for it. A receipt that cannot be read
+   * counts as one that never came: see #interruptReceipt.
    */
-  #lateReceipt(response: Record<string, unknown>, targets: ReadonlySet<string>): void {
-    const body = isObject(response.response) ? response.response : {};
-    const open = (ids: unknown) => (Array.isArray(ids) ? ids as unknown[] : []).filter((id): id is string => typeof id === 'string' && this.#writtenTurns.has(id));
-    const dropped = open(body.cancelled);
-    if (open(body.still_queued).length > 0 || dropped.some(id => !targets.has(id))) { this.#cancelMismatch(); return; }
+  #lateReceipt(response: Record<string, unknown>, interrupt: Interrupt): void {
+    const lists = receiptLists(response);
+    if (lists === null) return;
+    this.#lateReceipts.delete(interrupt.id);
+    const dropped = [...lists.cancelled].filter(id => this.#writtenTurns.has(id));
+    if ([...lists.queued].some(id => this.#writtenTurns.has(id)) || dropped.some(id => !interrupt.targets.has(id))) { this.#cancelMismatch(); return; }
     for (const id of dropped) this.#settleTurn(id, { stopReason: 'cancelled', isError: false, raw: 'dropped by cancel' });
   }
 
@@ -1615,11 +1638,7 @@ export class ClaudeDriver {
         const response = isObject(frame.value.response) ? frame.value.response : undefined;
         const id = typeof response?.request_id === 'string' ? response.request_id : undefined;
         if (response !== undefined && id === this.#interrupt?.id) this.#interruptReceipt(response);
-        else if (response !== undefined && id !== undefined && this.#lateReceipts.has(id)) {
-          const targets = this.#lateReceipts.get(id)!;
-          this.#lateReceipts.delete(id);
-          this.#lateReceipt(response, targets);
-        }
+        else if (response !== undefined && id !== undefined && this.#lateReceipts.has(id)) this.#lateReceipt(response, this.#lateReceipts.get(id)!);
         if (id === undefined) this.#events.onProtocolError?.('Claude sent a control response without a usable id; it was ignored', { recoverable: true });
         const waiter = id === undefined ? undefined : this.#controlWaiters.get(id);
         if (waiter !== undefined && id !== undefined && response !== undefined) {
