@@ -2161,9 +2161,13 @@ until the session is closed (see [below](#ending-a-session-ends-its-process-tree
     - If the result only lists your prompt in `user_message_uuids`, the prompt
       ends with `foldedInto: <unsolicitedTurnId>`, under the same rules as any
       fold. Later turn ends are not held behind it.
-    - If you cancelled and that turn's result does not name your prompt, the
+    - If your cancel stopped that turn, or it ended after Claude Code had
+      answered the cancel, and its result does not name your prompt, the
       driver waits 30 seconds for the prompt's own result. Without one it
       fails closed, as for any cancel accounting mismatch.
+    - Known limit: if a turn takes your prompt in and its result does not name
+      it, the prompt stays open until the session is stopped; no known Claude
+      Code version does this.
     - Known limit: after `endInput()`, Claude Code can hold results back while
       background work runs. A failed prompt can then carry the `failure` of a
       background turn.
