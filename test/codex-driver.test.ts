@@ -2,7 +2,9 @@ import { PassThrough } from 'node:stream';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { CODEX_DRIVER_CAPABILITIES, CodexDriver, type CodexDriverOptions, type CodexTransportFactory } from '../src/codex/driver.js';
 import type { CodexTransport, CodexTransportHandlers, CodexTransportOptions } from '../src/codex/transport.js';
+import { AcpAgent } from '../src/acp/agent.js';
 import { serve } from '../src/acp/stdio.js';
+import { JsonRpcPeer } from '../src/jsonrpc.js';
 import {
   META_CLI_SESSION_ID,
   META_DRIVER_CAPABILITIES,
@@ -647,6 +649,16 @@ describe('Codex current app-server compatibility', () => {
       }
     });
 
+    it('a completion without a start ends nothing: no update, only recorded', async () => {
+      const state = setup();
+      state.driver.start();
+      await state.driver.ready;
+      state.transport.frame(item('item/completed'));
+      expect(state.updates.filter((update) => update.sessionUpdate === 'compaction_update')).toEqual([]);
+      expect(state.updates.some((update) => ((update._meta as Record<string, any> | undefined)?.[META_UNMAPPED_FRAME])?.reason === 'completed Codex compaction had no start')).toBe(true);
+      state.driver.kill();
+    });
+
     it('two in one turn: each has its own id, and only the open one is closed', async () => {
       const s = await compacting();
       for (const frame of [item('item/completed'), item('item/completed'), item('item/started', 'second'), completed('interrupted')]) s.transport.frame(frame);
@@ -654,15 +666,56 @@ describe('Codex current app-server compatibility', () => {
       s.driver.kill();
     });
 
-    it('a host that throws on the closing update still gets onExit', async () => {
-      const onExit = vi.fn();
-      const state = setup({}, { onExit });
+    it.each(['exit', 'kill', 'stop', 'turn'])('a host that throws on the closing update, by %s: it is reported, and what follows still comes', async (end) => {
+      const told: unknown[] = [];
+      const state = setup({}, { onExit: () => { told.push('exit'); }, onProtocolError: (reason) => { told.push(reason); } });
       state.driver.start();
       await state.driver.ready;
-      state.transport.frame(item('item/started'));
-      state.updates.push = () => { throw new Error('host'); };
-      expect(() => { state.driver.kill(); }).toThrow('host');
-      expect(onExit).toHaveBeenCalledTimes(1);
+      state.driver.prompt('go');
+      await settle();
+      // Two of them: the second one gets its end as well.
+      for (const id of ['one', 'two']) state.transport.frame(item('item/started', id));
+      let closing = 0;
+      const push = state.updates.push.bind(state.updates);
+      state.updates.push = (update) => { if (update.status === 'failed') { closing += 1; throw new Error('host'); } return push(update); };
+      if (end === 'exit') state.transport.exit(); else if (end === 'kill') state.driver.kill(); else if (end === 'stop') await state.driver.stop(); else state.transport.frame(completed('failed'));
+      expect(closing).toBe(2);
+      expect(told).toEqual([...Array<string>(2).fill('the host threw on the end of a compaction'), ...(end === 'turn' ? [] : ['exit'])]);
+      if (end === 'turn') expect(state.turnEnds).toHaveLength(1);
+      if (end === 'kill' || end === 'stop') expect(state.transport.closes).toBe(1);
+      state.driver.kill();
+    });
+
+    it('two served sessions and a client that is gone before the agent is closed: both agents are ended', async () => {
+      const transports: FakeTransport[] = [], exits: number[] = [], sent: Record<string, any>[] = [];
+      const peer = new JsonRpcPeer({ send: (message) => { sent.push(message as Record<string, any>); } });
+      const agent = new AcpAgent(peer, { driverFactory: (_options, events) => new CodexDriver({ cwd: process.cwd(), parentEnv: {} }, { ...events, onExit: (code, signal) => { exits.push(1); events.onExit?.(code, signal); } },
+        (_transport, handlers) => { const one = new FakeTransport(handlers); transports.push(one); return one; }) });
+      await peer.receive({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: 1, clientCapabilities: { session: { compaction: {} } } } });
+      for (const id of [2, 3]) await peer.receive({ jsonrpc: '2.0', id, method: 'session/new', params: { cwd: process.cwd(), mcpServers: [] } });
+      await settle();
+      for (const transport of transports) transport.frame(item('item/started'));
+      expect(sent.filter((message) => message.params?.update?.status === 'in_progress')).toHaveLength(2);
+      peer.fail(new Error('client disconnected'));
+      expect(() => { agent.closeAll(); }).not.toThrow();
+      expect(transports.map((transport) => transport.closes)).toEqual([1, 1]);
+      expect(exits).toHaveLength(2);
+    });
+
+    it('an interrupt counts for its own turn only', async () => {
+      const s = await compacting();
+      // Never answered: the turn ends, and the next one starts, with the interrupt still open.
+      const send = s.transport.send.bind(s.transport);
+      s.transport.send = (frame) => { if ((frame as { method?: string }).method !== 'turn/interrupt') send(frame); };
+      const cancel = s.driver.cancel().catch(() => {});
+      s.transport.frame(completed('interrupted'));
+      s.driver.prompt('go');
+      s.transport.frame({ method: 'turn/started', params: { threadId: 'thread-captured', turn: { id: 'turn-other' } } });
+      s.transport.frame(item('item/started', 'next'));
+      await settle();
+      s.driver.kill();
+      await cancel;
+      expect(s.seen).toEqual([compaction('in_progress'), compaction('cancelled'), 'turn cancelled', compaction('in_progress', 'next'), compaction('failed', 'next'), 'exit']);
     });
 
     it.each(['contextCompacted', 'thread/compaction/started'])('%s is not a message of Codex: no compaction_update, only recorded', async (method) => {

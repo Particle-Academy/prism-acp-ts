@@ -229,8 +229,8 @@ export class ClaudeToAcp {
    * this too, when the session ends or fails: no further frame can end it then. One the CLI said had worked is
    * `completed` all the same: that is its own word, only the boundary is missing.
    */
-  endCompaction(cut: 'failed' | 'cancelled' = 'failed'): AcpUpdate[] {
-    return this.#closeCompaction(this.#compacting?.reported === true ? 'completed' : this.#compacting?.interrupted === true ? 'cancelled' : cut);
+  endCompaction(): AcpUpdate[] {
+    return this.#closeCompaction(this.#compacting?.reported === true ? 'completed' : this.#compacting?.interrupted === true ? 'cancelled' : 'failed');
   }
 
   #closeCompaction(status: 'completed' | 'failed' | 'cancelled', meta?: Record<string, unknown>): AcpUpdate[] {
@@ -244,12 +244,13 @@ export class ClaudeToAcp {
    * `system/status`, as far as it is about a compaction. RECORDED with 2.1.301 (test/fixtures/claude-compact-turn.json)
    * and with 2.1.358 on Linux, by /compact and automatic: `compacting`, then `null` with `compact_result: 'success'`, then
    * `compact_boundary`; a failure, and an interrupt too, is `null` with `compact_result: 'failed'` and a `compact_error`.
-   * READ in the code of 2.1.310, not recorded: `compacting` comes again every 30 seconds; one that was skipped or blocked
-   * by a hook is a bare `null`; and a changed permission mode is `null` with `permissionMode`, which says nothing about a
-   * compaction. That code sends no status for a subagent's own compaction; a frame that names a parent call is left alone
-   * all the same, and so is a replayed one. Every other status stays recorded as unmapped, and so does the frame of a
-   * failure. Its `compact_error` can hold anything the API answered, so only a short code is passed on, and none of it as
-   * the update's `error`.
+   * `compacting` comes again every 30 seconds while it runs, with nothing that marks a repeat: recorded for a /compact of
+   * 81 seconds with 2.1.358, not for an automatic one of more than 30 seconds.
+   * READ in the code of 2.1.310, not recorded: one that was skipped or blocked by a hook is a bare `null`; and a changed
+   * permission mode is `null` with `permissionMode`, which says nothing about a compaction. That code sends no status for a
+   * subagent's own compaction; a frame that names a parent call is left alone all the same, and so is a replayed one.
+   * Every other status stays recorded as unmapped, and so does the frame of a failure. Its `compact_error` can hold
+   * anything the API answered, so only a short code is passed on, and none of it as the update's `error`.
    */
   #status(input: Record<string, unknown>): AcpUpdate[] {
     if (isOfAnotherThread(input) || input.isReplay === true) return this.#unknown(input);
@@ -566,7 +567,7 @@ export class ClaudeToAcp {
           : 'Compacted the context.';
         return [
           // Only this frame says what started the compaction, so only the end can name it.
-          ...(isOfAnotherThread(input) || input.isReplay === true ? [] : this.#closeCompaction('completed', compaction.trigger ? { [META_COMPACTION_TRIGGER]: compaction.trigger } : undefined)),
+          ...(isOfAnotherThread(input) || input.isReplay === true ? [] : this.#closeCompaction('completed', compaction.trigger === 'auto' || compaction.trigger === 'manual' ? { [META_COMPACTION_TRIGGER]: compaction.trigger } : undefined)),
           withMeta({ sessionUpdate: 'notice', notice: { level: 'info', message } }, { [META_COMPACTION]: compaction }),
         ];
       }

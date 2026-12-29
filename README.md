@@ -1902,17 +1902,20 @@ uses a driver directly always gets them.
 
 - Each start gets exactly one end, before `onTurnEnd` and `onExit`.
   `cancelled` means that you called `cancel()` for its turn and that it did not
-  succeed after that. `failed` stands for every other end without success, also
+  succeed after that; for Codex, also that Codex did not refuse the interrupt.
+  A `cancel()` with no prompt open interrupts nothing. `failed` stands for every other end without success, also
   when the agent itself speaks of an abort: an error, the end of the turn or of
   the session, or a compaction that Claude Code skipped after all.
 - For Claude, `_meta["particle.academy/compaction_reason"]`
   (`META_COMPACTION_REASON`) on a `failed` or `cancelled` update is Claude
   Code's own code for the reason, such as `too_few_groups`. No reason there
-  means that Claude Code gave no code. Its error text is not passed on, because
-  it can hold anything the API answered.
+  means that Claude Code gave no code. Its error text is not in the update,
+  because it can hold anything the API answered. After a failed `/compact`,
+  Claude Code also gives that text as an ordinary message, and that is passed on
+  as every message is.
 - For Claude, `_meta["particle.academy/compaction_trigger"]`
   (`META_COMPACTION_TRIGGER`) on the `completed` update is `auto` or `manual`.
-  It is absent when Claude Code does not name it, and never on the start,
+  It is absent when Claude Code names neither, and never on the start,
   because Claude Code does not say it at that point.
 - For Claude, the `notice` with `META_COMPACTION` is unchanged. It means that a
   compaction has finished, holds the token counts, and follows the `completed`
@@ -1921,6 +1924,10 @@ uses a driver directly always gets them.
 - The summary is not sent: there is no `compaction_summary_chunk` and no
   `summary`.
 - A subagent's own compaction is not reported.
+- If you map Claude's frames yourself, with `ClaudeToAcp` or
+  `updatesFromFrames`, you get these updates too. Call `endCompaction()` on your
+  `ClaudeToAcp` when the session ends, and send what it returns: it ends a
+  compaction that is still open.
 
 The orders for Claude were recorded with Claude Code 2.1.301 and, on Linux,
 2.1.358: a successful, a failed and an interrupted compaction, by `/compact`

@@ -51,6 +51,8 @@ interface Setup {
   /** Runs inside each update. */
   update?: () => void;
   /** Collects what the host is told, in order. */
+  /** The process ends after the call that stops it, as a real one does. */
+  closesLater?: boolean;
   order?: string[];
   version?: string;
 }
@@ -90,7 +92,7 @@ async function session(setup: Setup = {}) {
     }
   };
   const child = new Child();
-  const stop = vi.fn(async () => { child.close(); return { graceful: false, treeVerified: true, treeEmpty: true, treeSurvivors: 0, mayHaveUntrackedSurvivors: true, untrackedClasses: [] }; });
+  const stop = vi.fn(async () => { if (setup.closesLater) await null; child.close(); return { graceful: false, treeVerified: true, treeEmpty: true, treeSurvivors: 0, mayHaveUntrackedSurvivors: true, untrackedClasses: [] }; });
   vi.mocked(launchProvider).mockReturnValue({ child, started: Promise.resolve({ providerPid: 1, supervisorPid: 2, containment: { kind: 'process-group' } }), stop, kill: () => child.close() } as never);
   const asks: Array<{ request: PermissionRequest; answer: (outcome: PermissionOutcome) => void }> = [];
   const details: unknown[] = [];
@@ -2249,5 +2251,24 @@ describe('the marker for a call that was denied for its length', () => {
     s.cli.say(failed('t1', words)); s.cli.say(failed('t2', words));
     await flush();
     expect(s.updates.filter(u => u._meta?.[KEY] !== undefined).map(u => [u.sessionUpdate, u.toolCallId, u._meta[KEY]])).toEqual([['tool_call_update', 't1', value]]);
+  });
+});
+
+describe('a session refused in the middle of a chunk', () => {
+  const status = (value: string | null, more: Row = {}) => ({ type: 'system', subtype: 'status', status: value, ...more });
+  const badInit = { type: 'system', subtype: 'init', claude_code_version: 'not a version', session_id: 's' };
+  it.each<[string, Row[][], string[]]>([
+    ['the start came just before it', [[status('compacting'), badInit]], ['in_progress', 'failed']],
+    ['the start came earlier and the success just before it', [[status('compacting')], [status(null, { compact_result: 'success' }), badInit]], ['in_progress', 'completed']],
+  ])('what came before it is reported first: %s', async (_name, chunks, statuses) => {
+    const order: string[] = [];
+    let updates: Row[] = [];
+    const s = await session({ order, closesLater: true, update: () => { const last = updates.at(-1); if (last?.sessionUpdate === 'compaction_update') order.push(last.status); } });
+    updates = s.updates;
+    s.driver.prompt('go'); await flush();
+    order.length = 0;
+    for (const chunk of chunks) { s.child.stdout.write(chunk.map(frame => encodeLine(frame)).join('')); await flush(); }
+    expect(order.filter(one => one !== 'problem')).toEqual([...statuses, 'turn undefined', 'exit']);
+    expect(s.outcomes.map(one => one.stopReason)).toEqual(['refusal']);
   });
 });

@@ -356,7 +356,7 @@ export const META_COMPACTION = metaKey('compaction');
 
 /**
  * On the `compaction_update` that ends a compaction of Claude as `completed`: what started it, as the CLI names it
- * (`manual` for /compact, `auto` when the window filled). ACP has no field for it. Absent when the CLI did not say.
+ * (`manual` for /compact, `auto` when the window filled). ACP has no field for it. Absent when the CLI said neither.
  */
 export const META_COMPACTION_TRIGGER = metaKey('compaction_trigger');
 

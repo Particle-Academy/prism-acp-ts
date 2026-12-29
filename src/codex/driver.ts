@@ -1527,6 +1527,8 @@ export class CodexDriver implements AgentDriver {
         const known = this.#compactions.get(id);
         // Started already, or ended already: completed, or cut off and closed below. One start and one end for each id.
         if (known === 'ended' || (known === 'open' && !completed)) return;
+        // Codex starts every item it completes. Without the start there is nothing to end, and none is made up.
+        if (known === undefined && completed) { diagnostic('completed Codex compaction had no start', item); return; }
         this.#compactions.set(id, completed ? 'ended' : 'open');
       }
       emit({ sessionUpdate: 'compaction_update', compactionId: id, ...(replay ? { itemId: id } : {}), status: finished ? 'completed' : 'in_progress' });
@@ -1947,13 +1949,17 @@ export class CodexDriver implements AgentDriver {
     return (this.#cancellingTurn !== null && this.#standingInterrupts.size > 0) || this.#pendingCancel !== null;
   }
 
-  /** Close each compaction that was cut off: its turn or the session ended before Codex completed the item. */
+  /**
+   * Close each compaction that was cut off: its turn or the session ended before Codex completed the item. A host that
+   * throws on this keeps back neither the turn's end nor the exit, and kill() and stop() go on.
+   */
   #endCompactions(status: 'failed' | 'cancelled'): void {
     for (const [compactionId, state] of this.#compactions) {
       if (state !== 'open') continue;
       this.#compactions.set(compactionId, 'ended');
       // Not through #emit: the driver is closed already when the session ends.
-      this.#events.onUpdate?.({ sessionUpdate: 'compaction_update', compactionId, status });
+      try { this.#events.onUpdate?.({ sessionUpdate: 'compaction_update', compactionId, status }); }
+      catch { try { this.#events.onProtocolError?.('the host threw on the end of a compaction', { recoverable: true }); } catch { /* Nothing left to report it to. */ } }
     }
   }
 
@@ -2023,8 +2029,8 @@ export class CodexDriver implements AgentDriver {
     for (const pending of [...this.#pendingApprovals.values()]) pending.cancel();
     if (closeTransport) this.#transport?.close(signal);
     this.#peer?.fail(new Error('Codex driver stopped'));
-    try { this.#endCompactions(cut); }
-    finally { this.#events.onExit?.(null, signal); }
+    this.#endCompactions(cut);
+    this.#events.onExit?.(null, signal);
   }
 
   #onExit(code: number | null, signal: NodeJS.Signals | null): void {
@@ -2038,8 +2044,8 @@ export class CodexDriver implements AgentDriver {
     this.#clearCommandOutputs();
     for (const pending of [...this.#pendingApprovals.values()]) pending.cancel();
     this.#peer?.fail(new Error('Codex app-server exited'));
-    try { this.#endCompactions(cut); }
-    finally { this.#events.onExit?.(code, signal); }
+    this.#endCompactions(cut);
+    this.#events.onExit?.(code, signal);
   }
 
   #requirePeer(): JsonRpcPeer {

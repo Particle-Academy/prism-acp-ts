@@ -706,6 +706,8 @@ export class ClaudeDriver {
   readonly #events: ClaudeDriverEvents;
   readonly #framer = new NdjsonFramer();
   readonly #mapper: ClaudeToAcp;
+  /** The frames of the chunk being read that are to be mapped. */
+  readonly #accepted: ReturnType<NdjsonFramer['push']> = [];
   /** The status frames that came while an interrupt of ours stood. Noted as they come: they are mapped after the batch. */
   readonly #interruptedStatus = new WeakSet<object>();
   #child: ChildProcess | null = null;
@@ -1330,19 +1332,29 @@ export class ClaudeDriver {
     if (this.#interrupt?.received && ![...this.#interrupt.targets].some(target => this.#writtenTurns.has(target))) this.#clearInterrupt();
   }
 
-  /** No frame can end an open compaction any more: the session ended, or its frames are not read further. */
+  /**
+   * No frame can end an open compaction any more: the session ended, or its frames are not read further. A host that
+   * throws on this update keeps back neither the end of a turn nor the exit, and it does not throw into the process events.
+   */
   #endCompaction(): void {
-    for (const update of this.#mapper.endCompaction(this.#cancelFailure ? 'cancelled' : 'failed')) this.#events.onUpdate?.(update);
+    try { for (const update of this.#mapper.endCompaction()) this.#events.onUpdate?.(update); }
+    catch { try { this.#events.onProtocolError?.('the host threw on the end of a compaction', { recoverable: true }); } catch { /* Nothing left to report it to. */ } }
   }
 
   #flushOutcomes(): void {
     if (this.#flushingOutcomes) return;
     this.#flushingOutcomes = true;
     try {
-      if (this.#cancelFailure || this.#approvalFailure !== null) this.#endCompaction();
-      while (this.#pendingOutcomes.length > 0) {
-        const outcome = this.#pendingOutcomes.shift()!;
-        this.#events.onTurnEnd?.(outcome);
+      try {
+        // A refusal can come in the middle of a chunk. What came before it is reported first, so that a compaction ends by
+        // its own frames, and before its turn.
+        if (this.#approvalFailure !== null) this.#deliver();
+      } finally {
+        if (this.#cancelFailure || this.#approvalFailure !== null) this.#endCompaction();
+        while (this.#pendingOutcomes.length > 0) {
+          const outcome = this.#pendingOutcomes.shift()!;
+          this.#events.onTurnEnd?.(outcome);
+        }
       }
     }
     finally { this.#flushingOutcomes = false; }
@@ -1601,7 +1613,7 @@ export class ClaudeDriver {
   }
 
   #emit(frames: ReturnType<NdjsonFramer['push']>): void {
-    const acceptedFrames: typeof frames = [];
+    const acceptedFrames = this.#accepted;
     // Raw frames are inspected for turn boundaries and the CLI's session id
     // BEFORE mapping, because neither survives translation: the `result` frame
     // becomes a usage_update and the `init` frame maps to nothing at all.
@@ -1751,17 +1763,24 @@ export class ClaudeDriver {
       }
     }
 
-    if (this.#options.nativeTools === 'none' && this.#approvalFailure !== null) return;
-    const { updates, problems } = updatesFromFrames(acceptedFrames, this.#mapper);
-    // A frame that could not be read is ONE lost frame; the stream after it is mapped as normal.
-    for (const problem of problems) this.#events.onProtocolError?.(problem, { recoverable: true });
-    for (const update of updates) this.#events.onUpdate?.(this.#approvals === null ? update : this.#markTooLong(update));
+    if (this.#options.nativeTools === 'none' && this.#approvalFailure !== null) { this.#accepted.length = 0; return; }
+    this.#deliver();
 
     // Fired AFTER the updates, so a caller resolving a turn on this signal has
     // already received everything the turn produced -- including the
     // usage_update that the same `result` frame generates. Firing first would
     // resolve session/prompt before its own usage arrived.
     this.#flushOutcomes();
+  }
+
+  /** Map the frames accepted so far, and tell the host. A restricted session that was refused reports nothing more. */
+  #deliver(): void {
+    const accepted = this.#accepted.splice(0);
+    if (this.#options.nativeTools === 'none' && this.#approvalFailure !== null) return;
+    const { updates, problems } = updatesFromFrames(accepted, this.#mapper);
+    // A frame that could not be read is ONE lost frame; the stream after it is mapped as normal.
+    for (const problem of problems) this.#events.onProtocolError?.(problem, { recoverable: true });
+    for (const update of updates) this.#events.onUpdate?.(this.#approvals === null ? update : this.#markTooLong(update));
   }
 
   #markTooLong(update: AcpUpdate): AcpUpdate {

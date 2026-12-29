@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import { PassThrough } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
+import { serve } from '../src/acp/stdio.js';
 import { ClaudeDriver } from '../src/claude/driver.js';
 import { ClaudeToAcp } from '../src/claude/to-acp.js';
 import { META_COMPACTION, META_COMPACTION_REASON, META_COMPACTION_TRIGGER } from '../src/meta.js';
@@ -87,13 +88,17 @@ describe('a compaction of Claude, frame by frame', () => {
     expect(mapped(boundary('manual'), COMPACTING, boundary()).updates).toEqual([notice('manual'), start(), done('auto'), notice('auto')]);
   });
 
-  it('a boundary that names no trigger: none is made up', () => {
-    const { updates } = mapped(COMPACTING, { type: 'system', subtype: 'compact_boundary' });
-    expect(updates[1]).toEqual(update(1, 'completed'));
+  it('a boundary that names no trigger, or one we do not know: none is made up, and the notice keeps its own', () => {
+    const { updates } = mapped(COMPACTING, { type: 'system', subtype: 'compact_boundary' }, COMPACTING, boundary('some other text'));
+    expect(updates.filter(one => one.sessionUpdate === 'compaction_update')).toEqual([start(), update(1, 'completed'), start(2), update(2, 'completed')]);
+    expect(updates.at(-1)).toEqual(notice('some other text'));
   });
 
-  it('the status again and again while it runs: one start', () => {
-    expect(mapped(COMPACTING, COMPACTING, status('requesting'), COMPACTING, WORKED, boundary()).updates).toEqual([start(), done('auto'), notice('auto')]);
+  it('the status again and again while it runs, in the order recorded for a long /compact with 2.1.358: one start', () => {
+    // At 9.471, 39.477 and 69.477 seconds, then the end at 90.833. Only the time and the uuid differ.
+    const at = (written_at: string) => status('compacting', { uuid: written_at, written_at });
+    expect(mapped(at('9.471'), at('39.477'), at('69.477'), WORKED, boundary('manual')).updates).toEqual([start(), done('manual'), notice('manual')]);
+    expect(mapped(COMPACTING, status('requesting'), COMPACTING, WORKED, boundary()).updates).toEqual([start(), done('auto'), notice('auto')]);
   });
 
   it.each([['failed', { compact_result: 'failed', compact_error: 'no room' }], ['skipped', {}]])('the CLI says it was %s: it ends as failed at once, and the frame stays recorded', (_name, more) => {
@@ -125,7 +130,7 @@ beforeAll(async () => { await prepareProcessTree(); }, 60_000);
 afterEach(() => { for (const driver of drivers.splice(0)) driver.kill(); vi.mocked(launchProvider).mockReset(); });
 
 /** The driver with a CLI played by the test. `seen` holds what the host was told, in order; `ids` the compactions' ids. */
-function session(options: Row = {}, ids: string[] = []) {
+function session(options: Row = {}, ids: string[] = [], also: (update: Row) => void = () => {}) {
   const child = Object.assign(new EventEmitter(), { stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough(), exitCode: null as number | null });
   const close = (code: number | null = 1, signal: string | null = null) => { if (child.exitCode !== null) return; child.exitCode = code ?? 1; child.emit('close', code, signal); };
   const sent: Row[] = [], seen: unknown[] = [];
@@ -141,7 +146,7 @@ function session(options: Row = {}, ids: string[] = []) {
   const stop = async () => { close(); return { graceful: false, treeVerified: true, treeEmpty: true, treeSurvivors: 0, mayHaveUntrackedSurvivors: true, untrackedClasses: [] }; };
   vi.mocked(launchProvider).mockReturnValue({ child, started: Promise.resolve({ providerPid: 1, supervisorPid: 2, containment: { kind: 'process-group' } }), stop, kill: close } as never);
   const driver = new ClaudeDriver({ cwd: process.cwd(), ...options }, {
-    onUpdate: update => { seen.push(...about([update], ids)); }, onTurnEnd: outcome => { seen.push(`turn ${outcome.stopReason} ${outcome.raw}`); }, onExit: () => { seen.push('exit'); },
+    onUpdate: update => { seen.push(...about([update], ids)); also(update as Row); }, onTurnEnd: outcome => { seen.push(`turn ${outcome.stopReason} ${outcome.raw}`); }, onExit: () => { seen.push('exit'); },
   });
   drivers.push(driver);
   driver.start();
@@ -243,6 +248,46 @@ describe('a compaction of Claude that is cut off', () => {
     await s.cancel();
     await s.say(WORKED, boundary('manual'), RESULT);
     expect(s.seen).toEqual([start(), done('manual'), notice('manual'), 'turn cancelled end_turn']);
+  });
+
+  it('a cancel that is never answered counts for its own turn only: the compaction of the next one is failed', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const s = session();
+      s.driver.prompt('go');
+      await s.say(COMPACTING);
+      await s.driver.cancel();
+      await s.say(ABORTED);
+      s.driver.prompt('go');
+      await s.say(COMPACTING);
+      vi.advanceTimersByTime(30_000);
+      expect(s.seen).toEqual([start(), update(1, 'cancelled'), 'turn cancelled aborted_streaming', start(2), update(2, 'failed'), 'turn cancelled cancel accounting mismatch', 'exit']);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it.each(ends)('because %s, and the host throws on the closing update: it is reported, and the turn and the exit still come, once', async (_name, end) => {
+    const s = session();
+    const told: unknown[] = [];
+    const driver = new ClaudeDriver({ cwd: process.cwd() }, {
+      onUpdate: value => { if (value.sessionUpdate !== 'compaction_update') return; told.push(value.status); if (value.status === 'failed') throw new Error('host'); },
+      onTurnEnd: () => { told.push('turn'); }, onExit: () => { told.push('exit'); }, onProtocolError: reason => { told.push(reason); },
+    });
+    drivers.push(driver);
+    driver.start();
+    driver.prompt('/compact');
+    await s.say(COMPACTING);
+    await end({ ...s, driver });
+    expect(told).toEqual(['in_progress', 'failed', 'the host threw on the end of a compaction', 'turn', 'exit']);
+  });
+
+  it('by a refused cancel, and the host throws on the closing update: the turn and the exit still come', async () => {
+    const told: unknown[] = [];
+    const s = session({}, [], value => { if (value.sessionUpdate === 'compaction_update' && value.status !== 'in_progress') throw new Error('host'); });
+    s.driver.prompt('/compact');
+    await s.say(COMPACTING);
+    await s.cancel('error');
+    told.push(...s.seen);
+    expect(told).toEqual([start(), update(1, 'cancelled'), 'turn cancelled cancel accounting mismatch', 'exit']);
   });
 
   it('with no prompt open, as when the CLI compacts an idle session: before the exit', async () => {
@@ -348,5 +393,36 @@ describe('a real process that ends while it compacts', () => {
     await end(driver);
     await until(4);
     expect(seen).toEqual([start(), update(1, 'failed'), 'turn null', 'exit']);
+  }, 30_000);
+
+  it('a client that disconnects while a served Claude compacts: nothing throws into the driver, and its process ends', async () => {
+    vi.mocked(launchProvider).mockImplementation((await vi.importActual<typeof import('../src/process-tree.js')>('../src/process-tree.js')).launchProvider);
+    const input = new PassThrough(), output = new PassThrough(), got: Row[] = [], told: string[] = [], threw: unknown[] = [];
+    let rest = '';
+    output.on('data', chunk => { const lines = (rest + String(chunk)).split('\n'); rest = lines.pop()!; got.push(...lines.map(line => JSON.parse(line) as Row)); });
+    const until = (what: () => unknown) => vi.waitFor(() => { expect(what()).toBeTruthy(); }, { timeout: 15_000, interval: 10 });
+    const say = (id: number, method: string, params: Row) => input.write(encodeLine({ jsonrpc: '2.0', id, method, params }));
+    serve({ input, output, driverFactory: (options, events) => {
+      const driver = new ClaudeDriver({ cwd: options.cwd, binary: process.execPath, binaryArgs: [fixture, 'hold'] }, {
+        ...events,
+        onUpdate: value => {
+          if (value.sessionUpdate === 'compaction_update') told.push(String(value.status));
+          try { events.onUpdate?.(value); } catch (cause) { threw.push(cause); }
+        },
+        onExit: (code, signal) => { told.push('exit'); events.onExit?.(code, signal); },
+      });
+      drivers.push(driver);
+      return driver;
+    } });
+    say(1, 'initialize', { protocolVersion: 1, clientCapabilities: { session: { compaction: {} } } });
+    say(2, 'session/new', { cwd: process.cwd(), mcpServers: [] });
+    await until(() => got.some(one => one.id === 2));
+    say(3, 'session/prompt', { sessionId: got.find(one => one.id === 2)!.result.sessionId, prompt: [{ type: 'text', text: '/compact' }] });
+    await until(() => got.some(one => one.params?.update?.status === 'in_progress'));
+    input.end();
+    await until(() => told.includes('exit'));
+    expect(told).toEqual(['in_progress', 'failed', 'exit']);
+    expect(threw).toEqual([]);
+    expect(got.filter(one => one.params?.update?.sessionUpdate === 'compaction_update')).toHaveLength(1);
   }, 30_000);
 });
