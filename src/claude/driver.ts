@@ -1065,6 +1065,7 @@ export class ClaudeDriver {
       // Flush first: a frame can be complete without its trailing newline, and
       // the LAST frame of a turn is the `result` that carries the outcome.
       step(() => this.#emit(this.#noteFrames(this.#framer.end())));
+      step(() => this.#endCompaction());
       this.#clearInterrupt();
       for (const [id, turn] of this.#turns) if (turn.outcome === null) this.#settleTurn(id, { stopReason: null, isError: true, raw: 'Claude exited before prompt completion', ...(this.#spawnFailed ? { startFailure: SPAWN_FAILED } : {}) });
       while (this.#pendingOutcomes.length > 0 && !this.#flushingOutcomes) step(() => this.#flushOutcomes());
@@ -1323,10 +1324,16 @@ export class ClaudeDriver {
     if (this.#interrupt?.received && ![...this.#interrupt.targets].some(target => this.#writtenTurns.has(target))) this.#clearInterrupt();
   }
 
+  /** No frame can end an open compaction any more: the session ended, or its frames are not read further. */
+  #endCompaction(): void {
+    for (const update of this.#mapper.endCompaction()) this.#events.onUpdate?.(update);
+  }
+
   #flushOutcomes(): void {
     if (this.#flushingOutcomes) return;
     this.#flushingOutcomes = true;
     try {
+      if (this.#cancelFailure || this.#approvalFailure !== null) this.#endCompaction();
       while (this.#pendingOutcomes.length > 0) {
         const outcome = this.#pendingOutcomes.shift()!;
         this.#events.onTurnEnd?.(outcome);

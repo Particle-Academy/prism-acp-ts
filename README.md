@@ -1885,6 +1885,28 @@ indicators. Descriptions, summaries and errors have terminal control sequences
 stripped, with `providerTextSanitized: true` when anything was removed; a frame
 with no `task_id` is recorded as unmapped rather than sent.
 
+### When the context is compacted
+
+Both drivers send `{ sessionUpdate: 'compaction_update', status: 'in_progress' }`
+when the agent starts to compact its context, and one more with `completed` or
+`failed` when it ends. For Claude:
+
+- Each start gets exactly one end. `failed` also means that the compaction was
+  cut off: by a cancel, by the end of the turn or of the session, or because
+  Claude Code skipped it after all. It comes before `onTurnEnd` and `onExit`.
+- The end carries `trigger` (`auto` or `manual`) when Claude Code names it. The
+  start never does, because Claude Code does not say it at that point.
+- The `notice` with `META_COMPACTION` is unchanged. It still means that a
+  compaction has finished, and holds the token counts. It follows the
+  `completed` update.
+- A Claude Code that reports no start gives the notice alone.
+- A subagent's own compaction is not reported.
+
+The order of a successful one was captured with Claude Code 2.1.301. The signs
+of a failed or skipped one were read in the code of 2.1.310, not captured. These
+updates do not have the shape of ACP's own `compaction_update`, which needs a
+`compactionId` and a client that asked for it.
+
 ## Native commands and file edits
 
 Codex CLI 0.167.0 sessions emit `available_commands_update` in the same shape as

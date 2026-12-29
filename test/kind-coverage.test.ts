@@ -56,6 +56,7 @@ const IMPLEMENTED = [
   'agent_message_chunk',
   'agent_thought_chunk',
   'available_commands_update',
+  'compaction_update',
   'notice',
   'tool_call',
   'tool_call_update',
@@ -82,8 +83,7 @@ const UNIMPLEMENTED: Readonly<Record<string, string>> = {
   current_mode_update: 'permission mode changes are not announced on the stream',
   config_option_update: 'no CLI counterpart observed in any capture so far',
   session_info_update: 'no CLI counterpart observed in any capture so far',
-  compaction_update: 'the CLI does compact context, but no frame for it has been captured yet',
-  compaction_summary_chunk: 'same as compaction_update: the event has not been captured yet',
+  compaction_summary_chunk: 'the summary is the next context of the model, not something said here; it is not forwarded',
   subagent_update:
     'the CLI DOES emit system/task_started, task_updated and task_notification with full ' +
     'detail, but ACP publishes no payload shape for subagent_update, so mapping it would ' +
@@ -109,7 +109,14 @@ function kindsProducedBy(fixture: string): Set<string> {
   return new Set(updates.map((u) => u.sessionUpdate));
 }
 
-const producedAcrossAllCaptures = new Set(FIXTURES.flatMap((f) => [...kindsProducedBy(f)]));
+/** The captured /compact is a JSON list, not lines. */
+function kindsOfCompaction(): string[] {
+  const mapper = new ClaudeToAcp();
+  const frames = JSON.parse(readFileSync(fileURLToPath(new URL('./fixtures/claude-compact-turn.json', import.meta.url)), 'utf8')) as unknown[];
+  return frames.flatMap((frame) => mapper.frame(frame)).map((u) => u.sessionUpdate);
+}
+
+const producedAcrossAllCaptures = new Set([...FIXTURES.flatMap((f) => [...kindsProducedBy(f)]), ...kindsOfCompaction()]);
 
 describe('the two lists must stay consistent', () => {
   it('implements only kinds ACP defines', () => {
@@ -156,11 +163,11 @@ describe('what the mapper claims versus what real traffic produced', () => {
     }
   });
 
-  it('covers 7 of 19, and says so out loud', () => {
+  it('covers 8 of 19, and says so out loud', () => {
     // Deliberately asserted as a NUMBER. "The mapper handles the kinds it has
-    // seen" reads like completeness; 7 of 19 does not, and anyone raising the
+    // seen" reads like completeness; 8 of 19 does not, and anyone raising the
     // first number has to come here and move the second.
-    expect(IMPLEMENTED).toHaveLength(7);
+    expect(IMPLEMENTED).toHaveLength(8);
     expect(ACP_KINDS).toHaveLength(19);
   });
 });

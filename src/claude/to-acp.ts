@@ -171,7 +171,8 @@ export class ClaudeToAcp {
       case 'system':
         return this.#systemFrame(input);
       case 'result':
-        return this.#resultFrame(input);
+        // A turn that ends with its compaction still open cut it off: a cancel, or an error.
+        return [...this.endCompaction(), ...this.#resultFrame(input)];
       case 'rate_limit_event':
         return this.#rateLimit(input);
       case 'assistant':
@@ -203,6 +204,46 @@ export class ClaudeToAcp {
 
   /** A compaction's post-compaction size in this turn, from `compact_boundary`; cleared at each `result`. */
   #compactedTo: number | null = null;
+
+  /** A compaction was reported as started and not yet as ended. `reported`: the CLI has said since that it worked. */
+  #compacting: { reported: boolean } | null = null;
+
+  /**
+   * End a compaction that was reported as started; nothing without one, so each start has exactly one end. The driver
+   * calls this too, when the session ends or fails: no further frame can end it then.
+   */
+  endCompaction(status: 'completed' | 'failed' = 'failed', trigger?: string): AcpUpdate[] {
+    if (this.#compacting === null) return [];
+    this.#compacting = null;
+    return [{ sessionUpdate: 'compaction_update', status, ...(trigger === undefined ? {} : { trigger }) }];
+  }
+
+  /**
+   * `system/status`, as far as it is about a compaction. The successful order is captured (test/fixtures/
+   * claude-compact-turn.json, 2.1.301): `compacting`, then `null` with `compact_result: 'success'`, then
+   * `compact_boundary`. Read in the code of 2.1.310, not captured: `compacting` comes again every 30 seconds; a failure is
+   * `null` with `compact_result: 'failed'`; one that was skipped or blocked by a hook is a bare `null`; and a changed
+   * permission mode is `null` with `permissionMode`, which says nothing about a compaction. That code sends no status for a
+   * subagent's own compaction; a frame that names a parent call is left alone all the same, and so is a replayed one.
+   * Every other status stays recorded as unmapped, and so does the frame of a failure, which holds the CLI's reason.
+   */
+  #status(input: Record<string, unknown>): AcpUpdate[] {
+    if (isOfAnotherThread(input) || input.isReplay === true) return this.#unknown(input);
+    if (input.status === 'compacting') {
+      if (this.#compacting !== null && !this.#compacting.reported) return [];
+      // The CLI said the one before had worked, but no boundary came for it: it ends here, and a new one starts.
+      const before = this.endCompaction();
+      this.#compacting = { reported: false };
+      return [...before, { sessionUpdate: 'compaction_update', status: 'in_progress' }];
+    }
+    if (input.status !== null || this.#compacting === null) return this.#unknown(input);
+    if (input.compact_result === 'success') {
+      this.#compacting.reported = true;
+      return [];
+    }
+    if (input.compact_result === undefined && (input.permissionMode !== undefined || this.#compacting.reported)) return this.#unknown(input);
+    return [...this.endCompaction(), ...this.#unknown(input)];
+  }
 
   #syntheticText(message: Record<string, unknown>): AcpUpdate[] {
     const blocks = Array.isArray(message.content) ? message.content : [];
@@ -495,7 +536,11 @@ export class ClaudeToAcp {
         const message = pre !== null && post !== null
           ? `Compacted the context from ${pre.toLocaleString('en-US')} to ${post.toLocaleString('en-US')} tokens.`
           : 'Compacted the context.';
-        return [withMeta({ sessionUpdate: 'notice', notice: { level: 'info', message } }, { [META_COMPACTION]: compaction })];
+        return [
+          // Only this frame says what started the compaction, so only the end can name it.
+          ...(isOfAnotherThread(input) || input.isReplay === true ? [] : this.endCompaction('completed', compaction.trigger ?? undefined)),
+          withMeta({ sessionUpdate: 'notice', notice: { level: 'info', message } }, { [META_COMPACTION]: compaction }),
+        ];
       }
 
       case 'thinking_tokens':
@@ -601,6 +646,8 @@ export class ClaudeToAcp {
         return this.#task(input, input.subtype);
 
       case 'status':
+        return this.#status(input);
+
       case 'api_retry':
         // Not mapped, but RECORDED. api_retry especially: it is how an
         // outranked credential announces itself (401, ten times), and a mapper
@@ -970,6 +1017,11 @@ function generatedMessageId(): string {
 
 function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/** The frame names the call that spawned a subagent, so it is not about the main conversation. */
+function isOfAnotherThread(input: Record<string, unknown>): boolean {
+  return input.parent_tool_use_id !== null && input.parent_tool_use_id !== undefined;
 }
 
 function asString(value: unknown): string | undefined {

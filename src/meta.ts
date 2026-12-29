@@ -346,6 +346,10 @@ export const META_TURN_FAILURE = metaKey('turn_failure');
  * A context compaction, on the `notice` Claude's `compact_boundary` becomes: `{ trigger, preTokens, postTokens,
  * droppedTokens?, durationMs?, raw }`. `trigger` is the CLI's (`manual` for /compact, `auto` when the window filled);
  * `raw` is its `compact_metadata`, verbatim.
+ *
+ * This notice means that a compaction has FINISHED. That one has started is a `compaction_update` with `status:
+ * 'in_progress'`, as from Codex; exactly one more ends it, `completed` (just before this notice) or `failed`. The end
+ * names the `trigger` when the CLI did; the start cannot. A CLI that reports no start gives the notice alone.
  */
 export const META_COMPACTION = metaKey('compaction');
 
