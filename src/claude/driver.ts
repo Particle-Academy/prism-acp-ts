@@ -1737,14 +1737,15 @@ export class ClaudeDriver {
    * `num_turns: 0`, each behind a system/init of its own, whether or not a prompt was written; a background task that
    * finishes later gives one with `num_turns: 1`. The results of prompts had no `origin`.
    *
-   * 'empty': no turn ran and no output of one came before it, so there is nothing to report. 'turn': everything else,
-   * also a frame whose list names a prompt of ours, or whose list cannot be trusted.
+   * 'empty': a success, no turn ran and no output of one came before it, so there is nothing to report. 'turn':
+   * everything else, also a frame that reports an error, whose list names a prompt of ours, or whose list cannot be
+   * trusted.
    */
   #taskNotification(frame: unknown): 'empty' | 'turn' | null {
     if (!isTaskNotificationResult(frame)) return null;
     const own = typeof frame.user_message_uuid === 'string' ? frame.user_message_uuid : undefined;
     if (own !== undefined && this.#writtenTurns.has(own)) return null;
-    if (frame.num_turns !== 0 || this.#unsolicitedLive) return 'turn';
+    if (frame.num_turns !== 0 || frame.is_error === true || frame.subtype !== 'success' || this.#unsolicitedLive) return 'turn';
     const covered = coveredPromptsOf(frame, own);
     return covered === null || covered.some(id => this.#writtenTurns.has(id)) ? 'turn' : 'empty';
   }

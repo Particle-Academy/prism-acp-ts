@@ -648,6 +648,17 @@ describe('plugins of the session', () => {
     await flush();
     expect(s.outcomes.map(outcome => outcome.pluginGuard)).toEqual([{ code: 'plugin_guard_not_effective', reason: 'guard_absent' }]);
   });
+  it('a failed task-notification result ends its own turn, and the tool call in it is not one of the prompt that waits', async () => {
+    const s = await session();
+    s.driver.prompt('go');
+    await flush();
+    expect(s.users()).toBe(1);
+    s.cli.say({ type: 'assistant', message: { id: 'm', model: 'claude-x', role: 'assistant', content: [{ type: 'tool_use', id: 'r1', name: 'Read', input: {} }] } });
+    s.cli.say({ type: 'result', subtype: 'error_during_execution', is_error: true, num_turns: 0, stop_reason: null, result: '', origin: { kind: 'task-notification' } });
+    s.cli.init([], false);
+    await flush();
+    expect(s.outcomes.map(outcome => [outcome.unsolicited ?? false, outcome.pluginGuard])).toEqual([[true, undefined], [false, { code: 'plugin_guard_not_effective', reason: 'guard_absent', noToolRan: true }]]);
+  });
   it('a question before the first init is denied without asking', async () => {
     const s = await session({ plugins: null });
     const question = s.cli.callback('t1', cmd('x'));

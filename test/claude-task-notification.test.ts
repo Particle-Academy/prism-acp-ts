@@ -128,6 +128,35 @@ describe('empty task-notification results (G-963)', () => {
   });
 });
 
+describe('task-notification results that report an error (G-963)', () => {
+  const failed = { ...unsolicited, stopReason: null, isError: true, raw: null };
+  it.each([
+    ['is_error and an error subtype', { is_error: true, subtype: 'error_during_execution' }, failed],
+    ['is_error alone', { is_error: true }, failed],
+    // The outcome of any result with this pair: not finished cleanly, and not flagged by the CLI.
+    ['an error subtype alone', { subtype: 'error_during_execution' }, { ...failed, isError: false }],
+  ])('are reported with %s, also with num_turns 0 and no output seen', async (_name, error, end) => {
+    const s = session();
+    await s.say(INIT, { ...EMPTY[0], ...error });
+    expect(s.outcomes).toEqual([end]);
+    const prompt = s.driver.prompt('go');
+    await s.say(INIT, { ...EMPTY[1], ...error });
+    expect(s.outcomes).toEqual([end, end]);
+    await s.say(INIT, output('answer'), RESULT);
+    expect(s.outcomes).toEqual([end, end, ended(prompt)]);
+    expect(s.errors).toEqual([]);
+  });
+
+  it('give their reason to the unsolicited end, and none to the prompt after it', async () => {
+    const s = session();
+    const prompt = s.driver.prompt('go');
+    await s.say(INIT, { ...output('background'), error: 'overloaded' }, { ...EMPTY[0], is_error: true });
+    expect(s.outcomes).toEqual([{ ...failed, failure: expect.objectContaining({ reason: 'overloaded' }) }]);
+    await s.say(INIT, { ...RESULT, is_error: true, stop_reason: null });
+    expect(s.outcomes.slice(1)).toEqual([{ stopReason: null, isError: true, raw: null, turnId: prompt }]);
+  });
+});
+
 describe('task-notification results of a turn that ran (G-963)', () => {
   it.each([
     ['a prompt written before its first output', async (s: ReturnType<typeof session>) => { const id = s.driver.prompt('go'); await s.say(INIT, output('background')); return id; }],
