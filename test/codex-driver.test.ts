@@ -26,6 +26,8 @@ class FakeTransport implements CodexTransport {
   closes = 0;
   /** When set, turn/interrupt is answered with this JSON-RPC error instead of the documented `{}`. */
   interruptError: { code: number; message: string } | null = null;
+  /** Runs right after that error was delivered, like a frame in the same chunk. */
+  afterInterruptError: (() => void) | null = null;
   /** When set, thread/turns/list is answered with this JSON-RPC error. */
   turnsListError: { code: number; message: string } | null = null;
   turnsListOverride: unknown = undefined;
@@ -116,7 +118,7 @@ class FakeTransport implements CodexTransport {
       case 'turn/interrupt':
         if (this.interruptError !== null) {
           const error = this.interruptError;
-          queueMicrotask(() => this.#handlers.onFrame({ jsonrpc: '2.0', id: frame.id, error }));
+          queueMicrotask(() => { this.#handlers.onFrame({ jsonrpc: '2.0', id: frame.id, error }); this.afterInterruptError?.(); });
           return;
         }
         break;
@@ -1600,12 +1602,37 @@ describe('CodexDriver turn cancel', () => {
       state.driver.kill();
     });
 
-    it('ends cancelled also when Codex refused the interrupt', async () => {
+    const REFUSED = { code: -32600, message: 'no active turn to interrupt' };
+    it.each(['later', 'in the same chunk'])('stays end_turn when Codex refused the interrupt first and the turn completes %s', async when => {
       const state = await running();
-      state.transport.interruptError = { code: -32600, message: 'no active turn to interrupt' };
+      state.transport.interruptError = REFUSED;
+      if (when === 'in the same chunk') state.transport.afterInterruptError = () => { completed(state); };
       await expect(state.driver.cancel()).rejects.toThrow(/turn\/interrupt/);
+      if (when === 'later') completed(state);
+      expect(state.turnEnds).toEqual([{ stopReason: 'end_turn', isError: false, raw: 'completed' }]);
+      state.driver.kill();
+    });
+
+    it('ends cancelled when it completes first and the refusal comes after it', async () => {
+      const state = await running();
+      state.transport.interruptError = REFUSED;
+      const cancel = state.driver.cancel();
       completed(state);
       expect(state.turnEnds).toEqual([CANCELLED]);
+      await expect(cancel).rejects.toThrow(/turn\/interrupt/);
+      expect(state.turnEnds).toEqual([CANCELLED]);
+      state.driver.kill();
+    });
+
+    it('ends cancelled when a second cancel was accepted after the first was refused', async () => {
+      const state = await running();
+      state.transport.interruptError = REFUSED;
+      await expect(state.driver.cancel()).rejects.toThrow(/turn\/interrupt/);
+      state.transport.interruptError = null;
+      await state.driver.cancel();
+      completed(state);
+      expect(state.turnEnds).toEqual([CANCELLED]);
+      expect(interrupts(state.transport)).toHaveLength(2);
       state.driver.kill();
     });
 

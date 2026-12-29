@@ -2072,8 +2072,10 @@ until the session is closed (see [below](#ending-a-session-ends-its-process-tree
   the turn then completes with status `interrupted`, which ends the prompt with
   `stopReason: "cancelled"`. A turn that finishes before the interrupt takes
   effect ends `cancelled` as well, with Codex's own status `completed` in
-  `raw`; a failed one stays an error with its `failure`. The app-server and its
-  thread stay up, and the next `session/prompt` runs as a new turn. A cancel
+  `raw`; a failed one stays an error with its `failure`. If Codex refuses the
+  interrupt, the driver's `cancel()` rejects, and a turn that completes after
+  that refusal ends with `end_turn`. The app-server and its thread stay up, and
+  the next `session/prompt` runs as a new turn. A cancel
   that arrives before `turn/start` has named the turn is sent as soon as it
   does; a prompt still queued behind startup is dropped and never reaches Codex.
 - **Claude** writes `{ "type": "control_request", "request_id": …,

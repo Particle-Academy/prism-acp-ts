@@ -78,6 +78,7 @@ interface Pending {
   readonly resolve: (value: unknown) => void;
   readonly reject: (reason: Error) => void;
   readonly method: string;
+  readonly onRefused: (() => void) | undefined;
 }
 
 export class JsonRpcPeer {
@@ -116,8 +117,11 @@ export class JsonRpcPeer {
     return this.#pending.size;
   }
 
-  /** Send a request and resolve with its result. */
-  async request(method: string, params?: unknown, options?: { readonly timeoutMs: number }): Promise<unknown> {
+  /**
+   * Send a request and resolve with its result. `onRefused` runs while the error reply is being read, before the next
+   * frame: the rejection itself reaches the caller only after every frame of the same chunk.
+   */
+  async request(method: string, params?: unknown, options?: { readonly timeoutMs?: number; readonly onRefused?: () => void }): Promise<unknown> {
     if (this.#failure !== null) throw this.#failure;
 
     const id = this.#nextId++;
@@ -125,8 +129,8 @@ export class JsonRpcPeer {
 
     let timer: ReturnType<typeof setTimeout> | undefined;
     const result = new Promise<unknown>((resolve, reject) => {
-      this.#pending.set(key, { resolve, reject, method });
-      if (options !== undefined) {
+      this.#pending.set(key, { resolve, reject, method, onRefused: options?.onRefused });
+      if (options?.timeoutMs !== undefined) {
         if (!Number.isFinite(options.timeoutMs) || options.timeoutMs <= 0) {
           this.#pending.delete(key); reject(new Error('RPC timeout must be positive')); return;
         }
@@ -249,6 +253,7 @@ export class JsonRpcPeer {
 
     if (isObject(frame.error)) {
       const error = frame.error;
+      pending.onRefused?.();
       pending.reject(
         new RpcError(
           typeof error.code === 'number' ? error.code : RPC_INTERNAL_ERROR,

@@ -280,6 +280,8 @@ export class CodexDriver implements AgentDriver {
   /** A cancel that arrived before turn/start named its turn; sent the moment the id is known. */
   #pendingCancel: { promise: Promise<void>; resolve: () => void; reject: (cause: Error) => void } | null = null;
   #cancellingTurn: string | null = null;
+  /** The interrupts of the running turn that Codex has not refused: unanswered or accepted. */
+  readonly #standingInterrupts = new Set<object>();
   #cliVersion: string | null = null;
   #steerMethodMissing = false;
   readonly #missingCommands = new Set<CodexCommand>();
@@ -630,7 +632,7 @@ export class CodexDriver implements AgentDriver {
    * success is {} and the turn ends with status: \"interrupted\"" (https://learn.chatgpt.com/docs/app-server, the API
    * overview and "Interrupt a turn"). This resolves on that `{}`; the turn itself ends when `turn/completed` arrives,
    * which already maps `interrupted` to a `cancelled` turn end, and `completed` too when it follows a cancel. Rejects,
-   * naming the request, if Codex refuses it.
+   * naming the request, if Codex refuses it; a turn that completes after that refusal ends as usual.
    *
    * - No turn running: nothing is sent.
    * - The prompt is still queued behind startup: it never reaches Codex, and the turn ends cancelled here.
@@ -673,9 +675,14 @@ export class CodexDriver implements AgentDriver {
     const threadId = this.#threadId;
     if (threadId === null) return;
     this.#cancellingTurn = turnId;
+    const interrupt = {};
+    const failed = () => { this.#standingInterrupts.delete(interrupt); };
+    this.#standingInterrupts.add(interrupt);
     try {
-      await this.#requirePeer().request('turn/interrupt', { threadId, turnId });
+      // onRefused as well: the turn's end can come in the same chunk as the refusal, before this promise rejects.
+      await this.#requirePeer().request('turn/interrupt', { threadId, turnId }, { onRefused: failed });
     } catch (cause) {
+      failed();
       throw new Error(safeError('Codex turn/interrupt failed', cause));
     }
   }
@@ -1269,8 +1276,9 @@ export class CodexDriver implements AgentDriver {
         if (status === 'completed') {
           // Codex can finish a turn after it took the interrupt: it then answers `{}` and still reports `completed`. A turn
           // that was open when the host cancelled ends cancelled all the same; `raw` keeps Codex's own status. A cancel
-          // that waits for the turn's id is for this turn too: no other one can be open.
-          const cancelled = this.#cancellingTurn === id || this.#pendingCancel !== null;
+          // that waits for the turn's id is for this turn too: no other one can be open. Once Codex has refused every
+          // interrupt, the host knows that its cancel failed, and a turn that ran to its end is not reported as cancelled.
+          const cancelled = (this.#cancellingTurn === id && this.#standingInterrupts.size > 0) || this.#pendingCancel !== null;
           this.#finishTurn({ stopReason: cancelled ? 'cancelled' : 'end_turn', isError: false, raw: status }, id);
         } else if (status === 'interrupted' || status === 'canceled' || status === 'cancelled') {
           this.#finishTurn({ stopReason: 'cancelled', isError: false, raw: status }, id);
@@ -1967,6 +1975,7 @@ export class CodexDriver implements AgentDriver {
     this.#releasePendingCancel();
     this.#activeTurn = null;
     this.#cancellingTurn = null;
+    this.#standingInterrupts.clear();
     this.#turnInFlight = false;
     // App Server clears its requests on turn completion; a delayed UI answer must never approve a later turn.
     for (const pending of [...this.#pendingApprovals.values()]) pending.resolved();
