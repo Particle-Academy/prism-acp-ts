@@ -2140,7 +2140,10 @@ until the session is closed (see [below](#ending-a-session-ends-its-process-tree
     - `ClaudeDriver.prompt()` returns the prompt's turn id. Every
       ClaudeDriver outcome carries it as `turnId`.
     - A folded prompt ends with the joined turn's outcome plus
-      `foldedInto: <turnId of the turn it joined>`.
+      `foldedInto: <turnId of the turn it joined>`. After a `cancel()` only the
+      prompts that were open at that moment end `cancelled`, so a prompt written
+      after the cancel and folded into the cancelled turn keeps the agent's own
+      end, such as `end_turn`.
     - The driver decides this only from the result's list, never from a
       timeout. Ids that are not your prompts settle nothing. A list that omits
       its own prompt is reported through `onProtocolError` and folds nothing.
