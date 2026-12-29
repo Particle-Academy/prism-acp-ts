@@ -2158,6 +2158,14 @@ until the session is closed (see [below](#ending-a-session-ends-its-process-tree
       output before it, including one replayed on resume, is dropped as
       before. A result that names one of your prompts is always that
       prompt's.
+    - Claude Code marks the result of such a turn with
+      `origin.kind: "task-notification"`. A marked result ends one of your
+      prompts only when it names that prompt. It needs no output before it:
+      it is an unsolicited end even when you wrote a prompt before that turn's
+      first output. Only an empty one (`num_turns: 0`, no output before it,
+      none of your prompts named) is dropped without a report, as Claude Code
+      sends after a resume with cut background work. It still moves
+      `lastFrameAt`.
     - The ACP agent does not answer a pending `session/prompt` with an
       unsolicited end. A direct embedder should not either: check
       `outcome.unsolicited` before matching an outcome to a prompt.

@@ -597,6 +597,11 @@ function isLiveActivity(frame: unknown): boolean {
   return frame.type === 'stream_event' || frame.type === 'assistant';
 }
 
+/** A `result` the CLI marks as the end of a turn it started for a background task: `origin.kind` "task-notification". */
+function isTaskNotificationResult(frame: unknown): frame is Record<string, unknown> {
+  return isObject(frame) && frame.type === 'result' && isObject(frame.origin) && frame.origin.kind === 'task-notification';
+}
+
 export function cliSessionIdOf(frame: unknown): string | null {
   if (!isObject(frame) || frame.type !== 'system' || frame.subtype !== 'init') return null;
   return typeof frame.session_id === 'string' ? frame.session_id : null;
@@ -718,7 +723,8 @@ export class ClaudeDriver {
   /**
    * The CLI is running a turn of its OWN (G-313): live output arrived after the last accepted result while no prompt
    * of ours was in flight. Only then may a result that names no prompt of ours end a turn; otherwise such a result --
-   * a replay on resume, a stray -- is dropped, as before. Cleared by every accepted result.
+   * a replay on resume, a stray -- is dropped, as before. Cleared by every accepted result. A result the CLI marks as
+   * a task notification does not need it: see #taskNotification.
    */
   #unsolicitedLive = false;
   #spawnFailed = false;
@@ -1617,6 +1623,10 @@ export class ClaudeDriver {
       if (isObject(frame.value) && frame.value.type === 'system' && frame.value.subtype === 'init') {
         this.#mcpReports = claudeMcpServers(frame.value) ?? this.#mcpReports;
       }
+      // Dropped before anything reads it as the end of a turn: the turn that is open goes on, with its tool calls and
+      // its failure. #noteFrames has counted the frame already.
+      const notification = this.#taskNotification(frame.value);
+      if (notification === 'empty') continue;
       if (this.#approvals !== null && isObject(frame.value)) {
         if (frame.value.type === 'result') this.#toolCallSeen = false;
         else if (showsToolCall(frame.value)) this.#toolCallSeen = true;
@@ -1658,11 +1668,13 @@ export class ClaudeDriver {
         // A result naming a written prompt of ours is that prompt's, whatever else is true. Older CLI serial results
         // omitted the UUID and settle the first written prompt -- unless a self-started turn is live, whose result
         // this is. Explicit foreign/replayed IDs never consume another turn.
-        if (typeof nativeId === 'string') id = this.#writtenTurns.has(nativeId) ? nativeId : undefined;
+        // A result marked as a task notification ends a written prompt only by naming it (G-963).
+        if (notification === 'turn') id = undefined;
+        else if (typeof nativeId === 'string') id = this.#writtenTurns.has(nativeId) ? nativeId : undefined;
         else if (!this.#unsolicitedLive) id = this.#writtenTurns.values().next().value;
         if (id === undefined || !this.#writtenTurns.has(id)) {
           // No live self-started turn: a replay on resume or a stray result, dropped as before. Never a turn end.
-          if (!this.#unsolicitedLive) continue;
+          if (!this.#unsolicitedLive && notification !== 'turn') continue;
           id = undefined;
           unsolicited = true;
         }
@@ -1715,6 +1727,26 @@ export class ClaudeDriver {
     const tooLong = this.#approvals?.takeTooLong(value.toolCallId);
     if (tooLong === undefined) return update;
     return { ...value, _meta: { ...(isObject(value._meta) ? value._meta : {}), [META_INPUT_TOO_LONG]: tooLong } } as unknown as AcpUpdate;
+  }
+
+  /**
+   * What a `result` marked as a task notification is, when it is not the result of a written prompt of ours (G-963).
+   * Null for every other frame, also when it names such a prompt as its own.
+   *
+   * MEASURED with Claude Code 2.1.358: after a resume with cut background work the CLI sends one or two of them with
+   * `num_turns: 0`, each behind a system/init of its own, whether or not a prompt was written; a background task that
+   * finishes later gives one with `num_turns: 1`. The results of prompts had no `origin`.
+   *
+   * 'empty': no turn ran and no output of one came before it, so there is nothing to report. 'turn': everything else,
+   * also a frame whose list names a prompt of ours, or whose list cannot be trusted.
+   */
+  #taskNotification(frame: unknown): 'empty' | 'turn' | null {
+    if (!isTaskNotificationResult(frame)) return null;
+    const own = typeof frame.user_message_uuid === 'string' ? frame.user_message_uuid : undefined;
+    if (own !== undefined && this.#writtenTurns.has(own)) return null;
+    if (frame.num_turns !== 0 || this.#unsolicitedLive) return 'turn';
+    const covered = coveredPromptsOf(frame, own);
+    return covered === null || covered.some(id => this.#writtenTurns.has(id)) ? 'turn' : 'empty';
   }
 
   /**

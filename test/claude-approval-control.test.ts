@@ -637,6 +637,17 @@ describe('plugins of the session', () => {
     expect(other.outcomes[0]).toMatchObject({ isError: true });
     expect(other.outcomes[0]!.pluginGuard).toBeUndefined();
   });
+  it('an empty task-notification result does not hide the tool call of the turn that is open', async () => {
+    const s = await session();
+    s.driver.prompt('go');
+    await flush();
+    expect(s.users()).toBe(1);
+    s.cli.say({ type: 'assistant', message: { id: 'm', model: 'claude-x', role: 'assistant', content: [{ type: 'tool_use', id: 'r1', name: 'Read', input: {} }] } });
+    s.cli.say({ type: 'result', subtype: 'success', is_error: false, num_turns: 0, stop_reason: null, result: '', origin: { kind: 'task-notification' } });
+    s.cli.init([], false);
+    await flush();
+    expect(s.outcomes.map(outcome => outcome.pluginGuard)).toEqual([{ code: 'plugin_guard_not_effective', reason: 'guard_absent' }]);
+  });
   it('a question before the first init is denied without asking', async () => {
     const s = await session({ plugins: null });
     const question = s.cli.callback('t1', cmd('x'));

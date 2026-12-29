@@ -1,0 +1,177 @@
+import { EventEmitter } from 'node:events';
+import { readFileSync } from 'node:fs';
+import { PassThrough } from 'node:stream';
+import { fileURLToPath } from 'node:url';
+import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
+import { ClaudeDriver, type TurnOutcome } from '../src/claude/driver.js';
+import { encodeLine } from '../src/ndjson.js';
+import { launchProvider, prepareProcessTree } from '../src/process-tree.js';
+
+/**
+ * G-963: a `result` with `origin.kind` "task-notification" belongs to a background task, not to a prompt of the host.
+ * After a resume with cut background work the CLI sends empty ones, and the first of them ended a prompt that had just
+ * been written. The two empty frames are real (Claude Code 2.1.358), only their ids are made up. The CLI is played here,
+ * frame by frame; the host's side is the driver's own prompt(), cancel() and events.
+ */
+vi.mock('../src/process-tree.js', async () => ({ ...await vi.importActual<typeof import('../src/process-tree.js')>('../src/process-tree.js'), launchProvider: vi.fn() }));
+
+type Row = Record<string, any>;
+const EMPTY = JSON.parse(readFileSync(fileURLToPath(new URL('./fixtures/claude-task-notification-empty.json', import.meta.url)), 'utf8')) as [Row, Row];
+const INIT = { type: 'system', subtype: 'init', session_id: EMPTY[0].session_id, tools: [], mcp_servers: [] };
+/** The result of a prompt: no origin. */
+const RESULT = {
+  type: 'result', subtype: 'success', is_error: false, num_turns: 1, stop_reason: 'end_turn', result: 'done',
+  usage: { input_tokens: 10, output_tokens: 5 }, modelUsage: { 'claude-fixture': { contextWindow: 200000 } }, total_cost_usd: 0.01,
+};
+/** The result of a background task that finished later. */
+const HELPER = { ...RESULT, origin: { kind: 'task-notification' } };
+/** Live output, with the usage of its call: without one the mapper sends a notice in place of a usage_update. */
+const output = (id: string) => ({ type: 'assistant', parent_tool_use_id: null, message: { id, role: 'assistant', content: [{ type: 'text', text: id }], usage: { input_tokens: 10, output_tokens: 5 } } });
+
+const ended = (turnId: string) => ({ stopReason: 'end_turn', isError: false, raw: 'end_turn', turnId });
+const unsolicited = { stopReason: 'end_turn', isError: false, raw: 'end_turn', unsolicited: true, unsolicitedTurnId: expect.stringMatching(/^[a-f0-9-]{36}$/) };
+
+const drivers: ClaudeDriver[] = [];
+beforeAll(async () => { await prepareProcessTree(); }, 60_000);
+afterEach(() => { for (const driver of drivers.splice(0)) driver.kill(); vi.useRealTimers(); vi.mocked(launchProvider).mockReset(); });
+
+function session() {
+  const child = Object.assign(new EventEmitter(), { stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough(), exitCode: null as number | null });
+  const close = () => { if (child.exitCode !== null) return; child.exitCode = 1; child.emit('close', 1, null); };
+  const sent: Row[] = [], outcomes: TurnOutcome[] = [], errors: string[] = [], updates: Row[] = [];
+  /** Each call is one write of the CLI, with all its frames. */
+  const say = async (...frames: Row[]) => {
+    child.stdout.write(frames.map(frame => encodeLine(frame)).join(''));
+    await new Promise(resolve => setImmediate(resolve));
+  };
+  child.stdin.on('data', chunk => {
+    for (const line of String(chunk).split('\n').filter(Boolean)) {
+      const frame = JSON.parse(line) as Row;
+      sent.push(frame);
+      if (frame.request?.subtype === 'initialize') void say({ type: 'control_response', response: { subtype: 'success', request_id: frame.request_id, response: { models: [], claude_code_version: '2.1.358' } } });
+    }
+  });
+  const stop = async () => { close(); return { graceful: false, treeVerified: true, treeEmpty: true, treeSurvivors: 0, mayHaveUntrackedSurvivors: true, untrackedClasses: [] }; };
+  vi.mocked(launchProvider).mockReturnValue({ child, started: Promise.resolve({ providerPid: 1, supervisorPid: 2, containment: { kind: 'process-group' } }), stop, kill: close } as never);
+  const driver = new ClaudeDriver({ cwd: process.cwd() }, {
+    onTurnEnd: outcome => { outcomes.push(outcome); }, onProtocolError: reason => { errors.push(reason); }, onUpdate: update => { updates.push(update as never); },
+  });
+  drivers.push(driver);
+  driver.start();
+  return {
+    driver, say, outcomes, errors,
+    interrupts: () => sent.filter(frame => frame.request?.subtype === 'interrupt'),
+    /** Updates made from a result: its usage, or the notice that there is none to give. */
+    reports: () => updates.filter(update => update.sessionUpdate === 'usage_update' || update.notice?.message === 'turn complete').length,
+  };
+}
+
+describe('empty task-notification results (G-963)', () => {
+  it.each([['without a prompt id', false], ['with its prompt id', true]])('two in a row, each behind its own system/init, leave the prompt open for its own result %s, which ends it once', async (_name, named) => {
+    const s = session();
+    const prompt = s.driver.prompt('go');
+    await s.say(INIT, EMPTY[0]);
+    await s.say(INIT, EMPTY[1]);
+    expect(s.outcomes).toEqual([]);
+    const real = named ? { ...RESULT, user_message_uuid: prompt, user_message_uuids: [prompt] } : RESULT;
+    await s.say(INIT, output('answer'), real);
+    expect(s.outcomes).toEqual([ended(prompt)]);
+    await s.say(real);
+    expect(s.outcomes).toEqual([ended(prompt)]);
+    // No update was made from the empty ones either.
+    expect(s.reports()).toBe(1);
+    expect(s.errors).toEqual([]);
+  });
+
+  it('are dropped without a report when no prompt is written', async () => {
+    const s = session();
+    await s.say(INIT, EMPTY[0], INIT, EMPTY[1]);
+    expect(s.outcomes).toEqual([]);
+    expect(s.reports()).toBe(0);
+    expect(s.errors).toEqual([]);
+  });
+
+  it.each([['no prompt written', false], ['a prompt written', true]])('move lastFrameAt all the same, with %s', async (_name, written) => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const s = session();
+    if (written) s.driver.prompt('go');
+    for (const [frame, at] of [[EMPTY[0], 1_800_000_000_000], [EMPTY[1], 1_800_000_005_000]] as const) {
+      vi.setSystemTime(at - 1_000);
+      await s.say(INIT);
+      expect(s.driver.lastFrameAt).toBe(at - 1_000);
+      vi.setSystemTime(at);
+      await s.say(frame);
+      expect(s.driver.lastFrameAt).toBe(at);
+    }
+    expect(s.outcomes).toEqual([]);
+  });
+
+  it('do not keep a cancel of the prompt from the CLI', async () => {
+    const s = session();
+    const prompt = s.driver.prompt('go');
+    await s.say(INIT, EMPTY[0]);
+    await s.driver.cancel();
+    expect(s.interrupts()).toHaveLength(1);
+    await s.say(INIT, EMPTY[1]);
+    await s.say(
+      { type: 'control_response', response: { subtype: 'success', request_id: s.interrupts()[0]!.request_id, response: { cancelled: [], still_queued: [] } } },
+      { type: 'result', subtype: 'error_during_execution', is_error: true, num_turns: 1, stop_reason: null, terminal_reason: 'aborted_streaming', result: null },
+    );
+    expect(s.outcomes).toEqual([{ stopReason: 'cancelled', isError: false, raw: 'aborted_streaming', turnId: prompt }]);
+    expect(s.errors).toEqual([]);
+  });
+
+  it('with output before them, and no prompt written, end the turn that output belongs to', async () => {
+    const s = session();
+    await s.say(output('background'), EMPTY[0]);
+    expect(s.outcomes).toEqual([{ ...unsolicited, raw: null }]);
+  });
+});
+
+describe('task-notification results of a turn that ran (G-963)', () => {
+  it.each([
+    ['a prompt written before its first output', async (s: ReturnType<typeof session>) => { const id = s.driver.prompt('go'); await s.say(INIT, output('background')); return id; }],
+    ['a prompt written after its first output', async (s: ReturnType<typeof session>) => { await s.say(INIT, output('background')); return s.driver.prompt('go'); }],
+    ['a prompt written and no output seen', async (s: ReturnType<typeof session>) => s.driver.prompt('go')],
+  ])('are unsolicited with %s, and the prompt ends with its own result', async (_name, begin) => {
+    const s = session();
+    const prompt = await begin(s);
+    await s.say(HELPER);
+    expect(s.outcomes).toEqual([unsolicited]);
+    await s.say(INIT, output('answer'), RESULT);
+    expect(s.outcomes).toEqual([unsolicited, ended(prompt)]);
+    expect(s.reports()).toBe(2);
+    expect(s.errors).toEqual([]);
+  });
+
+  it('are unsolicited with no prompt written and no output seen', async () => {
+    const s = session();
+    await s.say(INIT, HELPER);
+    expect(s.outcomes).toEqual([unsolicited]);
+  });
+
+  it('end the prompt they name as their own, and no other', async () => {
+    const s = session();
+    const first = s.driver.prompt('first'), second = s.driver.prompt('second');
+    await s.say({ ...HELPER, user_message_uuid: second, user_message_uuids: [second] });
+    // Ends are delivered in the order of the prompts, so the second one waits for the first.
+    expect(s.outcomes).toEqual([]);
+    await s.say(RESULT);
+    expect(s.outcomes).toEqual([ended(first), ended(second)]);
+  });
+
+  it.each([1, 0])('settle a prompt their list names as folded into them, with num_turns %i', async turns => {
+    const s = session();
+    const prompt = s.driver.prompt('go');
+    await s.say(output('background'), { ...HELPER, num_turns: turns, user_message_uuid: 'cli-own', user_message_uuids: ['cli-own', prompt] });
+    expect(s.outcomes).toEqual([unsolicited, { ...ended(prompt), foldedInto: s.outcomes[0]?.unsolicitedTurnId }]);
+    expect(s.errors).toEqual([]);
+  });
+});
+
+it('a result with another origin still ends the prompt, as one without an origin does', async () => {
+  const s = session();
+  const prompt = s.driver.prompt('go');
+  await s.say({ ...RESULT, origin: { kind: 'human' } });
+  expect(s.outcomes).toEqual([ended(prompt)]);
+});
