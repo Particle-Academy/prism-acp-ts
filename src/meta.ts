@@ -348,10 +348,17 @@ export const META_TURN_FAILURE = metaKey('turn_failure');
  * `raw` is its `compact_metadata`, verbatim.
  *
  * This notice means that a compaction has FINISHED. That one has started is a `compaction_update` with `status:
- * 'in_progress'`, as from Codex; exactly one more ends it, `completed` (just before this notice) or `failed`. The end
- * names the `trigger` when the CLI did; the start cannot. A CLI that reports no start gives the notice alone.
+ * 'in_progress'`; exactly one more with the same `compactionId` ends it: `completed` (just before this notice),
+ * `cancelled` or `failed`. A CLI that reports no start gives the notice alone. Over ACP the `compaction_update`s go only
+ * to a client that advertised `clientCapabilities.session.compaction`; this notice does not depend on it.
  */
 export const META_COMPACTION = metaKey('compaction');
+
+/**
+ * On the `compaction_update` that ends a compaction of Claude as `completed`: what started it, as the CLI names it
+ * (`manual` for /compact, `auto` when the window filled). ACP has no field for it. Absent when the CLI did not say.
+ */
+export const META_COMPACTION_TRIGGER = metaKey('compaction_trigger');
 
 /**
  * On an `agent_message_chunk`: this text is a built-in command's own output (e.g. "Compacted"), not the model's.

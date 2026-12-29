@@ -706,6 +706,8 @@ export class ClaudeDriver {
   readonly #events: ClaudeDriverEvents;
   readonly #framer = new NdjsonFramer();
   readonly #mapper: ClaudeToAcp;
+  /** The `result` frames of turns that a cancel ended. */
+  readonly #cancelledResults = new WeakSet<object>();
   #child: ChildProcess | null = null;
   #io: ProviderIo | ChildProcess | null = null;
   #provider: ProviderProcess | null = null;
@@ -831,7 +833,10 @@ export class ClaudeDriver {
     if (options.processTree?.windowsStdio === 'local-pipes' && ((!restricted && this.#mcpServers.length > 0) || options.permissionPrompts !== undefined || this.#options.disabledMcpServers!.length > 0)) {
       throw new ProcessTreeError('LOCAL transport does not support generated Claude MCP configuration or permission hooks');
     }
-    this.#mapper = new ClaudeToAcp(this.#options.cwd, { rateLimitsSupported: options.credentials?.mode !== 'apiKey' });
+    this.#mapper = new ClaudeToAcp(this.#options.cwd, {
+      rateLimitsSupported: options.credentials?.mode !== 'apiKey',
+      cancelled: result => this.#cancelledResults.has(result as object),
+    });
     this.#events = events;
   }
 
@@ -1326,7 +1331,7 @@ export class ClaudeDriver {
 
   /** No frame can end an open compaction any more: the session ended, or its frames are not read further. */
   #endCompaction(): void {
-    for (const update of this.#mapper.endCompaction()) this.#events.onUpdate?.(update);
+    for (const update of this.#mapper.endCompaction(this.#cancelFailure ? 'cancelled' : 'failed')) this.#events.onUpdate?.(update);
   }
 
   #flushOutcomes(): void {
@@ -1718,6 +1723,9 @@ export class ClaudeDriver {
       }
       acceptedFrames.push(frame);
       this.#failures.observe(frame.value);
+      // Asked before anything below settles a turn, which can end the interrupt.
+      if (outcome !== null && ((this.#interrupt !== null && interruptedOutcomeOf(frame.value) !== null)
+        || (id !== undefined && this.#endOf(id, outcome).stopReason === 'cancelled'))) this.#cancelledResults.add(frame.value as object);
       if (outcome !== null && unsolicited) this.#endUnsolicited(frame.value, outcome);
       if (outcome !== null && id !== undefined) {
         const interrupted = this.#interrupt?.targets.has(id) ? interruptedOutcomeOf(frame.value) : null;

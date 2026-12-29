@@ -197,7 +197,8 @@ describe('Codex history replay provenance and opt-out',()=>{
     expect(projected).toHaveLength(8);
     for(const update of projected)expect(meta(update)?.[META_REPLAY]).toBe(true);
     expect(projected.find(u=>u.sessionUpdate==='agent_thought_chunk')).toMatchObject({messageId:'reason-history'});
-    expect(projected.find(u=>u.sessionUpdate==='compaction_update')).toMatchObject({itemId:'compact-history',status:'completed'});
+    expect(projected.find(u=>u.sessionUpdate==='compaction_update')).toEqual({sessionUpdate:'compaction_update',compactionId:'compact-history',itemId:'compact-history',status:'completed',_meta:{[META_REPLAY]:true}});
+    expect(sessionUpdateProblems(projected.find(u=>u.sessionUpdate==='compaction_update'))).toEqual([]);
     expect(summary(state)).toHaveLength(1);
     expect(meta(summary(state)[0])?.[META_REPLAY]).toBe(true);
     expect(meta(summary(state)[0])?.[META_REPLAY_SUMMARY]).toMatchObject({turns:1,items:9,diagnostics:1,omittedDiagnostics:0,complete:true});
@@ -567,10 +568,89 @@ describe('Codex current app-server compatibility', () => {
       state.transport.frame({ method, params: { item: { id: 'compact', type: 'contextCompaction' } } });
     }
     expect(state.updates.filter((update) => update.sessionUpdate === 'compaction_update')).toEqual([
-      { sessionUpdate: 'compaction_update', status: 'in_progress' },
-      { sessionUpdate: 'compaction_update', status: 'completed' },
+      { sessionUpdate: 'compaction_update', compactionId: 'compact', status: 'in_progress' },
+      { sessionUpdate: 'compaction_update', compactionId: 'compact', status: 'completed' },
     ]);
     state.driver.kill();
+  });
+
+  describe('a compaction ends exactly once, also when it is cut off', () => {
+    const compaction = (status: string, compactionId = 'compact') => ({ sessionUpdate: 'compaction_update', compactionId, status });
+    const item = (method: string, id = 'compact') => ({ method, params: { item: { id, type: 'contextCompaction' } } });
+    const completed = (status: string) => ({ method: 'turn/completed', params: { threadId: 'thread-captured', turn: { id: 'turn-live', status } } });
+    /** A running turn with a compaction open. `seen`: what the host was told of it, in order. */
+    async function compacting() {
+      const seen: unknown[] = [];
+      let transport!: FakeTransport;
+      const driver = new CodexDriver({ cwd: process.cwd(), parentEnv: {} }, {
+        onUpdate: (update) => {
+          if (update.sessionUpdate !== 'compaction_update') return;
+          expect(sessionUpdateProblems(update), JSON.stringify(update)).toEqual([]);
+          seen.push(update);
+        },
+        onTurnEnd: (outcome) => { seen.push(`turn ${outcome.stopReason}`); },
+        onExit: () => { seen.push('exit'); },
+      }, (_options, handlers) => { transport = new FakeTransport(handlers); return transport; });
+      driver.start();
+      await driver.ready;
+      driver.prompt('go');
+      await settle();
+      transport.frame(item('item/started'));
+      transport.frame(item('item/started'));
+      expect(seen).toEqual([compaction('in_progress')]);
+      return { driver, transport, seen };
+    }
+
+    it.each([['interrupted', 'cancelled', 'cancelled'], ['failed', 'failed', 'null'], ['completed', 'failed', 'end_turn']])('the turn ends as %s: the compaction as %s, before it', async (turn, status, stopReason) => {
+      const s = await compacting();
+      s.transport.frame(completed(turn));
+      // A completion that comes too late changes nothing, and neither does the exit.
+      s.transport.frame(item('item/completed'));
+      s.driver.kill();
+      expect(s.seen).toEqual([compaction('in_progress'), compaction(status), `turn ${stopReason}`, 'exit']);
+    });
+
+    it('the host cancelled and Codex still reports the turn as completed: cancelled, as the turn', async () => {
+      const s = await compacting();
+      await s.driver.cancel();
+      s.transport.frame(completed('completed'));
+      expect(s.seen).toEqual([compaction('in_progress'), compaction('cancelled'), 'turn cancelled']);
+      s.driver.kill();
+    });
+
+    it.each(['exit', 'kill'])('the session ends by %s: failed, before onExit', async (end) => {
+      const s = await compacting();
+      if (end === 'exit') s.transport.exit(); else s.driver.kill();
+      expect(s.seen).toEqual([compaction('in_progress'), compaction('failed'), 'exit']);
+    });
+
+    it('two in one turn: each has its own id, and only the open one is closed', async () => {
+      const s = await compacting();
+      for (const frame of [item('item/completed'), item('item/completed'), item('item/started', 'second'), completed('interrupted')]) s.transport.frame(frame);
+      expect(s.seen).toEqual([compaction('in_progress'), compaction('completed'), compaction('in_progress', 'second'), compaction('cancelled', 'second'), 'turn cancelled']);
+      s.driver.kill();
+    });
+
+    it('a host that throws on the closing update still gets onExit', async () => {
+      const onExit = vi.fn();
+      const state = setup({}, { onExit });
+      state.driver.start();
+      await state.driver.ready;
+      state.transport.frame(item('item/started'));
+      state.updates.push = () => { throw new Error('host'); };
+      expect(() => { state.driver.kill(); }).toThrow('host');
+      expect(onExit).toHaveBeenCalledTimes(1);
+    });
+
+    it.each(['contextCompacted', 'thread/compaction/started'])('%s is not a message of Codex: no compaction_update, only recorded', async (method) => {
+      const state = setup();
+      state.driver.start();
+      await state.driver.ready;
+      state.transport.frame({ method, params: { threadId: 'thread-captured' } });
+      expect(state.updates.filter((update) => update.sessionUpdate === 'compaction_update')).toEqual([]);
+      expect(state.updates.some((update) => ((update._meta as Record<string, any> | undefined)?.[META_UNMAPPED_FRAME])?.reason === `unmapped Codex notification: ${method}`)).toBe(true);
+      state.driver.kill();
+    });
   });
 
   it('ignores foreign-thread and stale resolution events, and refuses stale approval requests', async () => {
@@ -1925,8 +2005,8 @@ describe('Codex plans (G-362)', () => {
     state.driver.kill();
   });
 
-  // Every plan-family message. The driver's own `notice` and `compaction_update` predate ACP's stable shapes for those
-  // variants and do not match them; that is a separate gap in the register, not something this test may hide.
+  // Every plan-family message. The driver's own `notice` predates ACP's stable shape for it and does not match it; that
+  // is a separate gap in the register, not something this test may hide.
   it('sends only schema-valid plan messages through a whole plan turn', async () => {
     const state = await planTurn();
     for (const params of [

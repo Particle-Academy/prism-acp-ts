@@ -29,6 +29,7 @@ import type { StopReason, TurnOutcome } from '../claude/driver.js';
 import { META_CLI_SESSION_ID, META_DRIVER_CAPABILITIES, META_MODEL_INFO, META_PERMISSION_REASON, META_TURN_FAILURE, withMeta } from '../meta.js';
 import type { SessionModelState } from '../models.js';
 import { observeStopVerdict } from '../stop-verdict.js';
+import { clientAcceptsCompactionUpdates } from '../compaction.js';
 import { clientAcceptsPlanUpdates, holdsHiddenCharacter, PLAN_ENTRIES_MAX, PLAN_ENTRY_CONTENT_MAX, PLAN_ENTRY_PRIORITY, PLAN_ID_MAX, PLAN_MARKDOWN_MAX, PLAN_META_MAX_BYTES, PLAN_PATH_MAX, type PlanClient } from '../plan.js';
 import { assertMcpSupport, readMcpServers, type McpCapabilities, type McpServer } from '../mcp.js';
 import type { ProcessTree, StopOptions, StopVerdict } from '../process-tree.js';
@@ -383,6 +384,8 @@ export class AcpAgent {
   readonly #minted = new Set<string>();
   /** Whether the client advertised `clientCapabilities.plan` (G-362). False until it says so. */
   #clientAcceptsPlan = false;
+  /** Whether the client advertised `clientCapabilities.session.compaction`. False until it says so. */
+  #clientAcceptsCompaction = false;
 
   constructor(peer: JsonRpcPeer, options: AcpAgentOptions) {
     this.#peer = peer;
@@ -455,6 +458,7 @@ export class AcpAgent {
     // do not implement back at the client.
     void requested;
     this.#clientAcceptsPlan = clientAcceptsPlanUpdates(asObject(params)?.clientCapabilities);
+    this.#clientAcceptsCompaction = clientAcceptsCompactionUpdates(asObject(params)?.clientCapabilities);
 
     const response = {
       protocolVersion: PROTOCOL_VERSION,
@@ -764,6 +768,10 @@ export class AcpAgent {
    * object of the kind that was checked. A plan entry with no valid priority is given `medium`, because a client
    * built from the schema drops it otherwise. Each refusal and correction is reported, so a driver that needs one is
    * visible.
+   *
+   * Compaction updates pass here too. `compaction_update` and `compaction_summary_chunk` MUST NOT reach a client that did
+   * not advertise `clientCapabilities.session.compaction`. That is not reported: the drivers send them always, so it is
+   * no fault of theirs. One without a `compactionId`, or an update without a `status`, is refused and reported.
    */
   #planGate(sessionId: string, update: AcpUpdate): AcpUpdate | null {
     // A getter or Proxy in the driver's object can throw on any read. That is the driver's fault, not the client's,
@@ -856,6 +864,8 @@ export class AcpAgent {
         return withMeta({ sessionUpdate: 'plan_removed', planId }, meta.meta);
       }
       default: {
+        const compaction = kind === 'compaction_update' || kind === 'compaction_summary_chunk';
+        if (compaction && !this.#clientAcceptsCompaction) return null;
         // Sent as it serializes, read back: the transport calls JSON.stringify, so an own `toJSON`, a getter or a Proxy
         // decides what goes on the wire. The snapshot is what the wire would carry, it must be a plain object of the
         // kind checked above, and it is what is sent -- never the driver's object -- so nothing can turn into a plan
@@ -868,6 +878,9 @@ export class AcpAgent {
           return refuse(MALFORMED_SNAPSHOT);
         }
         if (snapshot === undefined || own(snapshot, 'sessionUpdate') !== kind) return refuse(MALFORMED_SNAPSHOT);
+        if (compaction && (!asString(own(snapshot, 'compactionId')) || (kind === 'compaction_update' && !asString(own(snapshot, 'status'))))) {
+          return refuse(`${kind} that is not an ACP compaction update was not sent`);
+        }
         return snapshot as AcpUpdate;
       }
     }

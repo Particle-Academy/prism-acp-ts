@@ -1345,3 +1345,46 @@ describe('plan updates and the client capability (G-362)', () => {
     for (const params of s.updates()) expect(sessionNotificationProblems(params)).toEqual([]);
   });
 });
+
+/** `compaction_update` and `compaction_summary_chunk` MUST NOT reach a client without `session.compaction`. */
+describe('compaction updates and the client capability', () => {
+  const started = { sessionUpdate: 'compaction_update', compactionId: 'c1', status: 'in_progress' };
+  const chunk = { sessionUpdate: 'compaction_summary_chunk', compactionId: 'c1', content: { type: 'text', text: 'summary' } };
+  const notice = { sessionUpdate: 'notice', notice: { level: 'info', message: 'Compacted the context.' }, _meta: { 'particle.academy/compaction': { trigger: 'auto' } } };
+
+  async function emit(params: Record<string, unknown>, updates: readonly Record<string, unknown>[]) {
+    const sent: Record<string, any>[] = [], problems: string[] = [];
+    let driver!: FakeDriver;
+    const peer = new JsonRpcPeer({ send: (m) => sent.push(m as Record<string, any>) });
+    new AcpAgent(peer, { driverFactory: (options, events) => (driver = new FakeDriver(options, events)), onProtocolError: (_id, problem) => { problems.push(problem); } });
+    await peer.receive({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: 1, ...params } });
+    await peer.receive({ jsonrpc: '2.0', id: 2, method: 'session/new', params: { cwd: process.cwd(), mcpServers: [] } });
+    for (const update of updates) driver.emit(update);
+    return { sent: sent.filter((m) => m.method === 'session/update').map((m) => m.params), problems };
+  }
+
+  it.each([[{ compaction: {} }], [{ compaction: { _meta: {} }, notices: {} }]])('sends them to a client that advertised session %j', async (session) => {
+    const { sent, problems } = await emit({ clientCapabilities: { session } }, [started, chunk, notice]);
+    expect(sent.map((params) => params.update)).toEqual([started, chunk, notice]);
+    for (const params of sent.slice(0, 2)) expect(sessionNotificationProblems(params)).toEqual([]);
+    expect(problems).toEqual([]);
+  });
+
+  it.each([
+    [{}], [{ clientCapabilities: null }], [{ clientCapabilities: {} }], [{ clientCapabilities: { compaction: {}, plan: {} } }],
+    ...[null, {}, [], { compaction: null }, { compaction: true }, { compaction: [] }, { notices: {} }].map((session) => [{ clientCapabilities: { session } }]),
+  ])('sends neither after initialize with %j, only the notice, and reports nothing', async (params) => {
+    const { sent, problems } = await emit(params, [started, chunk, notice]);
+    expect(sent.map((p) => p.update)).toEqual([notice]);
+    expect(problems).toEqual([]);
+  });
+
+  it('refuses and reports one without what the protocol requires', async () => {
+    const { sent, problems } = await emit({ clientCapabilities: { session: { compaction: {} } } }, [
+      { sessionUpdate: 'compaction_update', status: 'in_progress' }, { sessionUpdate: 'compaction_update', compactionId: 'c1' },
+      { sessionUpdate: 'compaction_update', compactionId: 7, status: 'completed' }, { ...chunk, compactionId: '' },
+    ]);
+    expect(sent).toEqual([]);
+    expect(problems).toHaveLength(4);
+  });
+});

@@ -1112,7 +1112,7 @@ including its single debug summary notice, has
 `_meta['particle.academy/replay'] === true` (`META_REPLAY`). Live notifications
 keep their normal metadata even when they arrive while a history page is loading.
 Replayed reasoning carries the source item id as `messageId`; replayed
-compaction carries it as `itemId`.
+compaction carries it as `compactionId` and as `itemId`.
 
 To keep your own transcript without projecting the saved one again, set the
 trusted `CodexDriverOptions.replayHistory` option to `false` in your driver
@@ -1887,25 +1887,38 @@ with no `task_id` is recorded as unmapped rather than sent.
 
 ### When the context is compacted
 
-Both drivers send `{ sessionUpdate: 'compaction_update', status: 'in_progress' }`
-when the agent starts to compact its context, and one more with `completed` or
-`failed` when it ends. For Claude:
+Both drivers send ACP's `compaction_update` when the agent starts to compact
+its context, and one more with the same `compactionId` when it ends:
 
-- Each start gets exactly one end. `failed` also means that the compaction was
-  cut off: by a cancel, by the end of the turn or of the session, or because
-  Claude Code skipped it after all. It comes before `onTurnEnd` and `onExit`.
-- The end carries `trigger` (`auto` or `manual`) when Claude Code names it. The
-  start never does, because Claude Code does not say it at that point.
-- The `notice` with `META_COMPACTION` is unchanged. It still means that a
-  compaction has finished, and holds the token counts. It follows the
-  `completed` update.
-- A Claude Code that reports no start gives the notice alone.
+```ts
+{ sessionUpdate: 'compaction_update', compactionId, status: 'in_progress' }
+{ sessionUpdate: 'compaction_update', compactionId, status: 'completed' } // or 'cancelled', 'failed'
+```
+
+**An ACP client must ask for them.** `AcpAgent` sends them only to a client
+whose `initialize` advertised `clientCapabilities: { session: { compaction: {} } }`,
+as the protocol demands. Any other client gets none, and no error. A host that
+uses a driver directly always gets them.
+
+- Each start gets exactly one end, before `onTurnEnd` and `onExit`. `cancelled`
+  means that a cancel cut the compaction off. `failed` stands for every other
+  cut: an error, the end of the turn or of the session, or a compaction that
+  Claude Code skipped after all. No reason is passed on.
+- For Claude, `_meta["particle.academy/compaction_trigger"]`
+  (`META_COMPACTION_TRIGGER`) on the `completed` update is `auto` or `manual`.
+  It is absent when Claude Code does not name it, and never on the start,
+  because Claude Code does not say it at that point.
+- For Claude, the `notice` with `META_COMPACTION` is unchanged. It means that a
+  compaction has finished, holds the token counts, and follows the `completed`
+  update. It does not depend on the capability. A Claude Code that reports no
+  start gives the notice alone.
+- The summary is not sent: there is no `compaction_summary_chunk` and no
+  `summary`.
 - A subagent's own compaction is not reported.
 
 The order of a successful one was captured with Claude Code 2.1.301. The signs
-of a failed or skipped one were read in the code of 2.1.310, not captured. These
-updates do not have the shape of ACP's own `compaction_update`, which needs a
-`compactionId` and a client that asked for it.
+of a failed or skipped one were read in the code of 2.1.310, not captured. For
+Codex, the cut-off cases were tested with a scripted app-server.
 
 ## Native commands and file edits
 

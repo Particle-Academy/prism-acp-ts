@@ -219,8 +219,6 @@ const KNOWN_NOTIFICATIONS = new Set([
   'thread/tokenUsage/updated',
   'account/rateLimits/updated',
   'mcpServer/startupStatus/updated',
-  'contextCompacted',
-  'thread/compaction/started',
   'collabAgentSpawnBegin',
   'collabAgentSpawnEnd',
   'collabAgentMessage',
@@ -246,6 +244,8 @@ export class CodexDriver implements AgentDriver {
   readonly #reasoningDeltas = new Set<string>();
   readonly #commandOutputs = new Map<string, { text: string; truncated: boolean }>();
   readonly #commandOutputTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  /** The compactions of this driver's session, by item id. */
+  readonly #compactions = new Map<string, 'open' | 'ended'>();
   #itemSequence = 0;
   #approvalSequence = 0;
   #transport: CodexTransport | null = null;
@@ -1362,10 +1362,6 @@ export class CodexDriver implements AgentDriver {
         ));
         return;
       }
-      case 'contextCompacted':
-      case 'thread/compaction/started':
-        this.#emit({ sessionUpdate: 'compaction_update', ...publicFields(object) });
-        return;
       default:
         this.#emit({ sessionUpdate: 'subagent_update', ...publicFields(object) });
     }
@@ -1526,7 +1522,14 @@ export class CodexDriver implements AgentDriver {
     }
 
     if (type === 'contextCompaction') {
-      emit({ sessionUpdate: 'compaction_update', ...(replay ? { itemId: id } : {}), status: finished ? 'completed' : 'in_progress' });
+      // The item is the only source: Codex 0.163.0 has no other message that starts a compaction.
+      if (!replay) {
+        const known = this.#compactions.get(id);
+        // Started already, or ended already: completed, or cut off and closed below. One start and one end for each id.
+        if (known === 'ended' || (known === 'open' && !completed)) return;
+        this.#compactions.set(id, completed ? 'ended' : 'open');
+      }
+      emit({ sessionUpdate: 'compaction_update', compactionId: id, ...(replay ? { itemId: id } : {}), status: finished ? 'completed' : 'in_progress' });
       return;
     }
 
@@ -1936,6 +1939,16 @@ export class CodexDriver implements AgentDriver {
     );
   }
 
+  /** Close each compaction that was cut off: its turn or the session ended before Codex completed the item. */
+  #endCompactions(status: 'failed' | 'cancelled'): void {
+    for (const [compactionId, state] of this.#compactions) {
+      if (state !== 'open') continue;
+      this.#compactions.set(compactionId, 'ended');
+      // Not through #emit: the driver is closed already when the session ends.
+      this.#events.onUpdate?.({ sessionUpdate: 'compaction_update', compactionId, status });
+    }
+  }
+
   #emit(update: AcpUpdate): void {
     if (this.#closed) return;
     this.#events.onUpdate?.(update);
@@ -1985,6 +1998,7 @@ export class CodexDriver implements AgentDriver {
     this.#reasoningDeltas.clear();
     this.#clearCommandOutputs();
     this.#publishActiveTurn();
+    this.#endCompactions(outcome.stopReason === 'cancelled' ? 'cancelled' : 'failed');
     this.#events.onTurnEnd?.(outcome);
   }
 
@@ -1999,7 +2013,8 @@ export class CodexDriver implements AgentDriver {
     for (const pending of [...this.#pendingApprovals.values()]) pending.cancel();
     if (closeTransport) this.#transport?.close(signal);
     this.#peer?.fail(new Error('Codex driver stopped'));
-    this.#events.onExit?.(null, signal);
+    try { this.#endCompactions('failed'); }
+    finally { this.#events.onExit?.(null, signal); }
   }
 
   #onExit(code: number | null, signal: NodeJS.Signals | null): void {
@@ -2012,7 +2027,8 @@ export class CodexDriver implements AgentDriver {
     this.#clearCommandOutputs();
     for (const pending of [...this.#pendingApprovals.values()]) pending.cancel();
     this.#peer?.fail(new Error('Codex app-server exited'));
-    this.#events.onExit?.(code, signal);
+    try { this.#endCompactions('failed'); }
+    finally { this.#events.onExit?.(code, signal); }
   }
 
   #requirePeer(): JsonRpcPeer {
