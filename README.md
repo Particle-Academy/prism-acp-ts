@@ -2070,10 +2070,12 @@ until the session is closed (see [below](#ending-a-session-ends-its-process-tree
 - **Codex** sends app-server `turn/interrupt` with `{ threadId, turnId }`. The
   [documented](https://learn.chatgpt.com/docs/app-server) success is `{}`, and
   the turn then completes with status `interrupted`, which ends the prompt with
-  `stopReason: "cancelled"`. The app-server and its thread stay up, and the
-  next `session/prompt` runs as a new turn. A cancel that arrives before
-  `turn/start` has named the turn is sent as soon as it does; a prompt still
-  queued behind startup is dropped and never reaches Codex.
+  `stopReason: "cancelled"`. A turn that finishes before the interrupt takes
+  effect ends `cancelled` as well, with Codex's own status `completed` in
+  `raw`; a failed one stays an error with its `failure`. The app-server and its
+  thread stay up, and the next `session/prompt` runs as a new turn. A cancel
+  that arrives before `turn/start` has named the turn is sent as soon as it
+  does; a prompt still queued behind startup is dropped and never reaches Codex.
 - **Claude** writes `{ "type": "control_request", "request_id": …,
   "request": { "subtype": "interrupt", "cancel_queued": true } }` to the CLI's stream-json stdin.
   - **Documented:** the [Agent SDK docs](https://code.claude.com/docs/en/agent-sdk/typescript)

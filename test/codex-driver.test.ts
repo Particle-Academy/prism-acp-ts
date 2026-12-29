@@ -1557,6 +1557,76 @@ describe('CodexDriver turn cancel', () => {
     state.driver.kill();
   });
 
+  describe('a turn that Codex finishes although it was cancelled', () => {
+    const CANCELLED = { stopReason: 'cancelled', isError: false, raw: 'completed' };
+    const running = async () => {
+      const state = setup();
+      state.driver.start();
+      await state.driver.ready;
+      state.driver.prompt('go');
+      await settle();
+      return state;
+    };
+    const completed = (state: ReturnType<typeof setup>, turn: Record<string, unknown> = {}) =>
+      state.transport.frame({ jsonrpc: '2.0', method: 'turn/completed', params: { threadId: 'thread-captured', turn: { id: 'turn-live', status: 'completed', ...turn } } });
+
+    it.each(['before', 'after'])('ends cancelled when it completes %s the answer to the interrupt, and the next turn ends as usual', async order => {
+      const state = await running();
+      const cancel = state.driver.cancel();
+      if (order === 'after') await cancel;
+      completed(state);
+      await cancel;
+      expect(state.turnEnds).toEqual([CANCELLED]);
+      expect(interrupts(state.transport)).toHaveLength(1);
+
+      state.driver.prompt('again');
+      state.transport.frame({ jsonrpc: '2.0', method: 'turn/started', params: { threadId: 'thread-captured', turn: { id: 'turn-next' } } });
+      completed(state, { id: 'turn-next' });
+      expect(state.turnEnds).toEqual([CANCELLED, { stopReason: 'end_turn', isError: false, raw: 'completed' }]);
+      expect(state.transport.closes).toBe(0);
+      state.driver.kill();
+    });
+
+    it('ends cancelled when it completes before Codex has named it: there is nothing left to interrupt', async () => {
+      const state = setup();
+      state.driver.start();
+      await state.driver.ready;
+      state.driver.prompt('go');
+      const cancel = state.driver.cancel();
+      completed(state);
+      await cancel; await settle();
+      expect(state.turnEnds).toEqual([CANCELLED]);
+      expect(interrupts(state.transport)).toEqual([]);
+      state.driver.kill();
+    });
+
+    it('ends cancelled also when Codex refused the interrupt', async () => {
+      const state = await running();
+      state.transport.interruptError = { code: -32600, message: 'no active turn to interrupt' };
+      await expect(state.driver.cancel()).rejects.toThrow(/turn\/interrupt/);
+      completed(state);
+      expect(state.turnEnds).toEqual([CANCELLED]);
+      state.driver.kill();
+    });
+
+    it('stays an error with its reason when it failed', async () => {
+      const state = await running();
+      await state.driver.cancel();
+      completed(state, { status: 'failed', error: { message: 'limit reached', codexErrorInfo: 'usageLimitExceeded' } });
+      expect(state.turnEnds).toEqual([{ stopReason: null, isError: true, raw: 'failed', failure: expect.objectContaining({ kind: expect.any(String) }) }]);
+      state.driver.kill();
+    });
+
+    it('stays end_turn when it completed before the cancel, which then sends nothing', async () => {
+      const state = await running();
+      completed(state);
+      await state.driver.cancel();
+      expect(state.turnEnds).toEqual([{ stopReason: 'end_turn', isError: false, raw: 'completed' }]);
+      expect(interrupts(state.transport)).toEqual([]);
+      state.driver.kill();
+    });
+  });
+
   it('session/cancel over the ACP wire interrupts the turn instead of killing the app-server', async () => {
     const input = new PassThrough();
     const output = new PassThrough();

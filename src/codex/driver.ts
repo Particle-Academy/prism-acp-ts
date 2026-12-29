@@ -629,7 +629,8 @@ export class CodexDriver implements AgentDriver {
    * The documented request is `turn/interrupt` with `{ threadId, turnId }`: "request cancellation of an in-flight turn;
    * success is {} and the turn ends with status: \"interrupted\"" (https://learn.chatgpt.com/docs/app-server, the API
    * overview and "Interrupt a turn"). This resolves on that `{}`; the turn itself ends when `turn/completed` arrives,
-   * which already maps `interrupted` to a `cancelled` turn end. Rejects, naming the request, if Codex refuses it.
+   * which already maps `interrupted` to a `cancelled` turn end, and `completed` too when it follows a cancel. Rejects,
+   * naming the request, if Codex refuses it.
    *
    * - No turn running: nothing is sent.
    * - The prompt is still queued behind startup: it never reaches Codex, and the turn ends cancelled here.
@@ -1266,7 +1267,11 @@ export class CodexDriver implements AgentDriver {
           this.#steers.end(id, status === 'completed' ? 'completed' : status === 'failed' ? 'failed' : 'interrupted');
         } else this.#steers.gap(id);
         if (status === 'completed') {
-          this.#finishTurn({ stopReason: 'end_turn', isError: false, raw: status }, id);
+          // Codex can finish a turn after it took the interrupt: it then answers `{}` and still reports `completed`. A turn
+          // that was open when the host cancelled ends cancelled all the same; `raw` keeps Codex's own status. A cancel
+          // that waits for the turn's id is for this turn too: no other one can be open.
+          const cancelled = this.#cancellingTurn === id || this.#pendingCancel !== null;
+          this.#finishTurn({ stopReason: cancelled ? 'cancelled' : 'end_turn', isError: false, raw: status }, id);
         } else if (status === 'interrupted' || status === 'canceled' || status === 'cancelled') {
           this.#finishTurn({ stopReason: 'cancelled', isError: false, raw: status }, id);
         } else {
