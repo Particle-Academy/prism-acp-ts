@@ -1939,6 +1939,14 @@ export class CodexDriver implements AgentDriver {
     );
   }
 
+  /**
+   * Whether an interrupt of the host stands for the running turn: one that waits for the turn's id, or that Codex has not
+   * refused. Only this makes a compaction that was cut off `cancelled`; what Codex calls the turn does not.
+   */
+  get #interrupted(): boolean {
+    return (this.#cancellingTurn !== null && this.#standingInterrupts.size > 0) || this.#pendingCancel !== null;
+  }
+
   /** Close each compaction that was cut off: its turn or the session ended before Codex completed the item. */
   #endCompactions(status: 'failed' | 'cancelled'): void {
     for (const [compactionId, state] of this.#compactions) {
@@ -1984,6 +1992,7 @@ export class CodexDriver implements AgentDriver {
       }
     }
     if (!this.#turnInFlight && this.#activeTurn === null) return;
+    const cut = this.#interrupted ? 'cancelled' : 'failed';
     this.#clearTurnDeadline();
     this.#releasePendingCancel();
     this.#activeTurn = null;
@@ -1998,12 +2007,13 @@ export class CodexDriver implements AgentDriver {
     this.#reasoningDeltas.clear();
     this.#clearCommandOutputs();
     this.#publishActiveTurn();
-    this.#endCompactions(outcome.stopReason === 'cancelled' ? 'cancelled' : 'failed');
+    this.#endCompactions(cut);
     this.#events.onTurnEnd?.(outcome);
   }
 
   #shutdown(signal: NodeJS.Signals, closeTransport = true): void {
     if (this.#closed) return;
+    const cut = this.#interrupted ? 'cancelled' : 'failed';
     this.#closed = true;
     this.#steers.close();
     this.#clearTurnDeadline();
@@ -2013,12 +2023,13 @@ export class CodexDriver implements AgentDriver {
     for (const pending of [...this.#pendingApprovals.values()]) pending.cancel();
     if (closeTransport) this.#transport?.close(signal);
     this.#peer?.fail(new Error('Codex driver stopped'));
-    try { this.#endCompactions('failed'); }
+    try { this.#endCompactions(cut); }
     finally { this.#events.onExit?.(null, signal); }
   }
 
   #onExit(code: number | null, signal: NodeJS.Signals | null): void {
     if (this.#closed) return;
+    const cut = this.#interrupted ? 'cancelled' : 'failed';
     this.#closed = true;
     this.#steers.close();
     this.#clearTurnDeadline();
@@ -2027,7 +2038,7 @@ export class CodexDriver implements AgentDriver {
     this.#clearCommandOutputs();
     for (const pending of [...this.#pendingApprovals.values()]) pending.cancel();
     this.#peer?.fail(new Error('Codex app-server exited'));
-    try { this.#endCompactions('failed'); }
+    try { this.#endCompactions(cut); }
     finally { this.#events.onExit?.(code, signal); }
   }
 

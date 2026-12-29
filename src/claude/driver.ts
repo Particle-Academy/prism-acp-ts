@@ -706,8 +706,8 @@ export class ClaudeDriver {
   readonly #events: ClaudeDriverEvents;
   readonly #framer = new NdjsonFramer();
   readonly #mapper: ClaudeToAcp;
-  /** The `result` frames of turns that a cancel ended. */
-  readonly #cancelledResults = new WeakSet<object>();
+  /** The status frames that came while an interrupt of ours stood. Noted as they come: they are mapped after the batch. */
+  readonly #interruptedStatus = new WeakSet<object>();
   #child: ChildProcess | null = null;
   #io: ProviderIo | ChildProcess | null = null;
   #provider: ProviderProcess | null = null;
@@ -835,7 +835,7 @@ export class ClaudeDriver {
     }
     this.#mapper = new ClaudeToAcp(this.#options.cwd, {
       rateLimitsSupported: options.credentials?.mode !== 'apiKey',
-      cancelled: result => this.#cancelledResults.has(result as object),
+      interrupted: frame => this.#interruptedStatus.has(frame as object),
     });
     this.#events = events;
   }
@@ -1279,6 +1279,7 @@ export class ClaudeDriver {
     const timer = setTimeout(() => { if (this.#interrupt?.id === id) { this.#cancelMismatch(); this.#flushOutcomes(); } }, 30_000);
     timer.unref();
     this.#interrupt = { id, targets, received: false, timer };
+    this.#mapper.interruptCompaction();
     const request = encodeLine({
       type: 'control_request',
       request_id: id,
@@ -1723,9 +1724,7 @@ export class ClaudeDriver {
       }
       acceptedFrames.push(frame);
       this.#failures.observe(frame.value);
-      // Asked before anything below settles a turn, which can end the interrupt.
-      if (outcome !== null && ((this.#interrupt !== null && interruptedOutcomeOf(frame.value) !== null)
-        || (id !== undefined && this.#endOf(id, outcome).stopReason === 'cancelled'))) this.#cancelledResults.add(frame.value as object);
+      if (isObject(frame.value) && frame.value.subtype === 'status' && this.#cancelling) this.#interruptedStatus.add(frame.value);
       if (outcome !== null && unsolicited) this.#endUnsolicited(frame.value, outcome);
       if (outcome !== null && id !== undefined) {
         const interrupted = this.#interrupt?.targets.has(id) ? interruptedOutcomeOf(frame.value) : null;

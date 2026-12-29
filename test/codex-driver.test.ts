@@ -143,8 +143,8 @@ class FakeTransport implements CodexTransport {
     this.#handlers.onFrame(value);
   }
 
-  exit(): void {
-    this.#handlers.onExit(0, null);
+  exit(code: number | null = 0, signal: NodeJS.Signals | null = null): void {
+    this.#handlers.onExit(code, signal);
   }
 }
 
@@ -601,7 +601,7 @@ describe('Codex current app-server compatibility', () => {
       return { driver, transport, seen };
     }
 
-    it.each([['interrupted', 'cancelled', 'cancelled'], ['failed', 'failed', 'null'], ['completed', 'failed', 'end_turn']])('the turn ends as %s: the compaction as %s, before it', async (turn, status, stopReason) => {
+    it.each([['interrupted', 'failed', 'cancelled'], ['failed', 'failed', 'null'], ['completed', 'failed', 'end_turn']])('the turn ends as %s without a cancel of the host: the compaction as %s, before it', async (turn, status, stopReason) => {
       const s = await compacting();
       s.transport.frame(completed(turn));
       // A completion that comes too late changes nothing, and neither does the exit.
@@ -610,24 +610,47 @@ describe('Codex current app-server compatibility', () => {
       expect(s.seen).toEqual([compaction('in_progress'), compaction(status), `turn ${stopReason}`, 'exit']);
     });
 
-    it('the host cancelled and Codex still reports the turn as completed: cancelled, as the turn', async () => {
+    it.each([['interrupted', 'cancelled'], ['completed', 'cancelled'], ['failed', 'null']])('the host cancelled and the turn ends as %s: cancelled', async (turn, stopReason) => {
       const s = await compacting();
       await s.driver.cancel();
-      s.transport.frame(completed('completed'));
-      expect(s.seen).toEqual([compaction('in_progress'), compaction('cancelled'), 'turn cancelled']);
+      s.transport.frame(completed(turn));
+      expect(s.seen).toEqual([compaction('in_progress'), compaction('cancelled'), `turn ${stopReason}`]);
       s.driver.kill();
     });
 
-    it.each(['exit', 'kill'])('the session ends by %s: failed, before onExit', async (end) => {
+    it('the host cancelled, but the compaction still completes: completed', async () => {
       const s = await compacting();
-      if (end === 'exit') s.transport.exit(); else s.driver.kill();
-      expect(s.seen).toEqual([compaction('in_progress'), compaction('failed'), 'exit']);
+      await s.driver.cancel();
+      for (const frame of [item('item/completed'), completed('interrupted')]) s.transport.frame(frame);
+      expect(s.seen).toEqual([compaction('in_progress'), compaction('completed'), 'turn cancelled']);
+      s.driver.kill();
+    });
+
+    it('Codex refused the cancel: failed, also when it calls the turn interrupted', async () => {
+      const s = await compacting();
+      s.transport.interruptError = { code: -32600, message: 'no' };
+      await expect(s.driver.cancel()).rejects.toThrow();
+      s.transport.frame(completed('interrupted'));
+      expect(s.seen).toEqual([compaction('in_progress'), compaction('failed'), 'turn cancelled']);
+      s.driver.kill();
+    });
+
+    it.each(['exit', 'signal', 'kill', 'stop'])('the session ends by %s: failed, before onExit; after a cancel: cancelled', async (end) => {
+      for (const cut of ['failed', 'cancelled']) {
+        const s = await compacting();
+        if (cut === 'cancelled') await s.driver.cancel();
+        if (end === 'exit') s.transport.exit();
+        else if (end === 'signal') s.transport.exit(null, 'SIGTERM');
+        else if (end === 'kill') s.driver.kill();
+        else await s.driver.stop();
+        expect(s.seen).toEqual([compaction('in_progress'), compaction(cut), 'exit']);
+      }
     });
 
     it('two in one turn: each has its own id, and only the open one is closed', async () => {
       const s = await compacting();
       for (const frame of [item('item/completed'), item('item/completed'), item('item/started', 'second'), completed('interrupted')]) s.transport.frame(frame);
-      expect(s.seen).toEqual([compaction('in_progress'), compaction('completed'), compaction('in_progress', 'second'), compaction('cancelled', 'second'), 'turn cancelled']);
+      expect(s.seen).toEqual([compaction('in_progress'), compaction('completed'), compaction('in_progress', 'second'), compaction('failed', 'second'), 'turn cancelled']);
       s.driver.kill();
     });
 

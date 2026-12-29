@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { ClaudeDriver } from '../src/claude/driver.js';
 import { ClaudeToAcp } from '../src/claude/to-acp.js';
-import { META_COMPACTION, META_COMPACTION_TRIGGER } from '../src/meta.js';
+import { META_COMPACTION, META_COMPACTION_REASON, META_COMPACTION_TRIGGER } from '../src/meta.js';
 import { encodeLine } from '../src/ndjson.js';
 import { launchProvider, prepareProcessTree } from '../src/process-tree.js';
 import { sessionUpdateProblems } from './acp-schema.js';
@@ -13,9 +13,9 @@ import { sessionUpdateProblems } from './acp-schema.js';
 /**
  * A client sees when Claude STARTS to compact its context, not only that it has. Each start gets exactly one end.
  *
- * CAPTURED (claude-compact-turn.json, Claude Code 2.1.301): `compacting`, then `null` with `compact_result: 'success'`,
- * then `compact_boundary`. The other status frames here are written after the code of 2.1.310 and the types of the Agent
- * SDK 0.3.357; they were not captured.
+ * CAPTURED: claude-compact-turn.json, Claude Code 2.1.301. The rows under "the orders recorded with 2.1.358" are REBUILT
+ * from tynn's description of recordings on Linux; they are not the recordings. The other status frames here are written
+ * after the code of 2.1.310 and the types of the Agent SDK 0.3.357.
  */
 vi.mock('../src/process-tree.js', async () => ({ ...await vi.importActual<typeof import('../src/process-tree.js')>('../src/process-tree.js'), launchProvider: vi.fn() }));
 
@@ -127,7 +127,7 @@ afterEach(() => { for (const driver of drivers.splice(0)) driver.kill(); vi.mock
 /** The driver with a CLI played by the test. `seen` holds what the host was told, in order; `ids` the compactions' ids. */
 function session(options: Row = {}, ids: string[] = []) {
   const child = Object.assign(new EventEmitter(), { stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough(), exitCode: null as number | null });
-  const close = () => { if (child.exitCode !== null) return; child.exitCode = 1; child.emit('close', 1, null); };
+  const close = (code: number | null = 1, signal: string | null = null) => { if (child.exitCode !== null) return; child.exitCode = code ?? 1; child.emit('close', code, signal); };
   const sent: Row[] = [], seen: unknown[] = [];
   const say = async (...frames: Row[]) => { child.stdout.write(frames.map(frame => encodeLine(frame)).join('')); await new Promise(resolve => setImmediate(resolve)); };
   const reply = (id: string, response: Row, subtype = 'success') => say({ type: 'control_response', response: { subtype, request_id: id, response } });
@@ -196,14 +196,14 @@ describe('a compaction of Claude that is cut off', () => {
     expect(s.seen).toEqual([start(), update(1, 'completed'), 'turn cancelled aborted_streaming']);
   });
 
-  it('by an abort that nobody asked for, or by an error after a cancel: failed, as the turn', async () => {
+  it('by an abort that the host did not ask for: failed. By an error after its cancel: cancelled, though the turn is an error', async () => {
     const s = await open();
     await s.say(ABORTED);
     expect(s.seen.slice(0, 2)).toEqual([start(), update(1, 'failed')]);
     const other = await open();
     await other.cancel();
     await other.say({ ...ABORTED, terminal_reason: 'model_error' });
-    expect(other.seen.slice(0, 2)).toEqual([start(), update(1, 'failed')]);
+    expect(other.seen.slice(0, 2)).toEqual([start(), update(1, 'cancelled')]);
     expect(other.seen[2]).toMatch(/^turn null /);
   });
 
@@ -213,10 +213,36 @@ describe('a compaction of Claude that is cut off', () => {
     expect(s.seen).toEqual([start(), update(1, 'cancelled'), 'turn cancelled cancel accounting mismatch', 'exit']);
   });
 
-  it.each([['the CLI exits', (s: ReturnType<typeof session>) => { s.close(); }], ['the host kills it', (s: ReturnType<typeof session>) => { s.driver.kill(); }]])('because %s: failed, before the turn and the exit', async (_name, end) => {
+  const ends: [string, (s: ReturnType<typeof session>) => unknown][] = [
+    ['the CLI exits cleanly', s => { s.close(0); }], ['a signal ends the CLI', s => { s.close(null, 'SIGTERM'); }],
+    ['the host kills it', s => { s.driver.kill(); }], ['the host stops it', s => s.driver.stop()],
+  ];
+  it.each(ends)('because %s: failed, before the turn and the exit; after a cancel: cancelled', async (_name, end) => {
+    for (const cut of ['failed', 'cancelled']) {
+      const s = await open();
+      if (cut === 'cancelled') await s.cancel();
+      await end(s);
+      expect(s.seen).toEqual([start(), update(1, cut), 'turn null Claude exited before prompt completion', 'exit']);
+    }
+  });
+
+  it('a compaction that starts after the cancel was sent is cancelled too, one of the next turn is not', async () => {
+    const s = session(), failed = status(null, { compact_result: 'failed', compact_error: 'aborted' });
+    s.driver.prompt('go');
+    await s.cancel();
+    // In one write: the result ends the interrupt before any of these frames is mapped.
+    await s.say(COMPACTING, failed, ABORTED);
+    s.driver.prompt('go');
+    await s.say(COMPACTING, failed, RESULT);
+    const reason = { _meta: { [META_COMPACTION_REASON]: 'aborted' } };
+    expect(s.seen).toEqual([start(), update(1, 'cancelled', reason), 'turn cancelled aborted_streaming', start(2), update(2, 'failed', reason), 'turn end_turn end_turn']);
+  });
+
+  it('success after the cancel was sent is completed', async () => {
     const s = await open();
-    end(s);
-    expect(s.seen).toEqual([start(), update(1, 'failed'), 'turn null Claude exited before prompt completion', 'exit']);
+    await s.cancel();
+    await s.say(WORKED, boundary('manual'), RESULT);
+    expect(s.seen).toEqual([start(), done('manual'), notice('manual'), 'turn cancelled end_turn']);
   });
 
   it('with no prompt open, as when the CLI compacts an idle session: before the exit', async () => {
@@ -237,4 +263,90 @@ describe('a compaction of Claude that is cut off', () => {
     await s.say(COMPACTING, boundary());
     expect(s.seen.slice(1)).toEqual([start(2), done('auto', 2), notice('auto')]);
   });
+});
+
+describe('why a compaction did not succeed', () => {
+  const end = (compact_error: unknown) => mapped(COMPACTING, status(null, { compact_result: 'failed', compact_error })).updates[1];
+
+  it.each(['too_few_groups', 'aborted', 'e2', 'a'.repeat(64)])('a code of the CLI is passed on as it is: %s', code => {
+    expect(end(code)).toEqual(update(1, 'failed', { _meta: { [META_COMPACTION_REASON]: code } }));
+  });
+
+  it.each([['a text'], ['API Error: 400 {"message":"private"}'], ['Too_few_groups'], ['too-few'], ['code' + String.fromCharCode(10)], ['a'.repeat(65)], [''], [7], [null], [undefined], [{ code: 'x' }]])('anything else is not: %j', value => {
+    expect(end(value)).toEqual(update(1, 'failed'));
+  });
+});
+
+describe('the orders recorded with 2.1.358, rebuilt from a description of them', () => {
+  const compacting = status('compacting', { compact_output_chars: 0 });
+  const failed = (compact_error: string) => status(null, { compact_result: 'failed', compact_error });
+  const summary = { type: 'user', isSynthetic: true, parent_tool_use_id: null, message: { role: 'user', content: 'summary' } };
+  const assistant = (text: string) => ({ type: 'assistant', parent_tool_use_id: null, message: { id: `msg_${text}`, role: 'assistant', content: [{ type: 'text', text }] } });
+  const init = { type: 'system', subtype: 'init', session_id: 's', tools: [], mcp_servers: [] };
+  const toolResult = { type: 'user', parent_tool_use_id: null, message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 't', content: 'ok' }] } };
+  const automatic = [compacting, WORKED, boundary('auto'), summary];
+  const ended = 'turn end_turn end_turn';
+
+  it.each<[string, Row[], unknown[]]>([
+    ['/compact', [compacting, WORKED, init, boundary('manual'), summary, { ...summary, isReplay: true }, RESULT], [start(), done('manual'), notice('manual'), ended]],
+    ['automatic, at the first prompt after a resume', [status('requesting'), ...automatic, assistant('answer'), RESULT], [start(), done('auto'), notice('auto'), ended]],
+    ['automatic, three times in one turn', [...[1, 2, 3].flatMap(() => [toolResult, status('requesting'), ...automatic]), assistant('answer'), RESULT],
+      [...[1, 2, 3].flatMap(id => [start(id), done('auto', id), notice('auto')]), ended]],
+    ['/compact fails', [compacting, failed('API Error: 400 refused'), assistant('API Error: 400 refused'), RESULT], [start(), update(1, 'failed'), ended]],
+    ['automatic fails, and the turn goes on', [compacting, failed('API Error: 400 refused'), assistant('answer'), RESULT], [start(), update(1, 'failed'), ended]],
+    ['/compact with nothing to compact', [assistant('Not enough messages to compact.'), RESULT], [ended]],
+  ])('%s', async (_name, frames, expected) => {
+    const s = session();
+    s.driver.prompt('go');
+    for (const frame of frames) await s.say(frame);
+    s.close(0);
+    expect(s.seen).toEqual([...expected, 'exit']);
+  });
+
+  it.each<[string, Row[], unknown[]]>([
+    ['/compact interrupted', [failed('API Error: Request was aborted.'), assistant('API Error: Request was aborted.'), RESULT], [update(1, 'cancelled'), 'turn cancelled end_turn']],
+    ['automatic interrupted', [failed('aborted'), ABORTED], [update(1, 'cancelled', { _meta: { [META_COMPACTION_REASON]: 'aborted' } }), 'turn cancelled aborted_streaming']],
+  ])('%s by the host is cancelled; the same frames without its interrupt are failed', async (_name, frames, [closing, turn]) => {
+    for (const interrupt of [true, false]) {
+      const s = session();
+      s.driver.prompt('go');
+      await s.say(compacting);
+      if (interrupt) await s.cancel();
+      for (const frame of frames) await s.say(frame);
+      expect(s.seen.slice(0, 2)).toEqual([start(), interrupt ? closing : { ...closing as Row, status: 'failed' }]);
+      expect(s.seen).toHaveLength(3);
+      if (interrupt) expect(s.seen[2]).toBe(turn);
+    }
+  });
+
+  it('SIGTERM: nothing comes after the start, and the driver ends it', async () => {
+    const s = session();
+    s.driver.prompt('go');
+    await s.say(compacting);
+    s.close(null, 'SIGTERM');
+    expect(s.seen).toEqual([start(), update(1, 'failed'), 'turn null Claude exited before prompt completion', 'exit']);
+  });
+});
+
+describe('a real process that ends while it compacts', () => {
+  const fixture = fileURLToPath(new URL('./fixtures/claude-compacting.mjs', import.meta.url));
+
+  it.each<[string, string, (driver: ClaudeDriver) => unknown]>([
+    ['it exits cleanly', 'exit', () => undefined], ['a signal ends it', 'signal', () => undefined],
+    ['the host kills it', 'hold', driver => { driver.kill(); }], ['the host stops it', 'hold', driver => driver.stop({ graceMs: 0 })],
+  ])('%s: the host still gets the end of the compaction, then the turn, then the exit', async (_name, mode, end) => {
+    vi.mocked(launchProvider).mockImplementation((await vi.importActual<typeof import('../src/process-tree.js')>('../src/process-tree.js')).launchProvider);
+    const seen: unknown[] = [], ids: string[] = [];
+    const until = async (count: number) => { await vi.waitFor(() => { expect(seen.length).toBeGreaterThanOrEqual(count); }, { timeout: 15_000, interval: 10 }); };
+    const driver = new ClaudeDriver({ cwd: process.cwd(), binary: process.execPath, binaryArgs: [fixture, mode] }, {
+      onUpdate: value => { seen.push(...about([value], ids)); }, onTurnEnd: outcome => { seen.push(`turn ${outcome.stopReason}`); }, onExit: () => { seen.push('exit'); },
+    });
+    drivers.push(driver);
+    driver.start();
+    driver.prompt('/compact');
+    await until(1);
+    await end(driver);
+    await until(4);
+    expect(seen).toEqual([start(), update(1, 'failed'), 'turn null', 'exit']);
+  }, 30_000);
 });

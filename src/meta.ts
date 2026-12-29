@@ -361,6 +361,14 @@ export const META_COMPACTION = metaKey('compaction');
 export const META_COMPACTION_TRIGGER = metaKey('compaction_trigger');
 
 /**
+ * On the `compaction_update` that ends a compaction of Claude as `failed` or `cancelled`: the CLI's own code for why,
+ * unchanged (such as `too_few_groups`). Only a short code is passed on: lower-case letters, digits and underscores, at
+ * most 64. Absent means that the CLI gave no code, not that there was no reason: its text can hold anything the API
+ * answered, so it is left out.
+ */
+export const META_COMPACTION_REASON = metaKey('compaction_reason');
+
+/**
  * On an `agent_message_chunk`: this text is a built-in command's own output (e.g. "Compacted"), not the model's.
  * Claude wraps it in `<local-command-stdout>`; the tags are removed.
  */

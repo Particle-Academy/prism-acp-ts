@@ -44,6 +44,7 @@ import {
   META_THINKING_TOKENS_ESTIMATE,
   META_UNMAPPED_FRAME,
   META_COMPACTION,
+  META_COMPACTION_REASON,
   META_COMPACTION_TRIGGER,
   META_LOCAL_COMMAND,
   META_MCP_SERVERS,
@@ -102,17 +103,17 @@ export class ClaudeToAcp {
   readonly #cwd: string | undefined;
 
   readonly #rateLimitsSupported: boolean;
-  readonly #cancelled: (result: unknown) => boolean;
+  readonly #interrupted: (frame: unknown) => boolean;
 
   /**
    * A known workspace enables file-relative normalisation; the legacy standalone mapper needs no root.
    * `rateLimitsSupported: false` marks an API-key session, whose rate-limit reading is `unsupported`.
-   * `cancelled` says whether the turn that this `result` frame ends was cancelled by the host: the frame alone cannot.
+   * `interrupted` says whether the host's interrupt of the running turn stood when this frame came: no frame says so.
    */
-  constructor(cwd?: string, options: { readonly rateLimitsSupported?: boolean; readonly cancelled?: (result: unknown) => boolean } = {}) {
+  constructor(cwd?: string, options: { readonly rateLimitsSupported?: boolean; readonly interrupted?: (frame: unknown) => boolean } = {}) {
     this.#cwd = cwd;
     this.#rateLimitsSupported = options.rateLimitsSupported !== false;
-    this.#cancelled = options.cancelled ?? (() => false);
+    this.#interrupted = options.interrupted ?? (() => false);
   }
 
   /** Live content blocks, keyed by the index the CLI assigns them. */
@@ -176,7 +177,7 @@ export class ClaudeToAcp {
         return this.#systemFrame(input);
       case 'result':
         // A turn that ends with its compaction still open cut it off.
-        return [...this.endCompaction(this.#cancelled(input) ? 'cancelled' : 'failed'), ...this.#resultFrame(input)];
+        return [...this.endCompaction(), ...this.#resultFrame(input)];
       case 'rate_limit_event':
         return this.#rateLimit(input);
       case 'assistant':
@@ -209,8 +210,19 @@ export class ClaudeToAcp {
   /** A compaction's post-compaction size in this turn, from `compact_boundary`; cleared at each `result`. */
   #compactedTo: number | null = null;
 
-  /** The compaction that was reported as started and not yet as ended. `reported`: the CLI has said since that it worked. */
-  #compacting: { readonly id: string; reported: boolean } | null = null;
+  /**
+   * The compaction that was reported as started and not yet as ended. `reported`: the CLI has said since that it worked.
+   * `interrupted`: the host has sent an interrupt for its turn.
+   */
+  #compacting: { readonly id: string; reported: boolean; interrupted: boolean } | null = null;
+
+  /**
+   * The host has sent an interrupt. An open compaction that does not succeed after this was cancelled, whatever the CLI
+   * calls it: its own text cannot tell a cancel of the host from an abort of its own.
+   */
+  interruptCompaction(): void {
+    if (this.#compacting !== null) this.#compacting.interrupted = true;
+  }
 
   /**
    * End a compaction that was cut off; nothing without an open one, so each start has exactly one end. The driver calls
@@ -218,25 +230,26 @@ export class ClaudeToAcp {
    * `completed` all the same: that is its own word, only the boundary is missing.
    */
   endCompaction(cut: 'failed' | 'cancelled' = 'failed'): AcpUpdate[] {
-    return this.#closeCompaction(this.#compacting?.reported === true ? 'completed' : cut);
+    return this.#closeCompaction(this.#compacting?.reported === true ? 'completed' : this.#compacting?.interrupted === true ? 'cancelled' : cut);
   }
 
-  #closeCompaction(status: 'completed' | 'failed' | 'cancelled', trigger?: string): AcpUpdate[] {
+  #closeCompaction(status: 'completed' | 'failed' | 'cancelled', meta?: Record<string, unknown>): AcpUpdate[] {
     if (this.#compacting === null) return [];
     const update = { sessionUpdate: 'compaction_update', compactionId: this.#compacting.id, status };
     this.#compacting = null;
-    return [trigger === undefined ? update : withMeta(update, { [META_COMPACTION_TRIGGER]: trigger })];
+    return [meta === undefined ? update : withMeta(update, meta)];
   }
 
   /**
-   * `system/status`, as far as it is about a compaction. The successful order is captured (test/fixtures/
-   * claude-compact-turn.json, 2.1.301): `compacting`, then `null` with `compact_result: 'success'`, then
-   * `compact_boundary`. Read in the code of 2.1.310, not captured: `compacting` comes again every 30 seconds; a failure is
-   * `null` with `compact_result: 'failed'`; one that was skipped or blocked by a hook is a bare `null`; and a changed
-   * permission mode is `null` with `permissionMode`, which says nothing about a compaction. That code sends no status for a
-   * subagent's own compaction; a frame that names a parent call is left alone all the same, and so is a replayed one.
-   * Every other status stays recorded as unmapped, and so does the frame of a failure, which holds the CLI's reason: it is
-   * the CLI's text, so it is not passed on as the update's `error`.
+   * `system/status`, as far as it is about a compaction. RECORDED with 2.1.301 (test/fixtures/claude-compact-turn.json)
+   * and with 2.1.358 on Linux, by /compact and automatic: `compacting`, then `null` with `compact_result: 'success'`, then
+   * `compact_boundary`; a failure, and an interrupt too, is `null` with `compact_result: 'failed'` and a `compact_error`.
+   * READ in the code of 2.1.310, not recorded: `compacting` comes again every 30 seconds; one that was skipped or blocked
+   * by a hook is a bare `null`; and a changed permission mode is `null` with `permissionMode`, which says nothing about a
+   * compaction. That code sends no status for a subagent's own compaction; a frame that names a parent call is left alone
+   * all the same, and so is a replayed one. Every other status stays recorded as unmapped, and so does the frame of a
+   * failure. Its `compact_error` can hold anything the API answered, so only a short code is passed on, and none of it as
+   * the update's `error`.
    */
   #status(input: Record<string, unknown>): AcpUpdate[] {
     if (isOfAnotherThread(input) || input.isReplay === true) return this.#unknown(input);
@@ -246,7 +259,7 @@ export class ClaudeToAcp {
       const before = this.endCompaction();
       // Not a counter: a resumed session has a new mapper, and the id must be unique in the whole session.
       const id = `prism_compaction_${randomUUID()}`;
-      this.#compacting = { id, reported: false };
+      this.#compacting = { id, reported: false, interrupted: this.#interrupted(input) };
       return [...before, { sessionUpdate: 'compaction_update', compactionId: id, status: 'in_progress' }];
     }
     if (input.status !== null || this.#compacting === null) return this.#unknown(input);
@@ -255,7 +268,9 @@ export class ClaudeToAcp {
       return [];
     }
     if (input.compact_result === undefined && (input.permissionMode !== undefined || this.#compacting.reported)) return this.#unknown(input);
-    return [...this.#closeCompaction('failed'), ...this.#unknown(input)];
+    const code = input.compact_result === 'failed' && typeof input.compact_error === 'string' && COMPACT_ERROR_CODE.test(input.compact_error)
+      ? { [META_COMPACTION_REASON]: input.compact_error } : undefined;
+    return [...this.#closeCompaction(this.#compacting.interrupted ? 'cancelled' : 'failed', code), ...this.#unknown(input)];
   }
 
   #syntheticText(message: Record<string, unknown>): AcpUpdate[] {
@@ -551,7 +566,7 @@ export class ClaudeToAcp {
           : 'Compacted the context.';
         return [
           // Only this frame says what started the compaction, so only the end can name it.
-          ...(isOfAnotherThread(input) || input.isReplay === true ? [] : this.#closeCompaction('completed', compaction.trigger ?? undefined)),
+          ...(isOfAnotherThread(input) || input.isReplay === true ? [] : this.#closeCompaction('completed', compaction.trigger ? { [META_COMPACTION_TRIGGER]: compaction.trigger } : undefined)),
           withMeta({ sessionUpdate: 'notice', notice: { level: 'info', message } }, { [META_COMPACTION]: compaction }),
         ];
       }
@@ -1031,6 +1046,9 @@ function generatedMessageId(): string {
 function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
+
+/** A `compact_error` that is a code of the CLI, such as `too_few_groups`, and not a text. */
+const COMPACT_ERROR_CODE = /^[a-z0-9_]{1,64}$/;
 
 /** The frame names the call that spawned a subagent, so it is not about the main conversation. */
 function isOfAnotherThread(input: Record<string, unknown>): boolean {
