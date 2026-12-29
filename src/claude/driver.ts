@@ -491,12 +491,14 @@ export interface TurnOutcome {
    * Set on the end of a turn the CLI started ON ITS OWN, with no prompt of ours behind it (G-313): for example when a
    * background task the agent started (`gh run watch`) finishes after the previous turn settled. Such an outcome names
    * no prompt, so `turnId` is absent; it carries the stop reason, failure and usage like any other. A host must not
-   * answer a pending prompt of its own with it. Only a LIVE turn ends this way -- see ClaudeDriver's result handling.
+   * answer a pending prompt of its own with it. It takes live output before the result, or a result the CLI marks as a
+   * task notification that is not empty -- see ClaudeDriver's result handling.
    */
   readonly unsolicited?: true;
   /**
    * The driver-generated id of the self-started turn this outcome ends, set with `unsolicited`. A prompt of ours the
-   * CLI folded into that turn names it as `foldedInto`. It is never a prompt id.
+   * CLI only LISTS in that turn's result names it as `foldedInto`. A prompt the result names as its own ends as an
+   * ordinary turn, and this turn is then not reported. It is never a prompt id.
    */
   readonly unsolicitedTurnId?: string;
 }
@@ -718,7 +720,7 @@ export class ClaudeDriver {
   /** Unfinished accepted prompts; a consistency backstop, not prompt identity. */
   #turnsInFlight = 0;
   /** In submission order, including settled queued prompts awaiting an earlier result. */
-  readonly #turns = new Map<string, { outcome: TurnOutcome | null; started: boolean; lifecycleCancelled: boolean }>();
+  readonly #turns = new Map<string, { outcome: TurnOutcome | null; started: boolean; lifecycleCancelled: boolean; deadline?: ReturnType<typeof setTimeout> }>();
   readonly #writtenTurns = new Set<string>();
   /**
    * The CLI is running a turn of its OWN (G-313): live output arrived after the last accepted result while no prompt
@@ -1298,6 +1300,7 @@ export class ClaudeDriver {
     const turn = this.#turns.get(id);
     if (turn === undefined || turn.outcome !== null) return;
     turn.outcome = { ...outcome, turnId: id };
+    clearTimeout(turn.deadline);
     this.#writtenTurns.delete(id);
     this.#turnsInFlight -= 1;
     // Callback consumers have no UUID field: preserve the order they submitted prompts.
@@ -1319,6 +1322,21 @@ export class ClaudeDriver {
       }
     }
     finally { this.#flushingOutcomes = false; }
+  }
+
+  /**
+   * The turn that ran when a cancel came was the CLI's own, and its result does not account for this prompt. Its own
+   * result may still be on its way; if none comes in time, it was folded without a word and would stay open for ever.
+   * Set once for each prompt, so no later turn and no further cancel puts it off. #settleTurn clears it.
+   */
+  #expectResult(id: string): void {
+    const turn = this.#turns.get(id);
+    if (turn === undefined || turn.outcome !== null || turn.deadline !== undefined) return;
+    turn.deadline = setTimeout(() => {
+      // After stop() or kill() the exit of the CLI ends the prompt.
+      if (turn.outcome === null && !this.#approvalStopped) { this.#cancelMismatch(); this.#flushOutcomes(); }
+    }, 30_000);
+    turn.deadline.unref();
   }
 
   #cancelMismatch(): void {
@@ -1735,7 +1753,14 @@ export class ClaudeDriver {
    *
    * MEASURED with Claude Code 2.1.358: after a resume with cut background work the CLI sends one or two of them with
    * `num_turns: 0`, each behind a system/init of its own, whether or not a prompt was written; a background task that
-   * finishes later gives one with `num_turns: 1`. The results of prompts had no `origin`.
+   * finishes later gives one with `num_turns: 1`.
+   *
+   * MEASURED on Linux with 2.1.310 and 2.1.358, a prompt written while a background turn runs. When that turn makes
+   * another request to the model, it takes the prompt in: ONE result, marked, that names the prompt as its own, and the
+   * prompt ends as an ordinary turn. When it does not, TWO results: a marked one that names no prompt, then the
+   * prompt's own without an `origin`, less than a second later. `queued_turn_count` is 0 in all of them, also while the
+   * prompt still waits, so it is not used. NOT measured: Windows, the versions between, several prompts at once, a
+   * background turn that failed or was cancelled.
    *
    * 'empty': a success, no turn ran and no output of one came before it, so there is nothing to report. 'turn':
    * everything else, also a frame that reports an error, whose list names a prompt of ours, or whose list cannot be
@@ -1752,8 +1777,9 @@ export class ClaudeDriver {
 
   /**
    * End a turn the CLI started itself (G-313). Its outcome names no prompt (`unsolicited`, no `turnId`) and is
-   * delivered ahead of any prompt it settles, as a joined turn is in a fold. A prompt of ours written while it ran and
-   * folded into it is named in its `user_message_uuids`, and settles with `foldedInto` this turn's generated id, under
+   * delivered ahead of any prompt it settles, as a joined turn is in a fold. A result that names a prompt of ours as its
+   * own never comes here: that is how the CLI normally ends a turn that took a prompt in (see #taskNotification). A
+   * prompt that is only listed in its `user_message_uuids` settles with `foldedInto` this turn's generated id, under
    * the G-266 rules: only our own unsettled prompts settle, and an untrustworthy list folds nothing.
    */
   #endUnsolicited(frame: unknown, outcome: TurnOutcome): void {
@@ -1772,6 +1798,10 @@ export class ClaudeDriver {
     for (const other of folded) this.#settleTurn(other, { ...final, foldedInto: turn });
     if (wasInterruptTarget && this.#interrupt?.received === true && [...this.#interrupt.targets].some(target => this.#writtenTurns.has(target))) {
       this.#cancelMismatch();
+    }
+    // Aborted, or ended after the receipt: this turn was the one the interrupt met, so a target still open was not.
+    if (interrupt !== null && (interrupted !== null || interrupt.received)) {
+      for (const target of interrupt.targets) if (this.#writtenTurns.has(target)) this.#expectResult(target);
     }
     if (covered === null) this.#events.onProtocolError?.('result user_message_uuids is malformed or omits its own prompt; folded prompts not settled', { recoverable: true });
   }

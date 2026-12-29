@@ -35,7 +35,8 @@ const drivers: ClaudeDriver[] = [];
 beforeAll(async () => { await prepareProcessTree(); }, 60_000);
 afterEach(() => { for (const driver of drivers.splice(0)) driver.kill(); vi.useRealTimers(); vi.mocked(launchProvider).mockReset(); });
 
-function session() {
+/** `lingers`: the CLI is still there after stop() and kill(), until close(). */
+function session({ lingers = false } = {}) {
   const child = Object.assign(new EventEmitter(), { stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough(), exitCode: null as number | null });
   const close = () => { if (child.exitCode !== null) return; child.exitCode = 1; child.emit('close', 1, null); };
   const sent: Row[] = [], outcomes: TurnOutcome[] = [], errors: string[] = [], updates: Row[] = [];
@@ -51,15 +52,16 @@ function session() {
       if (frame.request?.subtype === 'initialize') void say({ type: 'control_response', response: { subtype: 'success', request_id: frame.request_id, response: { models: [], claude_code_version: '2.1.358' } } });
     }
   });
-  const stop = async () => { close(); return { graceful: false, treeVerified: true, treeEmpty: true, treeSurvivors: 0, mayHaveUntrackedSurvivors: true, untrackedClasses: [] }; };
-  vi.mocked(launchProvider).mockReturnValue({ child, started: Promise.resolve({ providerPid: 1, supervisorPid: 2, containment: { kind: 'process-group' } }), stop, kill: close } as never);
+  const end = () => { if (!lingers) close(); };
+  const stop = async () => { end(); return { graceful: false, treeVerified: true, treeEmpty: true, treeSurvivors: 0, mayHaveUntrackedSurvivors: true, untrackedClasses: [] }; };
+  vi.mocked(launchProvider).mockReturnValue({ child, started: Promise.resolve({ providerPid: 1, supervisorPid: 2, containment: { kind: 'process-group' } }), stop, kill: end } as never);
   const driver = new ClaudeDriver({ cwd: process.cwd() }, {
     onTurnEnd: outcome => { outcomes.push(outcome); }, onProtocolError: reason => { errors.push(reason); }, onUpdate: update => { updates.push(update as never); },
   });
   drivers.push(driver);
   driver.start();
   return {
-    driver, say, outcomes, errors,
+    driver, say, close, outcomes, errors,
     interrupts: () => sent.filter(frame => frame.request?.subtype === 'interrupt'),
     /** Updates made from a result: its usage, or the notice that there is none to give. */
     reports: () => updates.filter(update => update.sessionUpdate === 'usage_update' || update.notice?.message === 'turn complete').length,
@@ -126,6 +128,153 @@ describe('empty task-notification results (G-963)', () => {
     await s.say(output('background'), EMPTY[0]);
     expect(s.outcomes).toEqual([{ ...unsolicited, raw: null }]);
   });
+});
+
+describe('a cancel while a background turn runs that does not name the prompt', () => {
+  type Session = ReturnType<typeof session>;
+  const ABORTED = { ...HELPER, subtype: 'error_during_execution', is_error: true, stop_reason: null, terminal_reason: 'aborted_streaming', result: null };
+  const aborted = { ...unsolicited, stopReason: 'cancelled', raw: 'aborted_streaming' };
+  const uncertain = (turnId: string) => ({ stopReason: 'cancelled', isError: false, raw: 'cancel accounting mismatch', turnId });
+  const receipt = (s: Session, cancelled: string[] = []) => ({ type: 'control_response', response: { subtype: 'success', request_id: s.interrupts().at(-1)!.request_id, response: { cancelled, still_queued: [] } } });
+  /** A background turn runs, the CLI starts the prompt inside it, and the host cancels. */
+  const folded = async (setup?: { lingers: boolean }) => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const s = session(setup);
+    await s.say(INIT, output('background'));
+    const prompt = s.driver.prompt('go');
+    await s.say({ type: 'command_lifecycle', command_uuid: prompt, state: 'started' });
+    await s.driver.cancel();
+    expect(s.interrupts()).toHaveLength(1);
+    return { s, prompt };
+  };
+  const orders: [string, (s: Session) => Row[]][] = [
+    ['after the receipt', s => [receipt(s), ABORTED]],
+    ['before the receipt', s => [ABORTED, receipt(s)]],
+  ];
+
+  it.each(orders)('stops the uncertain session after 30 seconds, with the aborted result %s', async (_name, frames) => {
+    const { s, prompt } = await folded();
+    await s.say(...frames(s));
+    vi.advanceTimersByTime(29_999);
+    expect(s.outcomes).toEqual([aborted]);
+    expect(s.errors).toEqual([]);
+    vi.advanceTimersByTime(1);
+    expect(s.outcomes).toEqual([aborted, uncertain(prompt)]);
+    expect(s.errors).toEqual(['cancel state uncertain; driver stopped']);
+    expect(() => s.driver.prompt('more')).toThrow(expect.objectContaining({ code: 'claude_cancel_state_uncertain' }));
+  });
+
+  it.each(orders)('takes the result of the prompt itself inside that time and goes on, with the aborted result %s', async (_name, frames) => {
+    const { s, prompt } = await folded();
+    await s.say(...frames(s));
+    vi.advanceTimersByTime(29_999);
+    await s.say({ ...ABORTED, origin: undefined, user_message_uuid: prompt, user_message_uuids: [prompt] });
+    const own = { stopReason: 'cancelled', isError: false, raw: 'aborted_streaming', turnId: prompt };
+    expect(s.outcomes).toEqual([aborted, own]);
+    vi.advanceTimersByTime(60_000);
+    const next = s.driver.prompt('next');
+    await s.say(RESULT);
+    expect(s.outcomes).toEqual([aborted, own, ended(next)]);
+    expect(s.errors).toEqual([]);
+  });
+
+  it('does the same when the background turn still ends normally after the receipt', async () => {
+    const { s, prompt } = await folded();
+    await s.say(receipt(s), HELPER);
+    expect(s.outcomes).toEqual([unsolicited]);
+    vi.advanceTimersByTime(30_000);
+    expect(s.outcomes).toEqual([unsolicited, uncertain(prompt)]);
+  });
+
+  it('is not put off by a second aborted background turn', async () => {
+    const { s, prompt } = await folded();
+    await s.say(receipt(s), ABORTED);
+    vi.advanceTimersByTime(20_000);
+    await s.say(ABORTED);
+    vi.advanceTimersByTime(10_000);
+    expect(s.outcomes).toEqual([aborted, aborted, uncertain(prompt)]);
+  });
+
+  it('is not put off by a further cancel for a new prompt', async () => {
+    const { s, prompt } = await folded();
+    await s.say(receipt(s), ABORTED);
+    vi.advanceTimersByTime(20_000);
+    const next = s.driver.prompt('next');
+    await s.driver.cancel();
+    expect(s.interrupts()).toHaveLength(2);
+    await s.say(receipt(s, [next]));
+    vi.advanceTimersByTime(10_000);
+    // Ends come in the order of the prompts, so the dropped one waited.
+    expect(s.outcomes).toEqual([aborted, uncertain(prompt), { stopReason: 'cancelled', isError: false, raw: 'dropped by cancel', turnId: next }]);
+  });
+
+  it('lets a new prompt end with its own result meanwhile', async () => {
+    const { s, prompt } = await folded();
+    await s.say(receipt(s), ABORTED);
+    const next = s.driver.prompt('next');
+    await s.say(output('answer'), { ...RESULT, user_message_uuid: next, user_message_uuids: [next] });
+    expect(s.outcomes).toEqual([aborted]);
+    vi.advanceTimersByTime(30_000);
+    expect(s.outcomes).toEqual([aborted, uncertain(prompt), ended(next)]);
+  });
+
+  it.each(['stop', 'kill'] as const)('says nothing more once the host has called %s(), and the exit ends the prompt', async how => {
+    const { s, prompt } = await folded({ lingers: true });
+    await s.say(receipt(s), ABORTED);
+    void s.driver[how]();
+    vi.advanceTimersByTime(60_000);
+    expect(s.outcomes).toEqual([aborted]);
+    s.close();
+    expect(s.outcomes).toEqual([aborted, { stopReason: null, isError: true, raw: 'Claude exited before prompt completion', turnId: prompt }]);
+    expect(s.errors).toEqual([]);
+  });
+});
+
+/**
+ * The results of Claude Code 2.1.310 and 2.1.358 on Linux, both the same; only the run id and the text are made up. The
+ * prompt is written while a background turn runs.
+ */
+describe('a prompt written while a background turn runs, with the measured results', () => {
+  const MEASURED = { type: 'result', subtype: 'success', is_error: false, num_turns: 1, stop_reason: 'end_turn', terminal_reason: 'completed', queued_turn_count: 0, result_index: 1, result: 'text' };
+  const origin = { kind: 'task-notification', producer: 'session-task', runId: 'run-1' };
+  const moments: [string, boolean][] = [['at its first output', true], ['before any output', false]];
+  const written = async (late: boolean) => {
+    const s = session();
+    await s.say(INIT, ...(late ? [output('background')] : []));
+    const prompt = s.driver.prompt('go');
+    if (!late) await s.say(output('background'));
+    return { s, prompt, own: { user_message_uuid: prompt, user_message_uuids: [prompt] } };
+  };
+
+  it.each(moments)('ends once, as an ordinary turn, when the background turn takes it in: written %s', async (_name, late) => {
+    const { s, prompt, own } = await written(late);
+    await s.say(output('both'), { ...MEASURED, num_turns: 2, origin, ...own });
+    expect(s.outcomes).toEqual([ended(prompt)]);
+    expect(s.outcomes[0]).not.toHaveProperty('foldedInto');
+    // Nothing is left over for the next prompt.
+    const next = s.driver.prompt('next');
+    await s.say(output('answer'), { ...MEASURED, result_index: 2, user_message_uuid: next, user_message_uuids: [next] });
+    expect(s.outcomes).toEqual([ended(prompt), ended(next)]);
+    expect(s.errors).toEqual([]);
+  });
+
+  it.each(moments)('ends once, with its own result after the unsolicited end, when it does not: written %s', async (_name, late) => {
+    const { s, prompt, own } = await written(late);
+    await s.say({ ...MEASURED, origin });
+    expect(s.outcomes).toEqual([unsolicited]);
+    await s.say(output('answer'), { ...MEASURED, ...own, result_index: 2 });
+    expect(s.outcomes).toEqual([unsolicited, ended(prompt)]);
+    expect(s.errors).toEqual([]);
+  });
+});
+
+it('a background turn whose result names the prompt as its own ends as an ordinary turn of that prompt', async () => {
+  const s = session();
+  await s.say(INIT, output('background'));
+  const prompt = s.driver.prompt('go');
+  await s.say({ type: 'command_lifecycle', command_uuid: prompt, state: 'started' }, { ...HELPER, user_message_uuid: prompt, user_message_uuids: [prompt] });
+  expect(s.outcomes).toEqual([ended(prompt)]);
+  expect(s.outcomes[0]).not.toHaveProperty('foldedInto');
 });
 
 describe('task-notification results that report an error (G-963)', () => {

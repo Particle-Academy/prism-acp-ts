@@ -2149,9 +2149,24 @@ until the session is closed (see [below](#ending-a-session-ends-its-process-tree
       driver-generated `unsolicitedTurnId`. It carries the stop reason and
       failure like any other outcome, and its usage arrives first as a
       `usage_update`.
-    - A prompt you write while that turn runs can be folded into it. It then
-      ends with `foldedInto: <unsolicitedTurnId>`, under the same rules as
-      any fold. Later turn ends are not held behind it.
+    - A prompt you write while that turn runs is normally taken in by it when
+      the turn makes another request to the model. Claude Code then sends one
+      result, which names your prompt as its own. Your prompt ends as an
+      ordinary turn, without `foldedInto` and without an unsolicited end.
+    - When the turn makes no further request, the unsolicited end comes first
+      and your prompt then ends with its own result.
+    - Both were measured on Linux with Claude Code 2.1.310 and 2.1.358. Not
+      measured: Windows, the versions between, several prompts at once, and a
+      background turn that fails or is cancelled.
+    - If the result only lists your prompt in `user_message_uuids`, the prompt
+      ends with `foldedInto: <unsolicitedTurnId>`, under the same rules as any
+      fold. Later turn ends are not held behind it.
+    - If you cancelled and that turn's result does not name your prompt, the
+      driver waits 30 seconds for the prompt's own result. Without one it
+      fails closed, as for any cancel accounting mismatch.
+    - Known limit: after `endInput()`, Claude Code can hold results back while
+      background work runs. A failed prompt can then carry the `failure` of a
+      background turn.
     - Only a LIVE turn ends this way: model output (a streamed delta, or an
       assistant message not marked as a replay) must arrive after the last
       result while no prompt of yours is in flight. A result with no such
