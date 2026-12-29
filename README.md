@@ -2095,7 +2095,11 @@ until the session is closed (see [below](#ending-a-session-ends-its-process-tree
     embedders use. Without `cancel_queued`, a notice written during a turn ran
     after Stop. With it, the CLI dropped the notice without emitting a result.
     Each prompt now has a fresh UUID: receipt-listed UUIDs end locally with
-    `cancelled`; the active prompt ends through its own result. Callbacks keep
+    `cancelled`; the active prompt ends through its own result. If that result
+    says that the turn had finished anyway, the prompt still ends `cancelled`,
+    and `raw` keeps Claude Code's own reason, such as `end_turn`. The text you
+    already received is real output, but not an answer the person waited for. A
+    turn that failed stays an error with its `failure`. Callbacks keep
     submission order. A new prompt written after cancel can still run normally.
     Lifecycle metadata is consumed silently and never ends a prompt by itself.
     If a receipt leaves more than one open prompt of its interrupt unnamed, each

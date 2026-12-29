@@ -484,7 +484,8 @@ export interface TurnOutcome {
    * Set when the CLI FOLDED this prompt into another turn that was already running, instead of running it as a turn
    * of its own: the turnId of the turn it joined (G-266). The joined turn's result names every prompt it covered
    * (`user_message_uuids`), and this outcome is settled from that list and nothing else, never from a timeout. The
-   * other fields repeat the joined turn's outcome, because this prompt's content was handled by that turn.
+   * other fields repeat the joined turn's outcome, because this prompt's content was handled by that turn. Only
+   * `stopReason` can differ: each prompt that was open at a cancel() ends cancelled, and no other one.
    */
   readonly foldedInto?: string;
   /**
@@ -1296,6 +1297,16 @@ export class ClaudeDriver {
     this.#interrupt = null;
   }
 
+  /**
+   * How a prompt of ours ends with this outcome of the turn it was in. A prompt that was open when the host cancelled
+   * ends cancelled, also when the turn finished before the interrupt reached it: the CLI can send the refusal of an open
+   * question to the model and end the turn first. `raw` keeps the CLI's own reason. An error stays an error. Asked for
+   * each prompt by itself: a prompt written after the cancel can be folded into the cancelled turn.
+   */
+  #endOf(id: string, outcome: TurnOutcome): TurnOutcome {
+    return outcome.isError || this.#interrupt?.targets.has(id) !== true ? outcome : { ...outcome, stopReason: 'cancelled' };
+  }
+
   #settleTurn(id: string, outcome: TurnOutcome): void {
     const turn = this.#turns.get(id);
     if (turn === undefined || turn.outcome !== null) return;
@@ -1709,12 +1720,12 @@ export class ClaudeDriver {
         const final = settled.isError && failure !== undefined ? { ...settled, failure } : settled;
         const covered = coveredPromptsOf(frame.value, id);
         const wasInterruptTarget = this.#interrupt?.targets.has(id) === true;
-        this.#settleTurn(id, final);
+        this.#settleTurn(id, this.#endOf(id, final));
         // G-266, measured on Claude Code 2.1.325 (scripts/probe-claude-fold.mjs): a prompt written while a turn runs
         // can be FOLDED into that turn. It then gets no result of its own; the joined turn's result lists it in
         // user_message_uuids. Only our own unsettled prompts are settled from the list; a foreign id consumes nothing.
         for (const other of covered ?? []) {
-          if (other !== id && this.#writtenTurns.has(other)) this.#settleTurn(other, { ...final, foldedInto: id });
+          if (other !== id && this.#writtenTurns.has(other)) this.#settleTurn(other, { ...this.#endOf(other, final), foldedInto: id });
         }
         // After an accepted interrupt, the interrupted turn's result must account for every target the receipt did
         // not. One left over would wait forever, so the state is uncertain: fail closed, as cancel already does.
@@ -1795,7 +1806,7 @@ export class ClaudeDriver {
     const final = settled.isError && failure !== undefined ? { ...settled, failure } : settled;
     const turn = randomUUID();
     this.#pendingOutcomes.push({ ...final, unsolicited: true, unsolicitedTurnId: turn });
-    for (const other of folded) this.#settleTurn(other, { ...final, foldedInto: turn });
+    for (const other of folded) this.#settleTurn(other, { ...this.#endOf(other, final), foldedInto: turn });
     if (wasInterruptTarget && this.#interrupt?.received === true && [...this.#interrupt.targets].some(target => this.#writtenTurns.has(target))) {
       this.#cancelMismatch();
     }

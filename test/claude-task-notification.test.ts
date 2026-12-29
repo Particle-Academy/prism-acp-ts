@@ -130,7 +130,7 @@ describe('empty task-notification results (G-963)', () => {
   });
 });
 
-describe('a cancel while a background turn runs that does not name the prompt', () => {
+describe('a cancel while a background turn runs', () => {
   type Session = ReturnType<typeof session>;
   const ABORTED = { ...HELPER, subtype: 'error_during_execution', is_error: true, stop_reason: null, terminal_reason: 'aborted_streaming', result: null };
   const aborted = { ...unsolicited, stopReason: 'cancelled', raw: 'aborted_streaming' };
@@ -216,6 +216,33 @@ describe('a cancel while a background turn runs that does not name the prompt', 
     expect(s.outcomes).toEqual([aborted]);
     vi.advanceTimersByTime(30_000);
     expect(s.outcomes).toEqual([aborted, uncertain(prompt), ended(next)]);
+  });
+
+  /** The background turn had finished before the interrupt reached it. */
+  const finished = (turnId: string) => ({ stopReason: 'cancelled', isError: false, raw: 'end_turn', turnId });
+
+  it('ends the prompt cancelled when the turn took it in as its own and finished', async () => {
+    const { s, prompt } = await folded();
+    await s.say(receipt(s), { ...HELPER, user_message_uuid: prompt, user_message_uuids: [prompt] });
+    vi.advanceTimersByTime(60_000);
+    expect(s.outcomes).toEqual([finished(prompt)]);
+    expect(s.errors).toEqual([]);
+  });
+
+  it('ends only the prompt cancelled when the finished turn just lists it', async () => {
+    const { s, prompt } = await folded();
+    await s.say(receipt(s), { ...HELPER, user_message_uuid: 'cli-own', user_message_uuids: ['cli-own', prompt] });
+    vi.advanceTimersByTime(60_000);
+    expect(s.outcomes).toEqual([unsolicited, { ...finished(prompt), foldedInto: s.outcomes[0]?.unsolicitedTurnId }]);
+    expect(s.errors).toEqual([]);
+  });
+
+  it('ends only the prompt cancelled when both turns finish, one after the other', async () => {
+    const { s, prompt } = await folded();
+    await s.say(receipt(s), HELPER, { ...RESULT, user_message_uuid: prompt, user_message_uuids: [prompt] });
+    vi.advanceTimersByTime(60_000);
+    expect(s.outcomes).toEqual([unsolicited, finished(prompt)]);
+    expect(s.errors).toEqual([]);
   });
 
   it.each(['stop', 'kill'] as const)('says nothing more once the host has called %s(), and the exit ends the prompt', async how => {

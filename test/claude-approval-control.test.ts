@@ -48,6 +48,8 @@ interface Setup {
   asked?: (id: string) => void;
   stderr?: (text: string) => void;
   turnEnd?: () => void;
+  /** Runs inside each update. */
+  update?: () => void;
   /** Collects what the host is told, in order. */
   order?: string[];
   version?: string;
@@ -98,7 +100,7 @@ async function session(setup: Setup = {}) {
     ...(setup.prompts === null ? {} : { permissionPrompts: { tools, ...setup.prompts } }),
     ...setup.options,
   } as ClaudeDriverOptions, {
-    onExit: () => { setup.order?.push('exit'); }, onStderr: text => { setup.stderr?.(text); }, onProtocolError: (reason, detail) => { setup.order?.push('problem'); errors.push(reason); if (detail !== undefined) details.push(detail); setup.problem?.(); }, onTurnEnd: outcome => { setup.order?.push(`turn ${String(outcome.pluginGuard?.noToolRan)}`); outcomes.push(outcome); setup.turnEnd?.(); }, onUpdate: update => { updates.push(update as never); },
+    onExit: () => { setup.order?.push('exit'); }, onStderr: text => { setup.stderr?.(text); }, onProtocolError: (reason, detail) => { setup.order?.push('problem'); errors.push(reason); if (detail !== undefined) details.push(detail); setup.problem?.(); }, onTurnEnd: outcome => { setup.order?.push(`turn ${String(outcome.pluginGuard?.noToolRan)}`); outcomes.push(outcome); setup.turnEnd?.(); }, onUpdate: update => { updates.push(update as never); setup.update?.(); },
     ...(setup.ask === null ? {} : { onRequestPermission: setup.ask ?? (request => new Promise<PermissionOutcome>(answer => { asks.push({ request, answer }); })) }),
   });
   drivers.push(driver);
@@ -1215,6 +1217,143 @@ describe('a new turn while the receipt of a cancel is still on its way', () => {
     await s.pass(1_000);
     expect([s.errors, s.ends()]).toEqual([[UNCERTAIN], ['aborted_streaming', 'cancel accounting mismatch']]);
     expect(s.stop).toHaveBeenCalled();
+  });
+});
+
+describe('a cancelled turn that finishes before the interrupt reaches it', () => {
+  const NORMAL = { type: 'result', subtype: 'success', is_error: false, terminal_reason: 'completed', stop_reason: 'end_turn', result: 'done' };
+  const ABORTED = { type: 'result', subtype: 'error_during_execution', is_error: true, terminal_reason: 'aborted_streaming', stop_reason: null };
+  /** Cancelled for the host, while `raw` says that the CLI had finished the turn. */
+  const cancelled = (turnId: string) => ({ stopReason: 'cancelled', isError: false, raw: 'end_turn', turnId });
+  const ended = (turnId: string) => ({ stopReason: 'end_turn', isError: false, raw: 'end_turn', turnId });
+  const delta = (text: string) => ({ type: 'stream_event', event: { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text } } });
+  const open = async (setup: Setup = { prompts: null }) => {
+    const s = await session(setup);
+    const interrupts = () => s.child.sent.filter(f => f.request?.subtype === 'interrupt');
+    return {
+      ...s, interrupts,
+      prompt: async (text = 'go') => { const id = s.driver.prompt(text); await flush(); return id; },
+      started: async (id: string) => { s.cli.say({ type: 'command_lifecycle', state: 'started', command_uuid: id }); await flush(); },
+      cancel: async () => { await s.driver.cancel(); await flush(); },
+      receipt: async (n = 0) => { s.reply(interrupts()[n]!.request_id, { response: { cancelled: [], still_queued: [] } }); await flush(); },
+      result: async (id: string, more: Row = {}, base: Row = NORMAL) => { s.cli.say({ ...base, user_message_uuid: id, user_message_uuids: [id], ...more }); await flush(); },
+      text: () => s.updates.filter(u => u.sessionUpdate === 'agent_message_chunk').map(u => u.content.text),
+    };
+  };
+
+  it.each([['before', false], ['after', false], ['before', true]] as const)('with a question open: the turn ends %s the receipt (a late yes: %s), and the next prompt runs', async (order, late) => {
+    const s = await open({});
+    const first = await s.prompt();
+    const call = s.cli.callback('t1', cmd('first')); await flush();
+    expect(s.asks).toHaveLength(1);
+    await s.cancel();
+    if (late) { s.asks[0]!.answer(YES); await flush(); }
+    if (order === 'after') await s.receipt();
+    await s.result(first);
+    if (order === 'before') await s.receipt();
+    expect(s.outcomes).toEqual([cancelled(first)]);
+    // The refusal is the only answer the CLI ever got to its question.
+    expect(s.answers(call).map(a => a.response.hookSpecificOutput.permissionDecision)).toEqual(['deny']);
+    const next = await s.prompt('next');
+    await s.result(next);
+    expect(s.outcomes).toEqual([cancelled(first), ended(next)]);
+    expect([s.interrupts().length, s.errors, s.stop.mock.calls]).toEqual([1, [], []]);
+  });
+
+  it('without a question: the text comes once, and the turn ends cancelled', async () => {
+    const s = await open();
+    const first = await s.prompt();
+    s.cli.say(delta('Hello')); await flush();
+    await s.cancel();
+    s.cli.say(delta(' there')); await flush();
+    await s.result(first); await s.receipt();
+    expect(s.text()).toEqual(['Hello', ' there']);
+    expect(s.outcomes).toEqual([cancelled(first)]);
+    expect(s.errors).toEqual([]);
+  });
+
+  it('a result that came before the cancel stays what it was', async () => {
+    const s = await open();
+    const first = await s.prompt();
+    await s.result(first);
+    await s.cancel();
+    expect(s.outcomes).toEqual([ended(first)]);
+    expect(s.interrupts()).toEqual([]);
+  });
+
+  it('so does a result in the same chunk as the output from which the host cancels', async () => {
+    let cancel = () => {};
+    const s = await open({ prompts: null, update: () => { cancel(); } });
+    const first = await s.prompt();
+    let calls = 0;
+    cancel = () => { calls += 1; void s.driver.cancel(); };
+    s.child.stdout.write(encodeLine(delta('Hello')) + encodeLine({ ...NORMAL, user_message_uuid: first })); await flush();
+    expect(calls).toBeGreaterThan(0);
+    expect(s.outcomes).toEqual([ended(first)]);
+    expect(s.interrupts()).toEqual([]);
+  });
+
+  it('so does the end of a prompt that waits behind one that is still open', async () => {
+    const s = await open();
+    const first = await s.prompt(), second = await s.prompt('second');
+    await s.result(second);
+    expect(s.outcomes).toEqual([]);
+    await s.cancel(); await s.receipt();
+    await s.result(first, {}, ABORTED);
+    expect(s.outcomes).toEqual([{ stopReason: 'cancelled', isError: false, raw: 'aborted_streaming', turnId: first }, ended(second)]);
+  });
+
+  it('a prompt written after the cancel ends with its own result', async () => {
+    const s = await open();
+    const first = await s.prompt();
+    await s.cancel();
+    const second = await s.prompt('second');
+    await s.result(first); await s.receipt();
+    await s.result(second);
+    expect(s.outcomes).toEqual([cancelled(first), ended(second)]);
+    expect(s.errors).toEqual([]);
+  });
+
+  it('also when it is folded into the cancelled turn', async () => {
+    const s = await open();
+    const first = await s.prompt();
+    await s.cancel();
+    const second = await s.prompt('second');
+    await s.started(second); await s.receipt();
+    await s.result(first, { user_message_uuids: [first, second] });
+    expect(s.outcomes).toEqual([cancelled(first), { ...ended(second), foldedInto: first }]);
+    expect(s.errors).toEqual([]);
+  });
+
+  it('two prompts that were open, in one turn: both end cancelled', async () => {
+    const s = await open();
+    const first = await s.prompt(), second = await s.prompt('second');
+    await s.started(first); await s.started(second);
+    await s.cancel(); await s.receipt();
+    await s.result(first, { user_message_uuids: [first, second] });
+    expect(s.outcomes).toEqual([cancelled(first), { ...cancelled(second), foldedInto: first }]);
+    expect(s.errors).toEqual([]);
+  });
+
+  it('a turn that failed after the cancel stays an error, with its reason', async () => {
+    const s = await open();
+    const first = await s.prompt();
+    await s.cancel(); await s.receipt();
+    s.cli.say({ type: 'assistant', parent_tool_use_id: null, error: 'rate_limit', message: { id: 'm1', role: 'assistant', content: [] } });
+    await s.result(first, { subtype: 'success', is_error: true, stop_reason: null, terminal_reason: 'api_error' });
+    expect(s.outcomes).toEqual([{ stopReason: null, isError: true, raw: null, turnId: first, failure: expect.objectContaining({ reason: 'rate_limit' }) }]);
+  });
+
+  it('two cancels, and both turns finish: both end cancelled', async () => {
+    const s = await open();
+    const first = await s.prompt();
+    await s.cancel();
+    const second = await s.prompt('second');
+    await s.cancel();
+    await s.receipt(0); await s.result(first);
+    await s.started(second); await s.receipt(1); await s.result(second);
+    expect(s.outcomes).toEqual([cancelled(first), cancelled(second)]);
+    expect([s.interrupts().length, s.errors, s.stop.mock.calls]).toEqual([2, [], []]);
   });
 });
 

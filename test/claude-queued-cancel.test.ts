@@ -139,7 +139,8 @@ describe('ClaudeDriver UUID cancellation at the real prompt/cancel process entry
     const s = await two('active');
     await s.driver.cancel(); await until(() => s.outcomes.length >= 2);
     expect(withoutTurnIds(s.outcomes)).toEqual([
-      { stopReason: 'end_turn', isError: false, raw: 'end_turn' },
+      // It was open when the host cancelled, so it ends cancelled although its turn had finished.
+      { stopReason: 'cancelled', isError: false, raw: 'end_turn' },
       { stopReason: 'cancelled', isError: false, raw: 'aborted_streaming' },
     ]);
     await s.driver.cancel(); expect(s.state().interrupts).toHaveLength(1);
