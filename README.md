@@ -1747,6 +1747,16 @@ turn); not clearing it appends the next turn to the previous one.
 `agent_thought_chunk` from a live stream does not carry `messageId` in either
 driver.
 
+### The display Claude's thinking was requested with
+
+An `agent_thought_chunk` of Claude can carry
+`_meta['particle.academy/thinking_display']` (`META_THINKING_DISPLAY`): the
+display its text was requested with, in Claude Code's own word, for example
+`updates`. It does not say how to show the text. It is there only when Claude
+Code names it for that very chunk. Two responses of one turn can differ, and a
+missing key states nothing. Claude Code marks the field as internal, so treat
+any value as possible and expect that it can go away.
+
 ### Why a turn failed
 
 A turn that fails answers `session/prompt` with a JSON-RPC error whose `data`

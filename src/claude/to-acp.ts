@@ -40,6 +40,7 @@ import {
   META_RATE_LIMIT,
   META_RATE_LIMIT_READING,
   META_TASK,
+  META_THINKING_DISPLAY,
   META_THINKING_SIGNATURE,
   META_THINKING_TOKENS_ESTIMATE,
   META_UNMAPPED_FRAME,
@@ -91,6 +92,15 @@ const TOOL_KINDS: Readonly<Record<string, string>> = {
   task: 'think',
   todowrite: 'other',
 };
+
+/** The most of a `thinking_display` that is passed on: it is a short word of Claude Code's. */
+const MAX_THINKING_DISPLAY_CHARS = 64;
+
+/** The thought chunks of one frame, with that frame's own `thinking_display`. Any short text: the values are not ours. */
+function withThinkingDisplay(updates: AcpUpdate[], display: unknown): AcpUpdate[] {
+  if (typeof display !== 'string' || display === '' || display.length > MAX_THINKING_DISPLAY_CHARS) return updates;
+  return updates.map((update) => (update.sessionUpdate === 'agent_thought_chunk' ? withMeta(update, { [META_THINKING_DISPLAY]: display }) : update));
+}
 
 interface BlockState {
   readonly kind: 'text' | 'thinking' | 'tool_use';
@@ -170,7 +180,7 @@ export class ClaudeToAcp {
             this.#noteCall(input.parent_tool_use_id, input.event.usage);
           }
         }
-        return this.#streamEvent(input.event, threadOf(input.parent_tool_use_id));
+        return withThinkingDisplay(this.#streamEvent(input.event, threadOf(input.parent_tool_use_id)), input.thinking_display);
       case 'user':
         return this.#userFrame(input);
       case 'system':

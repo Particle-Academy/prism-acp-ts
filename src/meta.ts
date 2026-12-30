@@ -86,6 +86,13 @@ export const META_THINKING_SIGNATURE = metaKey('thinking_signature');
 /** An ESTIMATE of thinking tokens. Deliberately not merged into measured usage. */
 export const META_THINKING_TOKENS_ESTIMATE = metaKey('thinking_tokens_estimate');
 
+/**
+ * On an `agent_thought_chunk` of Claude: the display its text was requested with, as Claude Code names it. It says nothing
+ * about how to show the text. Only where the frame of that chunk says it: two responses of one turn can differ, and no
+ * key states nothing. Claude Code marks the field as internal, so it can go away.
+ */
+export const META_THINKING_DISPLAY = metaKey('thinking_display');
+
 /** Structured rate-limit detail, alongside the human-readable notice. */
 export const META_RATE_LIMIT = metaKey('rate_limit');
 
