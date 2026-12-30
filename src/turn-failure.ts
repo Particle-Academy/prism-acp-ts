@@ -1,5 +1,5 @@
 import { bindingWindow, readRateLimit } from './claude/rate-limit.js';
-import { REDACTED } from './redact.js';
+import { cleanProviderText } from './provider-text.js';
 import { MAX_PROVIDER_TEXT_CHARS, PROVIDER_TEXT_TRUNCATED, boundProviderText } from './text.js';
 
 /**
@@ -259,7 +259,8 @@ const CODEX_DETAIL_FIELDS: readonly {
 export interface CodexFailureOptions {
   /**
    * Secrets this process holds (the API key Codex was logged in with) to replace with `[redacted]` in provider text
-   * BEFORE it is marked and cut, so a provider that echoes a key never forwards it, whole or in part.
+   * BEFORE it is marked and cut, so a provider that echoes a key never forwards it, whole or in part. Keys, tokens,
+   * logins in addresses, email addresses and account ids are replaced as well, by their form (src/provider-text.ts).
    */
   readonly redact?: readonly string[];
 }
@@ -281,8 +282,7 @@ export function codexFailureOf(error: unknown, options: CodexFailureOptions = {}
   // The code and kind are settled here, from codexErrorInfo alone: nothing the provider wrote below can change them.
   const named = kindOf(CODEX_KINDS, reason);
   const failure: TurnFailure = { reason, kind: named === 'other' ? codexStatusKind(variant) : named };
-  const secrets = (options.redact ?? []).filter((secret) => secret !== '');
-  const clean = (text: string): string => boundProviderText(secrets.reduce((out, secret) => out.split(secret).join(REDACTED), text));
+  const clean = (text: string): string => cleanProviderText(text, options.redact);
   const message = own(error, 'message');
   const providerMessage = typeof message === 'string' && message !== '' ? clean(message) : undefined;
   const providerDetails = codexDetails({ error, info: variant, misalignment: own(error, 'misalignment') }, clean);

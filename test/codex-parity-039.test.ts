@@ -62,12 +62,26 @@ describe('native Codex operations, not model slash emulation', () => {
     ]);
     expect(catalog._meta[META_COMMAND_CATALOG]).toMatchObject({ complete: false, cliVersion: '0.167.0' });
   });
-  it.each(['0.163.0', '0.167.1', '0.168.0-beta.1', 'unknown'])('does not invent support for %s', async version => {
+  it.each(['0.163.0', '0.167.1', '0.168.0-beta.1', 'unknown'])('offers and runs both commands on %s: no version is refused for its number', async version => {
     const { driver, native, updates } = await setup(version);
-    expect(updates.find(u => u.sessionUpdate === 'available_commands_update')?.availableCommands).toBeNull();
-    await expect(driver.runCommand('compact')).rejects.toMatchObject({ code: 'command_unsupported', reason: 'unmeasured_cli' });
-    expect(native.sent.some(f => f.method === 'thread/compact/start')).toBe(false);
+    expect(updates.find(u => u.sessionUpdate === 'available_commands_update')?.availableCommands.map((v: any) => v.name)).toEqual(['compact', 'review']);
+    await driver.runCommand('compact');
+    native.notify('turn/started', { threadId: 'thread-one', turn: { id: 'compact-turn' } }); native.end('compact-turn');
+    await driver.runCommand('review'); native.end('review-turn');
+    expect(native.sent.map(f => f.method).filter(m => m === 'thread/compact/start' || m === 'review/start')).toEqual(['thread/compact/start', 'review/start']);
     driver.prompt('ordinary text'); expect(native.sent.some(f => f.method === 'turn/start')).toBe(true);
+  });
+  // The answer of codex-cli 0.80.0, which has review/start only.
+  it('a Codex without the method: refused on first use, gone from the menu, and the session goes on', async () => {
+    const { driver, native, updates, outcomes } = await setup('0.80.0');
+    native.commandError = { code: -32600, message: 'Invalid request: unknown variant `thread/compact/start`, expected one of `initialize`, `thread/start`, `review/start`' };
+    await expect(driver.runCommand('compact')).rejects.toMatchObject({ reason: 'native_method_missing' });
+    expect(outcomes).toHaveLength(1);
+    expect(native.closes).toBe(0);
+    expect(updates.filter(u => u.sessionUpdate === 'available_commands_update').at(-1)?.availableCommands.map((v: any) => v.name)).toEqual(['review']);
+    native.commandError = null;
+    await driver.runCommand('review'); native.end('review-turn');
+    driver.prompt('next'); expect(native.sent.some(f => f.method === 'turn/start')).toBe(true);
   });
   it('runs compact natively and retains the busy state through acceptance until native completion', async () => {
     const { driver, native, outcomes } = await setup(); await driver.runCommand('compact');
@@ -131,7 +145,14 @@ describe('native Codex operations, not model slash emulation', () => {
     await expect(driver.runCommand('review')).rejects.toMatchObject({ code: 'command_unsupported' });
     expect(native.closes).toBe(1); expect(() => driver.prompt('overlap')).toThrow('exited');
   });
-  it.each([null, [], { unexpected: true }])('refuses malformed compact acknowledgement %j without opening another operation', async reply => {
+  it('takes a compact acknowledgement with fields it does not know', async () => {
+    const { driver, native, outcomes } = await setup(); native.compactReply = { unexpected: true };
+    await driver.runCommand('compact');
+    expect(native.closes).toBe(0);
+    native.notify('turn/started', { threadId: 'thread-one', turn: { id: 'compact-turn' } }); native.end('compact-turn');
+    expect(outcomes).toHaveLength(1);
+  });
+  it.each([null, []])('refuses malformed compact acknowledgement %j without opening another operation', async reply => {
     const { driver, native } = await setup(); native.compactReply = reply;
     await expect(driver.runCommand('compact')).rejects.toMatchObject({ code: 'command_unsupported' });
     expect(native.closes).toBe(1); expect(() => driver.prompt('overlap')).toThrow('exited');

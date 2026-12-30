@@ -37,6 +37,7 @@ export {
   META_OMITTED,
   META_COMPACTION,
   META_COMPACTION_REASON,
+  META_PROVIDER_NOTICE,
   META_COMPACTION_TRIGGER,
   META_LOCAL_COMMAND,
   META_INPUT_TOO_LONG,
@@ -132,7 +133,7 @@ export type { ClaudeLoginFailure, ClaudeSignInOptions, ClaudeSignOutOptions } fr
 export { ClaudeToAcp } from './claude/to-acp.js';
 export type { AcpUpdate, ToolStatus } from './claude/to-acp.js';
 export type { FileEdit, FileEditKind } from './edits.js';
-export type { MetadataOmission, InlineMetadataOmission, ToolDescriptionOmission } from './meta.js';
+export type { MetadataOmission, InlineMetadataOmission, ToolDescriptionOmission, ProviderNotice } from './meta.js';
 
 export { claudeMcpServers, codexListedReport, codexStartupReport } from './mcp-status.js';
 export type { McpServerReport, McpServerState } from './mcp-status.js';

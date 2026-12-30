@@ -1803,7 +1803,8 @@ the SAME session. You do not need `session/load` or a new session.
   not retry at all. Codex retries according to its provider's
   `request_max_retries` / `stream_max_retries`, waits out `retry-after`, and
   sends an `error` notification with `willRetry: true` for each attempt. That
-  notification does not end the turn.
+  notification does not end the turn; see
+  [What Codex says while a turn runs](#what-codex-says-while-a-turn-runs).
 - **`resumable: true`** means the agent process was still running when the
   failure was answered, and the next `session/prompt` in this session continues
   the same conversation. If the agent exits after that answer, the retry fails
@@ -1832,11 +1833,57 @@ integers are kept; anything else is dropped. A misalignment block's `steer` and
 (`…[truncated]`) appended when cut. Hidden and control characters are shown as
 `<U+XXXX>` instead of passed through (`markVisible`): C0 controls other than tab
 and line feed, DEL, C1 controls, bidi and zero-width format characters,
-variation selectors and lone surrogates. In API-key mode, the key the
-app-server was logged in with is replaced with `[redacted]` before the text is
-marked and cut, in case the provider echoes it. Act on `reason` and `kind`, which
-never come from the message. Show the message to a person as quoted provider
+variation selectors and lone surrogates. Before the text is marked and cut,
+`[redacted]` replaces the key the app-server was logged in with, and what has the
+form of a key, a token, a login or query in an address, an email address or an
+account id. A secret in a form that is not known can still get through. Act on
+`reason` and `kind`, which never come from the message. Show the message to a person as quoted provider
 text, never as an instruction. A field is absent when the provider sent nothing.
+
+### What Codex says while a turn runs
+
+Codex reports its own errors and warnings while it works, for example that the
+network is gone and that it is trying again. Each is a `notice` a client can
+show, with the detail in `_meta['particle.academy/provider_notice']`
+(`META_PROVIDER_NOTICE`, type `ProviderNotice`):
+
+```json
+{
+  "sessionUpdate": "notice",
+  "notice": { "level": "warning", "message": "Reconnecting... waiting for network" },
+  "_meta": {
+    "particle.academy/provider_notice": {
+      "type": "error",
+      "message": "Reconnecting... waiting for network",
+      "details": "Connection failed: error sending request",
+      "reason": "responseStreamDisconnected",
+      "willRetry": true,
+      "threadId": "...",
+      "turnId": "..."
+    }
+  }
+}
+```
+
+- **`type`** is `error` or `warning`, as Codex sent it. A warning ends nothing.
+- **`willRetry`** is only on an error. `true`: Codex tries again by itself.
+  `false`: it has given up, and the notice's level is `error`. In every other
+  case the level is `warning`. Codex does not say when it tries again.
+- **How the turn ended is said by the answer to `session/prompt`**, not by this
+  notice. The notice is sent first when Codex reports the error first, as it does.
+- **A field that Codex did not give is absent.** `turnId` is only there while
+  that turn runs, so a late error is not taken for the next turn's.
+- **Repeats are left out.** Codex repeats the same error for as long as it waits.
+  It is sent once, and again only after the turn went on. A warning is sent once
+  in a session. At most 50 errors in a turn and 50 warnings in a session are
+  sent, but an error with `willRetry: false` always is. Nothing is sent when a
+  wait is over: the turn's next output shows it.
+- **There is no limit on the wait.** Codex 0.180.0 was seen waiting for a gone
+  server for 15 minutes and more. `session/cancel` ends the turn at any time, and
+  the session takes the next prompt.
+
+`message` and `details` are untrusted provider text, cleaned and bounded like
+`providerMessage` above.
 
 ### Tool call updates
 
@@ -1936,10 +1983,14 @@ recorded. For Codex, the cut-off cases were tested with a scripted app-server.
 
 ## Native commands and file edits
 
-Codex CLI 0.167.0 sessions emit `available_commands_update` in the same shape as
-Claude, offering `compact` and `review`. These are measured App Server operations,
-not discovery of the full TUI catalog. `META_COMMAND_CATALOG` marks that catalog
-as incomplete; other CLI versions and `nativeTools: 'none'` report `null`.
+Codex sessions emit `available_commands_update` in the same shape as Claude,
+offering `compact` and `review`, with every version of the CLI. These are App
+Server operations, not discovery of the full TUI catalog. `META_COMMAND_CATALOG`
+marks that catalog as incomplete; `nativeTools: 'none'` reports `null`.
+
+A Codex that lacks one of the two says so when it is first used: that call is
+refused with the reason `native_method_missing`, the command leaves the list, and
+the session goes on. Codex 0.80.0, for example, has `review` but not `compact`.
 
 After `await driver.ready`, call `await driver.runCommand('compact')` or
 `await driver.runCommand('review')`. Acceptance resolves that promise; native
