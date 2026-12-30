@@ -200,6 +200,19 @@ describe("Codex's own errors and warnings", () => {
     expect(JSON.stringify(sent)).not.toMatch(/PASS|SECRET/);
   });
 
+  it('over ACP: a session whose models Codex refuses to list starts, and reports why without the secret', async () => {
+    const sent: Row[] = [], problems: string[] = [];
+    const peer = new JsonRpcPeer({ send: (frame) => { sent.push(frame as Row); } });
+    new AcpAgent(peer, { newSessionId: () => 'one', onProtocolError: (_session, problem) => { problems.push(problem); }, driverFactory: (_options, events) => {
+      const driver = new CodexDriver({ cwd: '/owned', parentEnv: {} }, events, (_config, handlers) => {
+        const server = new Server(handlers); server.refusals['model/list'] = { code: -7, message: 'no models for jane@example.com with sk-Ab12Cd34Ef56' }; return server;
+      }); drivers.push(driver); return driver;
+    } });
+    await peer.receive({ jsonrpc: '2.0', id: 1, method: 'session/new', params: { cwd: process.cwd(), mcpServers: [] } });
+    expect(sent.find((frame) => frame.id === 1)?.result.sessionId).toBe('one');
+    expect(problems).toEqual(['the agent could not report its models (no models for [redacted] with [redacted])']);
+  });
+
   it('an error in a frame that is passed on unmapped is cleaned as well', async () => {
     const s = await session(); await s.turn();
     s.server.notify('turn/completed', { turn: { id: 'turn-9', status: 'failed', error: { message: 'jane.doe@example.com', additionalDetails: 'Bearer abcdefgh1234' } } });
@@ -237,6 +250,12 @@ describe("Codex's own errors and warnings", () => {
       ['refused rate limits', { 'account/rateLimits/read': REFUSED }, async (s) => { await s.driver.readRateLimits().catch(() => {}); await tick(); }, (s) => { expect(s.updates.map((update) => update._meta?.[META_UNMAPPED_FRAME]?.reason)).toContain(`account/rateLimits/read failed (RPC code -1: ${CLEAN})`); }],
       ['a refused list of MCP servers', { 'mcpServerStatus/list': { code: -7, message: TEXT, data: { why: [TEXT, 5], key: null } } }, async (s) => {
         const error = await s.driver.mcpServerStatus().catch((cause: unknown) => cause);
+        expect(error).toBeInstanceOf(RpcError);
+        expect(error).toMatchObject({ name: 'RpcError', code: -7, message: CLEAN, data: { why: [CLEAN, 5], key: null } });
+        expect(String((error as Error).stack)).not.toContain('fake-key');
+      }, () => {}],
+      ['a refused list of models', { 'model/list': { code: -7, message: TEXT, data: { why: [TEXT, 5], key: null } } }, async (s) => {
+        const error = await s.driver.modelState().catch((cause: unknown) => cause);
         expect(error).toBeInstanceOf(RpcError);
         expect(error).toMatchObject({ name: 'RpcError', code: -7, message: CLEAN, data: { why: [CLEAN, 5], key: null } });
         expect(String((error as Error).stack)).not.toContain('fake-key');

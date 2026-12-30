@@ -745,7 +745,8 @@ export class CodexDriver implements AgentDriver {
     const availableModels: AvailableModel[] = [];
     let cursor: string | null = null;
     for (let page = 0; page < 20; page += 1) {
-      const result = asObject(await peer.request('model/list', { cursor, includeHidden: false }));
+      const result = asObject(await peer.request('model/list', { cursor, includeHidden: false })
+        .catch((cause: unknown) => { throw this.#cleanRefusal(cause); }));
       availableModels.push(...codexModelsOf(result).filter((model) => this.#options.nativeTools !== 'none'
         || (CODEX_NATIVE_TOOLS_NONE.models as readonly string[]).includes(model.modelId)));
       const next = asString(result?.nextCursor);

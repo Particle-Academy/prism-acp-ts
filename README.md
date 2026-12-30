@@ -1892,8 +1892,9 @@ show, with the detail in `_meta['particle.academy/provider_notice']`
 
 `[redacted]` replaces secrets in these texts from Codex: `message` and `details`
 here, `providerMessage` and `providerDetails` of a failed turn, Codex's refusals of
-a request that go to `onProtocolError` or with which `mcpServerStatus()` rejects,
-and every text under `error` in an unmapped frame. It replaces
+a request that go to `onProtocolError` or with which `mcpServerStatus()` or
+`modelState()` rejects, and every text under `error` in an unmapped frame. It
+replaces
 
 - the API key the app-server was logged in with;
 - keys and tokens by their form, such as `sk-...`, `ghp_...` or a JWT;
@@ -1912,8 +1913,6 @@ These texts are **not** cleaned:
 - the question of an MCP server that this driver declines (`onProtocolError`);
 - Codex's other notices, which arrive as unmapped `debug` notices:
   `guardianWarning`, `configWarning`, `deprecationNotice` and the like;
-- Codex's refusal to list its models: `modelState()` rejects with it, and over ACP
-  it goes to `onProtocolError` when a session starts;
 - the report of why an MCP server did not start;
 - what Codex writes to stderr;
 - the conversation itself: messages, tool input and tool results.
