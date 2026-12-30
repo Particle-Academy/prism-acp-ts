@@ -29,6 +29,7 @@ import type { StopReason, TurnOutcome } from '../claude/driver.js';
 import { META_CLI_SESSION_ID, META_DRIVER_CAPABILITIES, META_MODEL_INFO, META_PERMISSION_REASON, META_TURN_FAILURE, withMeta } from '../meta.js';
 import type { SessionModelState } from '../models.js';
 import { observeStopVerdict } from '../stop-verdict.js';
+import { clientAcceptsCompactionUpdates } from '../compaction.js';
 import { clientAcceptsPlanUpdates, holdsHiddenCharacter, PLAN_ENTRIES_MAX, PLAN_ENTRY_CONTENT_MAX, PLAN_ENTRY_PRIORITY, PLAN_ID_MAX, PLAN_MARKDOWN_MAX, PLAN_META_MAX_BYTES, PLAN_PATH_MAX, type PlanClient } from '../plan.js';
 import { assertMcpSupport, readMcpServers, type McpCapabilities, type McpServer } from '../mcp.js';
 import type { ProcessTree, StopOptions, StopVerdict } from '../process-tree.js';
@@ -383,6 +384,8 @@ export class AcpAgent {
   readonly #minted = new Set<string>();
   /** Whether the client advertised `clientCapabilities.plan` (G-362). False until it says so. */
   #clientAcceptsPlan = false;
+  /** Whether the client advertised `clientCapabilities.session.compaction`. False until it says so. */
+  #clientAcceptsCompaction = false;
 
   constructor(peer: JsonRpcPeer, options: AcpAgentOptions) {
     this.#peer = peer;
@@ -442,9 +445,12 @@ export class AcpAgent {
     return acknowledge ? { acknowledged: session.driver.acknowledgeSteer(object.clientId) } : session.driver.steerState(object.clientId);
   }
 
-  /** Stop every session's process. */
+  /** Stop every session's process. One that cannot be stopped is reported and keeps no other one alive. */
   closeAll(): void {
-    for (const session of this.#sessions.values()) session.driver.kill();
+    for (const session of this.#sessions.values()) {
+      try { session.driver.kill(); }
+      catch { this.#report(session.id, 'the driver threw while its session was being closed'); }
+    }
     this.#sessions.clear();
   }
 
@@ -455,6 +461,7 @@ export class AcpAgent {
     // do not implement back at the client.
     void requested;
     this.#clientAcceptsPlan = clientAcceptsPlanUpdates(asObject(params)?.clientCapabilities);
+    this.#clientAcceptsCompaction = clientAcceptsCompactionUpdates(asObject(params)?.clientCapabilities);
 
     const response = {
       protocolVersion: PROTOCOL_VERSION,
@@ -698,6 +705,8 @@ export class AcpAgent {
       { cwd, mcpServers, clientCapabilities: { plan: this.#clientAcceptsPlan }, ...(resumeSessionId === undefined ? {} : { resumeSessionId }) },
       {
         onUpdate: (update) => {
+          // The client has gone, and a driver still speaks until its process has ended. notify() would throw into it.
+          if (this.#peer.failed) return;
           const sent = this.#planGate(id, update);
           if (sent !== null) this.#peer.notify('session/update', { sessionId: id, update: sent });
         },
@@ -764,6 +773,11 @@ export class AcpAgent {
    * object of the kind that was checked. A plan entry with no valid priority is given `medium`, because a client
    * built from the schema drops it otherwise. Each refusal and correction is reported, so a driver that needs one is
    * visible.
+   *
+   * Compaction updates pass here too. `compaction_update` and `compaction_summary_chunk` MUST NOT reach a client that did
+   * not advertise `clientCapabilities.session.compaction`. That is not reported: the drivers send them always, so it is
+   * no fault of theirs. One without a `compactionId`, an update without a `status` or a chunk without a content block is
+   * refused and reported.
    */
   #planGate(sessionId: string, update: AcpUpdate): AcpUpdate | null {
     // A getter or Proxy in the driver's object can throw on any read. That is the driver's fault, not the client's,
@@ -771,16 +785,16 @@ export class AcpAgent {
     try {
       return this.#checkPlan(sessionId, update);
     } catch {
-      this.#reportPlan(sessionId, MALFORMED_READ);
+      this.#report(sessionId, MALFORMED_READ);
       return null;
     }
   }
 
   /**
-   * Report a plan gate problem through the host's `onProtocolError`. The host's reporter throwing is the host's own
+   * Report a problem through the host's `onProtocolError`. The host's reporter throwing is the host's own
    * fault: it is contained here, so it neither reaches the driver nor reads as the driver's update having thrown.
    */
-  #reportPlan(sessionId: string, problem: string): void {
+  #report(sessionId: string, problem: string): void {
     try {
       this.#options.onProtocolError?.(sessionId, problem, { recoverable: true });
     } catch {
@@ -790,7 +804,7 @@ export class AcpAgent {
 
   #checkPlan(sessionId: string, update: AcpUpdate): AcpUpdate | null {
     const refuse = (problem: string): null => {
-      this.#reportPlan(sessionId, problem);
+      this.#report(sessionId, problem);
       return null;
     };
     // What is sent is built here from the fields checked here, read from own properties only, never a copy of the
@@ -856,6 +870,8 @@ export class AcpAgent {
         return withMeta({ sessionUpdate: 'plan_removed', planId }, meta.meta);
       }
       default: {
+        const compaction = kind === 'compaction_update' || kind === 'compaction_summary_chunk';
+        if (compaction && !this.#clientAcceptsCompaction) return null;
         // Sent as it serializes, read back: the transport calls JSON.stringify, so an own `toJSON`, a getter or a Proxy
         // decides what goes on the wire. The snapshot is what the wire would carry, it must be a plain object of the
         // kind checked above, and it is what is sent -- never the driver's object -- so nothing can turn into a plan
@@ -868,6 +884,10 @@ export class AcpAgent {
           return refuse(MALFORMED_SNAPSHOT);
         }
         if (snapshot === undefined || own(snapshot, 'sessionUpdate') !== kind) return refuse(MALFORMED_SNAPSHOT);
+        if (compaction && (!asString(own(snapshot, 'compactionId'))
+          || (kind === 'compaction_update' ? !asString(own(snapshot, 'status')) : !asString(asObject(own(snapshot, 'content'))?.type)))) {
+          return refuse(`${kind} that is not an ACP compaction update was not sent`);
+        }
         return snapshot as AcpUpdate;
       }
     }
@@ -881,7 +901,7 @@ export class AcpAgent {
       return { content, priority: valid ? priority : PLAN_ENTRY_PRIORITY, status, ...(_meta === undefined ? {} : { _meta }) };
     });
     if (fixed === 0) return out;
-    this.#reportPlan(sessionId, `${fixed} plan entr${fixed === 1 ? 'y' : 'ies'} had no valid priority and were sent as medium`);
+    this.#report(sessionId, `${fixed} plan entr${fixed === 1 ? 'y' : 'ies'} had no valid priority and were sent as medium`);
     return out;
   }
 

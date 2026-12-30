@@ -36,6 +36,8 @@ export {
   META_COMMAND_CATALOG,
   META_OMITTED,
   META_COMPACTION,
+  META_COMPACTION_REASON,
+  META_COMPACTION_TRIGGER,
   META_LOCAL_COMMAND,
   META_INPUT_TOO_LONG,
   META_PERMISSION_REASON,
@@ -238,4 +240,5 @@ export {
   planTitle,
   planUpdate,
 } from './plan.js';
+export { clientAcceptsCompactionUpdates } from './compaction.js';
 export type { PlanClient, PlanSnapshot, PlanStatus, PlanStep, PlanStepOwner, PlanStepState } from './plan.js';

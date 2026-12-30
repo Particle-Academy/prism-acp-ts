@@ -346,8 +346,27 @@ export const META_TURN_FAILURE = metaKey('turn_failure');
  * A context compaction, on the `notice` Claude's `compact_boundary` becomes: `{ trigger, preTokens, postTokens,
  * droppedTokens?, durationMs?, raw }`. `trigger` is the CLI's (`manual` for /compact, `auto` when the window filled);
  * `raw` is its `compact_metadata`, verbatim.
+ *
+ * This notice means that a compaction has FINISHED. That one has started is a `compaction_update` with `status:
+ * 'in_progress'`; exactly one more with the same `compactionId` ends it: `completed` (just before this notice),
+ * `cancelled` or `failed`. A CLI that reports no start gives the notice alone. Over ACP the `compaction_update`s go only
+ * to a client that advertised `clientCapabilities.session.compaction`; this notice does not depend on it.
  */
 export const META_COMPACTION = metaKey('compaction');
+
+/**
+ * On the `compaction_update` that ends a compaction of Claude as `completed`: what started it, as the CLI names it
+ * (`manual` for /compact, `auto` when the window filled). ACP has no field for it. Absent when the CLI said neither.
+ */
+export const META_COMPACTION_TRIGGER = metaKey('compaction_trigger');
+
+/**
+ * On the `compaction_update` that ends a compaction of Claude as `failed` or `cancelled`: the CLI's own code for why,
+ * unchanged (such as `too_few_groups`). Only a short code is passed on: lower-case letters, digits and underscores, at
+ * most 64. Absent means that the CLI gave no code, not that there was no reason: its text can hold anything the API
+ * answered, so it is left out.
+ */
+export const META_COMPACTION_REASON = metaKey('compaction_reason');
 
 /**
  * On an `agent_message_chunk`: this text is a built-in command's own output (e.g. "Compacted"), not the model's.

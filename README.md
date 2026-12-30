@@ -1112,7 +1112,7 @@ including its single debug summary notice, has
 `_meta['particle.academy/replay'] === true` (`META_REPLAY`). Live notifications
 keep their normal metadata even when they arrive while a history page is loading.
 Replayed reasoning carries the source item id as `messageId`; replayed
-compaction carries it as `itemId`.
+compaction carries it as `compactionId` and as `itemId`.
 
 To keep your own transcript without projecting the saved one again, set the
 trusted `CodexDriverOptions.replayHistory` option to `false` in your driver
@@ -1884,6 +1884,55 @@ to merge into the task you hold by `taskId`; `usage` is
 indicators. Descriptions, summaries and errors have terminal control sequences
 stripped, with `providerTextSanitized: true` when anything was removed; a frame
 with no `task_id` is recorded as unmapped rather than sent.
+
+### When the context is compacted
+
+Both drivers send ACP's `compaction_update` when the agent starts to compact
+its context, and one more with the same `compactionId` when it ends:
+
+```ts
+{ sessionUpdate: 'compaction_update', compactionId, status: 'in_progress' }
+{ sessionUpdate: 'compaction_update', compactionId, status: 'completed' } // or 'cancelled', 'failed'
+```
+
+**An ACP client must ask for them.** `AcpAgent` sends them only to a client
+whose `initialize` advertised `clientCapabilities: { session: { compaction: {} } }`,
+as the protocol demands. Any other client gets none, and no error. A host that
+uses a driver directly always gets them.
+
+- Each start gets exactly one end, before `onTurnEnd` and `onExit`.
+  `cancelled` means that you called `cancel()` for its turn and that it did not
+  succeed after that; for Codex, also that Codex did not refuse the interrupt.
+  A `cancel()` with no prompt open interrupts nothing. `failed` stands for every other end without success, also
+  when the agent itself speaks of an abort: an error, the end of the turn or of
+  the session, or a compaction that Claude Code skipped after all.
+- For Claude, `_meta["particle.academy/compaction_reason"]`
+  (`META_COMPACTION_REASON`) on a `failed` or `cancelled` update is Claude
+  Code's own code for the reason, such as `too_few_groups`. No reason there
+  means that Claude Code gave no code. Its error text is not in the update,
+  because it can hold anything the API answered. After a failed `/compact`,
+  Claude Code also gives that text as an ordinary message, and that is passed on
+  as every message is.
+- For Claude, `_meta["particle.academy/compaction_trigger"]`
+  (`META_COMPACTION_TRIGGER`) on the `completed` update is `auto` or `manual`.
+  It is absent when Claude Code names neither, and never on the start,
+  because Claude Code does not say it at that point.
+- For Claude, the `notice` with `META_COMPACTION` is unchanged. It means that a
+  compaction has finished, holds the token counts, and follows the `completed`
+  update. It does not depend on the capability. A Claude Code that reports no
+  start gives the notice alone.
+- The summary is not sent: there is no `compaction_summary_chunk` and no
+  `summary`.
+- A subagent's own compaction is not reported.
+- If you map Claude's frames yourself, with `ClaudeToAcp` or
+  `updatesFromFrames`, you get these updates too. Call `endCompaction()` on your
+  `ClaudeToAcp` when the session ends, and send what it returns: it ends a
+  compaction that is still open.
+
+The orders for Claude were recorded with Claude Code 2.1.301 and, on Linux,
+2.1.358: a successful, a failed and an interrupted compaction, by `/compact`
+and automatic. The sign of a skipped one was read in the code of 2.1.310, not
+recorded. For Codex, the cut-off cases were tested with a scripted app-server.
 
 ## Native commands and file edits
 

@@ -2,7 +2,9 @@ import { PassThrough } from 'node:stream';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { CODEX_DRIVER_CAPABILITIES, CodexDriver, type CodexDriverOptions, type CodexTransportFactory } from '../src/codex/driver.js';
 import type { CodexTransport, CodexTransportHandlers, CodexTransportOptions } from '../src/codex/transport.js';
+import { AcpAgent } from '../src/acp/agent.js';
 import { serve } from '../src/acp/stdio.js';
+import { JsonRpcPeer } from '../src/jsonrpc.js';
 import {
   META_CLI_SESSION_ID,
   META_DRIVER_CAPABILITIES,
@@ -143,8 +145,8 @@ class FakeTransport implements CodexTransport {
     this.#handlers.onFrame(value);
   }
 
-  exit(): void {
-    this.#handlers.onExit(0, null);
+  exit(code: number | null = 0, signal: NodeJS.Signals | null = null): void {
+    this.#handlers.onExit(code, signal);
   }
 }
 
@@ -197,7 +199,8 @@ describe('Codex history replay provenance and opt-out',()=>{
     expect(projected).toHaveLength(8);
     for(const update of projected)expect(meta(update)?.[META_REPLAY]).toBe(true);
     expect(projected.find(u=>u.sessionUpdate==='agent_thought_chunk')).toMatchObject({messageId:'reason-history'});
-    expect(projected.find(u=>u.sessionUpdate==='compaction_update')).toMatchObject({itemId:'compact-history',status:'completed'});
+    expect(projected.find(u=>u.sessionUpdate==='compaction_update')).toEqual({sessionUpdate:'compaction_update',compactionId:'compact-history',itemId:'compact-history',status:'completed',_meta:{[META_REPLAY]:true}});
+    expect(sessionUpdateProblems(projected.find(u=>u.sessionUpdate==='compaction_update'))).toEqual([]);
     expect(summary(state)).toHaveLength(1);
     expect(meta(summary(state)[0])?.[META_REPLAY]).toBe(true);
     expect(meta(summary(state)[0])?.[META_REPLAY_SUMMARY]).toMatchObject({turns:1,items:9,diagnostics:1,omittedDiagnostics:0,complete:true});
@@ -567,10 +570,163 @@ describe('Codex current app-server compatibility', () => {
       state.transport.frame({ method, params: { item: { id: 'compact', type: 'contextCompaction' } } });
     }
     expect(state.updates.filter((update) => update.sessionUpdate === 'compaction_update')).toEqual([
-      { sessionUpdate: 'compaction_update', status: 'in_progress' },
-      { sessionUpdate: 'compaction_update', status: 'completed' },
+      { sessionUpdate: 'compaction_update', compactionId: 'compact', status: 'in_progress' },
+      { sessionUpdate: 'compaction_update', compactionId: 'compact', status: 'completed' },
     ]);
     state.driver.kill();
+  });
+
+  describe('a compaction ends exactly once, also when it is cut off', () => {
+    const compaction = (status: string, compactionId = 'compact') => ({ sessionUpdate: 'compaction_update', compactionId, status });
+    const item = (method: string, id = 'compact') => ({ method, params: { item: { id, type: 'contextCompaction' } } });
+    const completed = (status: string) => ({ method: 'turn/completed', params: { threadId: 'thread-captured', turn: { id: 'turn-live', status } } });
+    /** A running turn with a compaction open. `seen`: what the host was told of it, in order. */
+    async function compacting() {
+      const seen: unknown[] = [];
+      let transport!: FakeTransport;
+      const driver = new CodexDriver({ cwd: process.cwd(), parentEnv: {} }, {
+        onUpdate: (update) => {
+          if (update.sessionUpdate !== 'compaction_update') return;
+          expect(sessionUpdateProblems(update), JSON.stringify(update)).toEqual([]);
+          seen.push(update);
+        },
+        onTurnEnd: (outcome) => { seen.push(`turn ${outcome.stopReason}`); },
+        onExit: () => { seen.push('exit'); },
+      }, (_options, handlers) => { transport = new FakeTransport(handlers); return transport; });
+      driver.start();
+      await driver.ready;
+      driver.prompt('go');
+      await settle();
+      transport.frame(item('item/started'));
+      transport.frame(item('item/started'));
+      expect(seen).toEqual([compaction('in_progress')]);
+      return { driver, transport, seen };
+    }
+
+    it.each([['interrupted', 'failed', 'cancelled'], ['failed', 'failed', 'null'], ['completed', 'failed', 'end_turn']])('the turn ends as %s without a cancel of the host: the compaction as %s, before it', async (turn, status, stopReason) => {
+      const s = await compacting();
+      s.transport.frame(completed(turn));
+      // A completion that comes too late changes nothing, and neither does the exit.
+      s.transport.frame(item('item/completed'));
+      s.driver.kill();
+      expect(s.seen).toEqual([compaction('in_progress'), compaction(status), `turn ${stopReason}`, 'exit']);
+    });
+
+    it.each([['interrupted', 'cancelled'], ['completed', 'cancelled'], ['failed', 'null']])('the host cancelled and the turn ends as %s: cancelled', async (turn, stopReason) => {
+      const s = await compacting();
+      await s.driver.cancel();
+      s.transport.frame(completed(turn));
+      expect(s.seen).toEqual([compaction('in_progress'), compaction('cancelled'), `turn ${stopReason}`]);
+      s.driver.kill();
+    });
+
+    it('the host cancelled, but the compaction still completes: completed', async () => {
+      const s = await compacting();
+      await s.driver.cancel();
+      for (const frame of [item('item/completed'), completed('interrupted')]) s.transport.frame(frame);
+      expect(s.seen).toEqual([compaction('in_progress'), compaction('completed'), 'turn cancelled']);
+      s.driver.kill();
+    });
+
+    it('Codex refused the cancel: failed, also when it calls the turn interrupted', async () => {
+      const s = await compacting();
+      s.transport.interruptError = { code: -32600, message: 'no' };
+      await expect(s.driver.cancel()).rejects.toThrow();
+      s.transport.frame(completed('interrupted'));
+      expect(s.seen).toEqual([compaction('in_progress'), compaction('failed'), 'turn cancelled']);
+      s.driver.kill();
+    });
+
+    it.each(['exit', 'signal', 'kill', 'stop'])('the session ends by %s: failed, before onExit; after a cancel: cancelled', async (end) => {
+      for (const cut of ['failed', 'cancelled']) {
+        const s = await compacting();
+        if (cut === 'cancelled') await s.driver.cancel();
+        if (end === 'exit') s.transport.exit();
+        else if (end === 'signal') s.transport.exit(null, 'SIGTERM');
+        else if (end === 'kill') s.driver.kill();
+        else await s.driver.stop();
+        expect(s.seen).toEqual([compaction('in_progress'), compaction(cut), 'exit']);
+      }
+    });
+
+    it('a completion without a start ends nothing: no update, only recorded', async () => {
+      const state = setup();
+      state.driver.start();
+      await state.driver.ready;
+      state.transport.frame(item('item/completed'));
+      expect(state.updates.filter((update) => update.sessionUpdate === 'compaction_update')).toEqual([]);
+      expect(state.updates.some((update) => ((update._meta as Record<string, any> | undefined)?.[META_UNMAPPED_FRAME])?.reason === 'completed Codex compaction had no start')).toBe(true);
+      state.driver.kill();
+    });
+
+    it('two in one turn: each has its own id, and only the open one is closed', async () => {
+      const s = await compacting();
+      for (const frame of [item('item/completed'), item('item/completed'), item('item/started', 'second'), completed('interrupted')]) s.transport.frame(frame);
+      expect(s.seen).toEqual([compaction('in_progress'), compaction('completed'), compaction('in_progress', 'second'), compaction('failed', 'second'), 'turn cancelled']);
+      s.driver.kill();
+    });
+
+    it.each(['exit', 'kill', 'stop', 'turn'])('a host that throws on the closing update, by %s: it is reported, and what follows still comes', async (end) => {
+      const told: unknown[] = [];
+      const state = setup({}, { onExit: () => { told.push('exit'); }, onProtocolError: (reason) => { told.push(reason); } });
+      state.driver.start();
+      await state.driver.ready;
+      state.driver.prompt('go');
+      await settle();
+      // Two of them: the second one gets its end as well.
+      for (const id of ['one', 'two']) state.transport.frame(item('item/started', id));
+      let closing = 0;
+      const push = state.updates.push.bind(state.updates);
+      state.updates.push = (update) => { if (update.status === 'failed') { closing += 1; throw new Error('host'); } return push(update); };
+      if (end === 'exit') state.transport.exit(); else if (end === 'kill') state.driver.kill(); else if (end === 'stop') await state.driver.stop(); else state.transport.frame(completed('failed'));
+      expect(closing).toBe(2);
+      expect(told).toEqual([...Array<string>(2).fill('the host threw on the end of a compaction'), ...(end === 'turn' ? [] : ['exit'])]);
+      if (end === 'turn') expect(state.turnEnds).toHaveLength(1);
+      if (end === 'kill' || end === 'stop') expect(state.transport.closes).toBe(1);
+      state.driver.kill();
+    });
+
+    it('two served sessions and a client that is gone before the agent is closed: both agents are ended', async () => {
+      const transports: FakeTransport[] = [], exits: number[] = [], sent: Record<string, any>[] = [];
+      const peer = new JsonRpcPeer({ send: (message) => { sent.push(message as Record<string, any>); } });
+      const agent = new AcpAgent(peer, { driverFactory: (_options, events) => new CodexDriver({ cwd: process.cwd(), parentEnv: {} }, { ...events, onExit: (code, signal) => { exits.push(1); events.onExit?.(code, signal); } },
+        (_transport, handlers) => { const one = new FakeTransport(handlers); transports.push(one); return one; }) });
+      await peer.receive({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: 1, clientCapabilities: { session: { compaction: {} } } } });
+      for (const id of [2, 3]) await peer.receive({ jsonrpc: '2.0', id, method: 'session/new', params: { cwd: process.cwd(), mcpServers: [] } });
+      await settle();
+      for (const transport of transports) transport.frame(item('item/started'));
+      expect(sent.filter((message) => message.params?.update?.status === 'in_progress')).toHaveLength(2);
+      peer.fail(new Error('client disconnected'));
+      expect(() => { agent.closeAll(); }).not.toThrow();
+      expect(transports.map((transport) => transport.closes)).toEqual([1, 1]);
+      expect(exits).toHaveLength(2);
+    });
+
+    it('an interrupt counts for its own turn only', async () => {
+      const s = await compacting();
+      // Never answered: the turn ends, and the next one starts, with the interrupt still open.
+      const send = s.transport.send.bind(s.transport);
+      s.transport.send = (frame) => { if ((frame as { method?: string }).method !== 'turn/interrupt') send(frame); };
+      const cancel = s.driver.cancel().catch(() => {});
+      s.transport.frame(completed('interrupted'));
+      s.driver.prompt('go');
+      s.transport.frame({ method: 'turn/started', params: { threadId: 'thread-captured', turn: { id: 'turn-other' } } });
+      s.transport.frame(item('item/started', 'next'));
+      await settle();
+      s.driver.kill();
+      await cancel;
+      expect(s.seen).toEqual([compaction('in_progress'), compaction('cancelled'), 'turn cancelled', compaction('in_progress', 'next'), compaction('failed', 'next'), 'exit']);
+    });
+
+    it.each(['contextCompacted', 'thread/compaction/started'])('%s is not a message of Codex: no compaction_update, only recorded', async (method) => {
+      const state = setup();
+      state.driver.start();
+      await state.driver.ready;
+      state.transport.frame({ method, params: { threadId: 'thread-captured' } });
+      expect(state.updates.filter((update) => update.sessionUpdate === 'compaction_update')).toEqual([]);
+      expect(state.updates.some((update) => ((update._meta as Record<string, any> | undefined)?.[META_UNMAPPED_FRAME])?.reason === `unmapped Codex notification: ${method}`)).toBe(true);
+      state.driver.kill();
+    });
   });
 
   it('ignores foreign-thread and stale resolution events, and refuses stale approval requests', async () => {
@@ -1925,8 +2081,8 @@ describe('Codex plans (G-362)', () => {
     state.driver.kill();
   });
 
-  // Every plan-family message. The driver's own `notice` and `compaction_update` predate ACP's stable shapes for those
-  // variants and do not match them; that is a separate gap in the register, not something this test may hide.
+  // Every plan-family message. The driver's own `notice` predates ACP's stable shape for it and does not match it; that
+  // is a separate gap in the register, not something this test may hide.
   it('sends only schema-valid plan messages through a whole plan turn', async () => {
     const state = await planTurn();
     for (const params of [
