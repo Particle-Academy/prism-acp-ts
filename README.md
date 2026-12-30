@@ -1878,9 +1878,11 @@ show, with the detail in `_meta['particle.academy/provider_notice']`
   in a session. At most 50 errors in a turn and 50 warnings in a session are
   sent, but an error with `willRetry: false` always is. Nothing is sent when a
   wait is over: the turn's next output shows it.
-- **There is no limit on the wait.** Codex 0.180.0 was seen waiting for a gone
-  server for 15 minutes and more. `session/cancel` ends the turn at any time, and
-  the session takes the next prompt.
+- **There is no limit on the wait itself.** Codex 0.180.0 was seen waiting for a
+  gone server for 15 minutes. It repeats its error about once a minute, which
+  counts as activity, so a `turnInactivityTimeoutMs` below that (the default is
+  ten minutes) ends the turn. `session/cancel` ends it at any time, and the
+  session takes the next prompt.
 
 `message` and `details` are untrusted provider text, cleaned and bounded like
 `providerMessage` above.
