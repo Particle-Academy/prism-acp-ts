@@ -60,7 +60,7 @@ export function stripAnsiControlSequences(value: string): SanitizedProviderText 
  * surrogates (which cannot be encoded as UTF-8). The hidden set is the ecosystem's `markVisible` set (prism-graph,
  * PHP `Support\Visible`), plus the controls, because this text is a provider's and was never cleaned upstream.
  */
-const HIDDEN = /[\u{0000}-\u{0008}\u{000B}-\u{001F}\u{007F}-\u{009F}\p{Cf}\u{FE00}-\u{FE0F}\u{E0100}-\u{E01EF}\u{034F}\u{180B}-\u{180F}\u{2800}\u{115F}\u{1160}\u{3164}\u{FFA0}\u{2028}\u{2029}\u{D800}-\u{DFFF}]/gu;
+export const HIDDEN = /[\u{0000}-\u{0008}\u{000B}-\u{001F}\u{007F}-\u{009F}\p{Cf}\u{FE00}-\u{FE0F}\u{E0100}-\u{E01EF}\u{034F}\u{180B}-\u{180F}\u{2800}\u{115F}\u{1160}\u{3164}\u{FFA0}\u{2028}\u{2029}\u{D800}-\u{DFFF}]/gu;
 
 /**
  * Make hidden and control characters VISIBLE, as `<U+XXXX>`, instead of removing them: a reader of untrusted provider

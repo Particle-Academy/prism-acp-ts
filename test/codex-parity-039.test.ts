@@ -12,7 +12,7 @@ class Native implements CodexTransport {
   readonly sent: Record<string, any>[] = [];
   readonly held: Record<string, any>[] = [];
   holdCommand = false;
-  commandError: { code: number; message: string } | null = null;
+  commandError: { code?: unknown; message?: string } | null = null;
   malformedReview = false;
   compactReply: unknown = {};
   closes = 0;
@@ -62,12 +62,26 @@ describe('native Codex operations, not model slash emulation', () => {
     ]);
     expect(catalog._meta[META_COMMAND_CATALOG]).toMatchObject({ complete: false, cliVersion: '0.167.0' });
   });
-  it.each(['0.163.0', '0.167.1', '0.168.0-beta.1', 'unknown'])('does not invent support for %s', async version => {
+  it.each(['0.163.0', '0.167.1', '0.168.0-beta.1', 'unknown'])('offers and runs both commands on %s: no version is refused for its number', async version => {
     const { driver, native, updates } = await setup(version);
-    expect(updates.find(u => u.sessionUpdate === 'available_commands_update')?.availableCommands).toBeNull();
-    await expect(driver.runCommand('compact')).rejects.toMatchObject({ code: 'command_unsupported', reason: 'unmeasured_cli' });
-    expect(native.sent.some(f => f.method === 'thread/compact/start')).toBe(false);
+    expect(updates.find(u => u.sessionUpdate === 'available_commands_update')?.availableCommands.map((v: any) => v.name)).toEqual(['compact', 'review']);
+    await driver.runCommand('compact');
+    native.notify('turn/started', { threadId: 'thread-one', turn: { id: 'compact-turn' } }); native.end('compact-turn');
+    await driver.runCommand('review'); native.end('review-turn');
+    expect(native.sent.map(f => f.method).filter(m => m === 'thread/compact/start' || m === 'review/start')).toEqual(['thread/compact/start', 'review/start']);
     driver.prompt('ordinary text'); expect(native.sent.some(f => f.method === 'turn/start')).toBe(true);
+  });
+  // The answer of codex-cli 0.80.0, which has review/start only.
+  it('a Codex without the method: refused on first use, gone from the menu, and the session goes on', async () => {
+    const { driver, native, updates, outcomes } = await setup('0.80.0');
+    native.commandError = { code: -32600, message: 'Invalid request: unknown variant `thread/compact/start`, expected one of `initialize`, `thread/start`, `review/start`' };
+    await expect(driver.runCommand('compact')).rejects.toMatchObject({ reason: 'native_method_missing' });
+    expect(outcomes).toHaveLength(1);
+    expect(native.closes).toBe(0);
+    expect(updates.filter(u => u.sessionUpdate === 'available_commands_update').at(-1)?.availableCommands.map((v: any) => v.name)).toEqual(['review']);
+    native.commandError = null;
+    await driver.runCommand('review'); native.end('review-turn');
+    driver.prompt('next'); expect(native.sent.some(f => f.method === 'turn/start')).toBe(true);
   });
   it('runs compact natively and retains the busy state through acceptance until native completion', async () => {
     const { driver, native, outcomes } = await setup(); await driver.runCommand('compact');
@@ -131,7 +145,14 @@ describe('native Codex operations, not model slash emulation', () => {
     await expect(driver.runCommand('review')).rejects.toMatchObject({ code: 'command_unsupported' });
     expect(native.closes).toBe(1); expect(() => driver.prompt('overlap')).toThrow('exited');
   });
-  it.each([null, [], { unexpected: true }])('refuses malformed compact acknowledgement %j without opening another operation', async reply => {
+  it('takes a compact acknowledgement with fields it does not know', async () => {
+    const { driver, native, outcomes } = await setup(); native.compactReply = { unexpected: true };
+    await driver.runCommand('compact');
+    expect(native.closes).toBe(0);
+    native.notify('turn/started', { threadId: 'thread-one', turn: { id: 'compact-turn' } }); native.end('compact-turn');
+    expect(outcomes).toHaveLength(1);
+  });
+  it.each([null, []])('refuses malformed compact acknowledgement %j without opening another operation', async reply => {
     const { driver, native } = await setup(); native.compactReply = reply;
     await expect(driver.runCommand('compact')).rejects.toMatchObject({ code: 'command_unsupported' });
     expect(native.closes).toBe(1); expect(() => driver.prompt('overlap')).toThrow('exited');
@@ -141,6 +162,43 @@ describe('native Codex operations, not model slash emulation', () => {
     await expect(driver.runCommand('compact')).rejects.toMatchObject({ code: 'command_unsupported', reason: 'native_refused' });
     expect(native.closes).toBe(1); expect(JSON.stringify(outcomes)).not.toContain('SECRET');
     expect(() => driver.prompt('overlap')).toThrow('exited');
+  });
+  // The first is the measured answer of codex-cli 0.180.0 to a request during a compaction.
+  it.each([
+    ['busy on its side', -32603, 'failed to submit turn input: ActiveTurnNotSteerable { turn_kind: Compact }'], ['overloaded', -32001, 'Server overloaded; retry later.'],
+    ['invalid request', -32600, 'Invalid request: missing field `threadId`'], ['invalid parameters', -32602, 'SECRET'], ['internal error', -32603, 'SECRET'],
+  ])('Codex refuses a command, %s: native_refused, and the session goes on', async (_what, code, message) => {
+    for (const command of ['compact', 'review'] as const) {
+      const { driver, native, updates, outcomes } = await setup(); native.commandError = { code, message };
+      await expect(driver.runCommand(command)).rejects.toMatchObject({ code: 'command_unsupported', reason: 'native_refused' });
+      expect(outcomes).toEqual([{ stopReason: null, isError: true, raw: 'command_unsupported', commandFailure: { code: 'command_unsupported', reason: 'native_refused' } }]);
+      expect(native.closes).toBe(0);
+      expect(updates.filter(u => u.sessionUpdate === 'available_commands_update')).toHaveLength(1);
+      native.commandError = null;
+      await driver.runCommand(command); native.end(`${command}-turn`);
+      driver.prompt('next'); await tick(); native.end('ordinary-turn');
+      expect(native.closes).toBe(0); expect(outcomes).toHaveLength(3);
+    }
+  });
+  it.each([{}, { message: 'x' }, { code: '-32603', message: 'x' }, { code: null, message: 'x' }])('an error without a code of its own, %j, says nothing of the command: the session is closed', async error => {
+    const { driver, native } = await setup(); native.commandError = error;
+    await expect(driver.runCommand('compact')).rejects.toMatchObject({ reason: 'native_refused' });
+    expect(native.closes).toBe(1); expect(() => driver.prompt('overlap')).toThrow('exited');
+  });
+  it.each([
+    ['turn/started', { turn: { id: 'compact-turn' } }], ['item/started', { turnId: 'compact-turn', item: { type: 'contextCompaction', id: 'c' } }],
+  ])('an error after %s is no refusal: something began, so the session is closed', async (method, params) => {
+    const { driver, native } = await setup(); native.holdCommand = true;
+    const pending = driver.runCommand('compact').catch(error => error); await tick();
+    native.notify(method, { threadId: 'thread-one', ...params });
+    native.frame({ id: native.held[0]!.id, error: { code: -32603, message: 'late' } });
+    expect(await pending).toMatchObject({ reason: 'native_refused' }); expect(native.closes).toBe(1);
+  });
+  it('what an earlier turn did does not count as the beginning of a command', async () => {
+    const { driver, native } = await setup(); driver.prompt('one'); await tick();
+    native.notify('item/started', { threadId: 'thread-one', turnId: 'ordinary-turn', item: { type: 'agentMessage', id: 'm' } }); native.end('ordinary-turn');
+    native.commandError = { code: -32603, message: 'no' };
+    await expect(driver.runCommand('review')).rejects.toMatchObject({ reason: 'native_refused' }); expect(native.closes).toBe(0);
   });
   it('bounds a lost command acknowledgement and closes without replaying it', async () => {
     const { driver, native } = await setup(); vi.useFakeTimers(); native.holdCommand = true;

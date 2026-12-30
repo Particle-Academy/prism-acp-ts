@@ -1747,6 +1747,16 @@ turn); not clearing it appends the next turn to the previous one.
 `agent_thought_chunk` from a live stream does not carry `messageId` in either
 driver.
 
+### The display Claude's thinking was requested with
+
+An `agent_thought_chunk` of Claude can carry
+`_meta['particle.academy/thinking_display']` (`META_THINKING_DISPLAY`): the
+display its text was requested with, in Claude Code's own word, for example
+`updates`. It does not say how to show the text. It is there only when Claude
+Code names it for that very chunk. Two responses of one turn can differ, and a
+missing key states nothing. Claude Code marks the field as internal, so treat
+any value as possible and expect that it can go away.
+
 ### Why a turn failed
 
 A turn that fails answers `session/prompt` with a JSON-RPC error whose `data`
@@ -1803,7 +1813,8 @@ the SAME session. You do not need `session/load` or a new session.
   not retry at all. Codex retries according to its provider's
   `request_max_retries` / `stream_max_retries`, waits out `retry-after`, and
   sends an `error` notification with `willRetry: true` for each attempt. That
-  notification does not end the turn.
+  notification does not end the turn; see
+  [What Codex says while a turn runs](#what-codex-says-while-a-turn-runs).
 - **`resumable: true`** means the agent process was still running when the
   failure was answered, and the next `session/prompt` in this session continues
   the same conversation. If the agent exits after that answer, the retry fails
@@ -1832,11 +1843,92 @@ integers are kept; anything else is dropped. A misalignment block's `steer` and
 (`…[truncated]`) appended when cut. Hidden and control characters are shown as
 `<U+XXXX>` instead of passed through (`markVisible`): C0 controls other than tab
 and line feed, DEL, C1 controls, bidi and zero-width format characters,
-variation selectors and lone surrogates. In API-key mode, the key the
-app-server was logged in with is replaced with `[redacted]` before the text is
-marked and cut, in case the provider echoes it. Act on `reason` and `kind`, which
-never come from the message. Show the message to a person as quoted provider
+variation selectors and lone surrogates. Before the text is marked and cut,
+`[redacted]` replaces the key the app-server was logged in with, and what has the
+form of a secret; see
+[What is cleaned, and what is not](#what-is-cleaned-and-what-is-not). Act on
+`reason` and `kind`, which never come from the message. Show the message to a person as quoted provider
 text, never as an instruction. A field is absent when the provider sent nothing.
+
+### What Codex says while a turn runs
+
+Codex reports its own errors and warnings while it works, for example that the
+network is gone and that it is trying again. Each is a `notice` a client can
+show, with the detail in `_meta['particle.academy/provider_notice']`
+(`META_PROVIDER_NOTICE`, type `ProviderNotice`):
+
+```json
+{
+  "sessionUpdate": "notice",
+  "notice": { "level": "warning", "message": "Reconnecting... waiting for network" },
+  "_meta": {
+    "particle.academy/provider_notice": {
+      "type": "error",
+      "message": "Reconnecting... waiting for network",
+      "details": "Connection failed: error sending request",
+      "reason": "responseStreamDisconnected",
+      "willRetry": true,
+      "threadId": "...",
+      "turnId": "..."
+    }
+  }
+}
+```
+
+- **`type`** is `error` or `warning`, as Codex sent it. A warning ends nothing.
+- **`willRetry`** is only on an error. `true`: Codex tries again by itself.
+  `false`: it has given up, and the notice's level is `error`. In every other
+  case the level is `warning`. Codex does not say when it tries again.
+- **How the turn ended is said by the answer to `session/prompt`**, not by this
+  notice. The notice is sent first when Codex reports the error first, as it does.
+- **A field that Codex did not give is absent.** `turnId` is only there while
+  that turn runs, so a late error is not taken for the next turn's.
+- **Repeats are left out.** Codex repeats the same error for as long as it waits.
+  It is sent once, and again only after the turn went on. A warning is sent once
+  in a session. At most 50 different errors are sent until the turn goes on, 50
+  that belong to no running turn until the next turn ends, and 50 warnings in a
+  session. An error with `willRetry: false` is always sent. Nothing is sent when
+  a wait is over: the turn's next output shows it.
+- **There is no limit on the wait itself.** Codex 0.180.0 was seen waiting for a
+  gone server for 15 minutes. It repeats its error about once a minute, which
+  counts as activity, so a `turnInactivityTimeoutMs` below that (the default is
+  ten minutes) ends the turn. `session/cancel` ends it at any time, and the
+  session takes the next prompt.
+
+`message` and `details` are untrusted provider text, bounded like
+`providerMessage` above.
+
+#### What is cleaned, and what is not
+
+`[redacted]` replaces secrets in these texts from Codex: `message` and `details`
+here, `providerMessage` and `providerDetails` of a failed turn, Codex's refusals of
+a request that go to `onProtocolError` or with which `mcpServerStatus()` or
+`modelState()` rejects, and every text under `error` in an unmapped frame. It
+replaces
+
+- the API key the app-server was logged in with;
+- keys and tokens by their form, such as `sk-...`, `ghp_...` or a JWT;
+- the value of an `Authorization` or `Cookie` header, to the end of its line;
+- the value after a name such as `password`, `secret_key` or `token`: to its
+  closing quote, to the closing bracket when it is wrapped as in `Some("...")` or
+  `["..."]`, or without quotes to the next space or `&`;
+- the login and the query of an address, email addresses, and account ids.
+
+In structured data, every text under a key with such a name is replaced as a
+whole; numbers, `true`, `false` and `null` stay.
+
+It can take too much, and a secret in a form that is not listed can get through.
+A number of up to nine digits after `token` stays, because it is mostly a count;
+it can also be a one-time code.
+
+These texts are **not** cleaned:
+
+- the question of an MCP server that this driver declines (`onProtocolError`);
+- Codex's other notices, which arrive as unmapped `debug` notices:
+  `guardianWarning`, `configWarning`, `deprecationNotice` and the like;
+- the report of why an MCP server did not start;
+- what Codex writes to stderr;
+- the conversation itself: messages, tool input and tool results.
 
 ### Tool call updates
 
@@ -1936,10 +2028,17 @@ recorded. For Codex, the cut-off cases were tested with a scripted app-server.
 
 ## Native commands and file edits
 
-Codex CLI 0.167.0 sessions emit `available_commands_update` in the same shape as
-Claude, offering `compact` and `review`. These are measured App Server operations,
-not discovery of the full TUI catalog. `META_COMMAND_CATALOG` marks that catalog
-as incomplete; other CLI versions and `nativeTools: 'none'` report `null`.
+Codex sessions emit `available_commands_update` in the same shape as Claude,
+offering `compact` and `review`, with every version of the CLI. These are App
+Server operations, not discovery of the full TUI catalog. `META_COMMAND_CATALOG`
+marks that catalog as incomplete; `nativeTools: 'none'` reports `null`.
+
+A Codex that lacks one of the two says so when it is first used: that call is
+refused with the reason `native_method_missing`, the command leaves the list, and
+the session goes on. Codex 0.80.0, for example, has `review` but not `compact`.
+When Codex refuses a command for another reason, for example because it is busy,
+that call fails with `native_refused`; the command stays in the list and the
+session goes on.
 
 After `await driver.ready`, call `await driver.runCommand('compact')` or
 `await driver.runCommand('review')`. Acceptance resolves that promise; native
@@ -1957,8 +2056,9 @@ ACP reports an exact native command's refusal as invalid-request-parameter error
 data. Native command execution never falls back to model emulation or a host shell
 command.
 Cancellation uses the native turn once its ID is known. A lost or malformed
-acknowledgement or an unexpected native error closes the session because execution
-may have begun.
+acknowledgement closes the session because execution may have begun. So does an
+error that comes after a turn or an item was reported, or one without a numeric
+code or with a code other than -32600, -32601, -32602, -32603 and -32001.
 
 Codex tool updates use `name: 'shell'` for native command execution,
 `name: '<server>.<tool>'` for MCP calls and `name: 'edit'` for file changes.

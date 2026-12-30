@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   META_NS,
   META_RATE_LIMIT,
+  META_THINKING_DISPLAY,
   META_THINKING_SIGNATURE,
   META_THINKING_TOKENS_ESTIMATE,
   META_UNMAPPED_FRAME,
@@ -33,6 +34,7 @@ describe('namespacing', () => {
 
   it('gives every declared key our namespace', () => {
     for (const key of [
+      META_THINKING_DISPLAY,
       META_THINKING_SIGNATURE,
       META_THINKING_TOKENS_ESTIMATE,
       META_RATE_LIMIT,
@@ -44,6 +46,7 @@ describe('namespacing', () => {
 
   it('keeps the declared keys distinct', () => {
     const keys = [
+      META_THINKING_DISPLAY,
       META_THINKING_SIGNATURE,
       META_THINKING_TOKENS_ESTIMATE,
       META_RATE_LIMIT,

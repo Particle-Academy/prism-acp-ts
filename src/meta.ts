@@ -86,6 +86,13 @@ export const META_THINKING_SIGNATURE = metaKey('thinking_signature');
 /** An ESTIMATE of thinking tokens. Deliberately not merged into measured usage. */
 export const META_THINKING_TOKENS_ESTIMATE = metaKey('thinking_tokens_estimate');
 
+/**
+ * On an `agent_thought_chunk` of Claude: the display its text was requested with, as Claude Code names it. It says nothing
+ * about how to show the text. Only where the frame of that chunk says it: two responses of one turn can differ, and no
+ * key states nothing. Claude Code marks the field as internal, so it can go away.
+ */
+export const META_THINKING_DISPLAY = metaKey('thinking_display');
+
 /** Structured rate-limit detail, alongside the human-readable notice. */
 export const META_RATE_LIMIT = metaKey('rate_limit');
 
@@ -367,6 +374,29 @@ export const META_COMPACTION_TRIGGER = metaKey('compaction_trigger');
  * answered, so it is left out.
  */
 export const META_COMPACTION_REASON = metaKey('compaction_reason');
+
+/** What {@link META_PROVIDER_NOTICE} holds. A field that Codex did not give is absent, never guessed. */
+export interface ProviderNotice {
+  readonly type: 'warning' | 'error';
+  /** Codex's own words, cleaned and bounded; also the notice's `message`. */
+  readonly message?: string;
+  /** What Codex adds to an error, cleaned and bounded. */
+  readonly details?: string;
+  /** Codex's own code for an error, such as `responseStreamDisconnected`. */
+  readonly reason?: string;
+  /** For an error: whether Codex tries again by itself. `false`: it has given up. */
+  readonly willRetry?: boolean;
+  readonly threadId?: string;
+  /** Codex's turn. Absent on a warning, and on an error that comes when that turn is not running. */
+  readonly turnId?: string;
+}
+
+/**
+ * On a `notice` that passes on Codex's own `error` or `warning`: a {@link ProviderNotice}. The notice's level is `error`
+ * when Codex has given up, else `warning`. The texts are untrusted provider text. How a turn ended is said by the turn's
+ * end alone, not by this notice. An error that Codex tries again is sent once for each wait, a warning once in a session.
+ */
+export const META_PROVIDER_NOTICE = metaKey('provider_notice');
 
 /**
  * On an `agent_message_chunk`: this text is a built-in command's own output (e.g. "Compacted"), not the model's.

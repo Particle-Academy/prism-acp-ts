@@ -9,11 +9,13 @@ import { apiKeyEnvironment, apiKeyHome, type ProviderCredentials } from '../cred
 import { codexRateLimitReading, unreadableRateLimitReading, unsupportedRateLimitReading } from '../rate-limit-reading.js';
 import { preparePrompt, type PreparedBlock, type PromptContent } from '../prompt.js';
 import { codexFailureOf } from '../turn-failure.js';
+import { cleanProviderText, isSecretName, redactProviderText } from '../provider-text.js';
+import { REDACTED } from '../redact.js';
 import { codexMcpConfig, codexMcpSessionConfig, codexMcpShellPolicy, codexMcpDisabledConfig, readDisabledMcpServers, readMcpServers, type McpServer, type McpToolApproval } from '../mcp.js';
 import { isValidCliSessionId } from '../session-id.js';
 import { stripAnsiControlSequences } from '../text.js';
 import { assertRestrictedCli, assertRestrictedConfig, assertRestrictedModel, CODEX_NATIVE_TOOLS_NONE, CodexNativeToolsRefused, RESTRICTED_STARTUP_ARGS, restrictedToolConfig } from './native-tools.js';
-import { JsonRpcPeer, RpcError, RpcTimeoutError } from '../jsonrpc.js';
+import { JsonRpcPeer, RpcError, rpcCodeWasGiven, RpcTimeoutError } from '../jsonrpc.js';
 import { SteerInputError, SteerLedger, SteerUnsupported, safeNativeId, steeringCliVersion, steeringVersionSupported, validSteerId, type SteerAcceptance, type SteerOptions, type SteerState, type SteerUpdate, type SteeringState } from '../steer.js';
 import { readCodexConfig, mergeCodexConfig, type CodexConfig } from './config.js';
 import {
@@ -23,6 +25,7 @@ import {
   META_MODEL,
   META_COMMAND_SOURCE,
   META_COMMAND_CATALOG,
+  META_PROVIDER_NOTICE,
   META_NATIVE_METHOD,
   META_NATIVE_ITEM,
   META_NATIVE_ITEM_TYPE,
@@ -38,13 +41,14 @@ import {
   META_USAGE,
   withMeta,
   projectBudgetedToolMeta,
+  type ProviderNotice,
 } from '../meta.js';
 import { PLAN_ENTRY_PRIORITY, planTitle } from '../plan.js';
 import { codexListedReport, codexStartupReport, type McpServerReport } from '../mcp-status.js';
 import { LivenessGate, pingTimeoutMs, type PingOptions } from '../liveness.js';
 import { assertNoRemoteControlArgs, encodeCodexFrame } from '../remote-control.js';
 import { codexFileEdits, FileEditRefused, type FileEdit } from '../edits.js';
-import { codexCommand, commandsMeasured, CommandUnsupported, type CodexCommand } from './commands.js';
+import { codexCommand, CommandUnsupported, type CodexCommand } from './commands.js';
 import type {
   AgentDriver,
   DriverEvents,
@@ -168,9 +172,16 @@ const APPROVAL_METHODS = new Set([
   'execCommandApproval',
 ]);
 const MAX_HISTORY_PAGES = 10_000;
+/** Codex's codes for a request it did not take: invalid request, invalid parameters, internal error, overloaded. */
+const REFUSAL_CODES: ReadonlySet<number> = new Set([-32600, -32602, -32603, -32001]);
 const MAX_REPLAY_DIAGNOSTIC_REASONS = 32;
 const DEFAULT_TURN_INACTIVITY_TIMEOUT_MS = 600_000;
 const MAX_COMMAND_OUTPUT_CHARS = 1_000_000;
+/** How many different errors in one wait, and warnings in one session, are told to the client. */
+const MAX_REPEATED_NOTICES = 50;
+/** A frame nested deeper than this is not passed on: the copy that is cleaned could not be made. */
+const MAX_UNMAPPED_DEPTH = 500;
+const TOO_DEEP = Object.freeze({ description: `nested deeper than ${MAX_UNMAPPED_DEPTH}` });
 const COMMAND_OUTPUT_INTERVAL_MS = 200;
 
 /**
@@ -241,6 +252,12 @@ export class CodexDriver implements AgentDriver {
   readonly #messageDeltas = new Set<string>();
   /** The API key this app-server was logged in with, if any: redacted from forwarded provider failure text (G-311). */
   #loginKey: string | null = null;
+  /** The errors of the running turn told since it last made progress; all others since the last turn ended. */
+  readonly #toldErrors = new Set<string>();
+  readonly #toldOtherErrors = new Set<string>();
+  /** Whether a turn or an item was reported since a command was sent: then it may have begun, whatever its answer says. */
+  #commandBegan = false;
+  readonly #toldWarnings = new Set<string>();
   readonly #reasoningDeltas = new Set<string>();
   readonly #commandOutputs = new Map<string, { text: string; truncated: boolean }>();
   readonly #commandOutputTimers = new Map<string, ReturnType<typeof setTimeout>>();
@@ -416,7 +433,7 @@ export class CodexDriver implements AgentDriver {
       if (this.#options.nativeTools === 'none') this.#shutdown('SIGTERM');
       this.#events.onProtocolError?.(cause instanceof CodexNativeToolsRefused ? cause.message
         : this.#options.nativeTools === 'none' ? 'Codex app-server startup failed while verifying nativeTools restriction'
-          : safeError('Codex app-server startup failed', cause));
+          : safeError('Codex app-server startup failed', cause, this.#secrets));
       this.#finishTurn({ stopReason: null, isError: true, raw: 'app-server startup failed' });
       this.#shutdown('SIGTERM');
     });
@@ -461,10 +478,10 @@ export class CodexDriver implements AgentDriver {
     if (this.#closed) throw new CommandUnsupported('session_closed');
     if (!this.#started || !this.#restrictedReady || this.#threadId === null || this.#peer === null) throw new CommandUnsupported('not_ready');
     if (this.#options.nativeTools === 'none') throw new CommandUnsupported('native_tools_restricted');
-    if (!commandsMeasured(this.#cliVersion)) throw new CommandUnsupported('unmeasured_cli');
     if (this.#missingCommands.has(command)) throw new CommandUnsupported('native_method_missing');
     if (this.#turnInFlight || this.#queuedPrompt !== null) throw new CommandUnsupported('busy');
     this.#turnInFlight = true;
+    this.#commandBegan = false;
     this.#beginTurnDeadline();
     return { command, generation: ++this.#turnGeneration };
   }
@@ -476,7 +493,7 @@ export class CodexDriver implements AgentDriver {
         ...(command === 'review' ? { target: { type: 'uncommittedChanges' }, delivery: 'inline' } : {}),
       }, { timeoutMs: 30_000 });
       if (generation !== this.#turnGeneration || this.#closed) return;
-      if (command === 'compact' && (asObject(reply) === undefined || Object.keys(reply as object).length !== 0)) {
+      if (command === 'compact' && asObject(reply) === undefined) {
         throw new Error('invalid native command acknowledgement');
       }
       if (command === 'review') {
@@ -493,8 +510,10 @@ export class CodexDriver implements AgentDriver {
       const missing = rejected && (cause.code === -32601 || cause.code === -32600 && /unknown (?:variant|method)|method not found/i.test(cause.message));
       if (generation !== this.#turnGeneration || this.#closed) throw new CommandUnsupported(missing ? 'native_method_missing' : 'native_refused');
       if (missing) this.#missingCommands.add(command);
-      // A lost/malformed acknowledgement cannot prove that execution never began. Close before another operation.
-      if (!missing) this.#shutdown('SIGTERM');
+      // Codex's own refusal, with its code, and nothing of the command was seen: the session goes on. A lost or malformed
+      // answer, or an error of another kind, cannot prove that execution never began. Close before another operation.
+      const refused = rejected && rpcCodeWasGiven(cause) && REFUSAL_CODES.has(cause.code) && !this.#commandBegan;
+      if (!missing && !refused) this.#shutdown('SIGTERM');
       const reason = missing ? 'native_method_missing' : 'native_refused';
       this.#finishTurn({ stopReason: null, isError: true, raw: 'command_unsupported', commandFailure: { code: 'command_unsupported', reason } });
       if (missing) this.#publishCommands();
@@ -503,7 +522,7 @@ export class CodexDriver implements AgentDriver {
   }
 
   #publishCommands(): void {
-    const supported = this.#options.nativeTools !== 'none' && commandsMeasured(this.#cliVersion);
+    const supported = this.#options.nativeTools !== 'none';
     this.#emit(withMeta({ sessionUpdate: 'available_commands_update', availableCommands: supported
       ? (['compact', 'review'] as const).filter(name => !this.#missingCommands.has(name)).map(name => ({
         name, description: name === 'compact' ? 'Compact this thread' : 'Review uncommitted changes',
@@ -683,7 +702,7 @@ export class CodexDriver implements AgentDriver {
       await this.#requirePeer().request('turn/interrupt', { threadId, turnId }, { onRefused: failed });
     } catch (cause) {
       failed();
-      throw new Error(safeError('Codex turn/interrupt failed', cause));
+      throw new Error(safeError('Codex turn/interrupt failed', cause, this.#secrets));
     }
   }
 
@@ -727,7 +746,8 @@ export class CodexDriver implements AgentDriver {
     const availableModels: AvailableModel[] = [];
     let cursor: string | null = null;
     for (let page = 0; page < 20; page += 1) {
-      const result = asObject(await peer.request('model/list', { cursor, includeHidden: false }));
+      const result = asObject(await peer.request('model/list', { cursor, includeHidden: false })
+        .catch((cause: unknown) => { throw this.#cleanRefusal(cause); }));
       availableModels.push(...codexModelsOf(result).filter((model) => this.#options.nativeTools !== 'none'
         || (CODEX_NATIVE_TOOLS_NONE.models as readonly string[]).includes(model.modelId)));
       const next = asString(result?.nextCursor);
@@ -906,7 +926,7 @@ export class CodexDriver implements AgentDriver {
    * Ask Codex now for this thread's MCP servers, with live status and callable tool counts
    * (`mcpServerStatus/list`, scoped to the thread). Scoping is what makes it useful: measured on codex-cli
    * 0.163.0, the unscoped list leaves out servers given to the thread and reports no runtime status. Rejects if
-   * the session has no thread yet or Codex refuses the request.
+   * the session has no thread yet or Codex refuses the request; then its text is cleaned.
    */
   async mcpServerStatus(): Promise<readonly McpServerReport[]> {
     const threadId = this.#threadId;
@@ -919,7 +939,7 @@ export class CodexDriver implements AgentDriver {
         threadId,
         detail: 'toolsAndAuthOnly',
         ...(cursor === undefined ? {} : { cursor }),
-      }));
+      }).catch((cause: unknown) => { throw this.#cleanRefusal(cause); }));
       const data = Array.isArray(response?.data) ? response.data : [];
       for (const entry of data) {
         const report = codexListedReport(asObject(entry) ?? {});
@@ -938,7 +958,7 @@ export class CodexDriver implements AgentDriver {
       this.#emitRateLimit(result);
     } catch (cause) {
       // Account telemetry is optional; an unavailable read is not a turn error.
-      this.#recordUnmapped(safeError('account/rateLimits/read failed', cause), {
+      this.#recordUnmapped(safeError('account/rateLimits/read failed', cause, this.#secrets), {
         method: 'account/rateLimits/read',
       }, undefined, {
         [META_RATE_LIMIT_READING]: this.#apiKeySession()
@@ -1074,7 +1094,7 @@ export class CodexDriver implements AgentDriver {
         }
       })
       .catch((cause: unknown) => {
-        this.#events.onProtocolError?.(safeError('Codex turn/start failed', cause));
+        this.#events.onProtocolError?.(safeError('Codex turn/start failed', cause, this.#secrets));
         this.#finishTurn({ stopReason: null, isError: true, raw: 'turn/start failed' });
       });
   }
@@ -1172,10 +1192,14 @@ export class CodexDriver implements AgentDriver {
       this.#steers.observe(object.threadId, object.turnId, object.item);
       if (turnId !== undefined && this.#completedTurns.has(turnId)) return;
     }
+    // Before the check of the turn: that Codex has given up must reach the client, whatever turn it names.
+    if (method === 'error' || method === 'warning') { this.#tell(method, object); return; }
     if (this.#activeTurn !== null && turnId !== undefined && turnId !== this.#activeTurn) {
       this.#recordUnmapped(`Codex notification belongs to another turn: ${method}`, { method, params });
       return;
     }
+    // The turn goes on: what Codex says of its next wait is news again.
+    if (method.startsWith('item/') || method.startsWith('turn/')) { this.#toldErrors.clear(); this.#commandBegan = true; }
     if (!KNOWN_NOTIFICATIONS.has(method)) {
       this.#recordUnmapped(`unmapped Codex notification: ${method}`, { method, params });
       return;
@@ -1223,7 +1247,7 @@ export class CodexDriver implements AgentDriver {
           try { assertRestrictedModel(to); }
           catch (cause) {
             this.#shutdown('SIGTERM');
-            this.#events.onProtocolError?.(cause instanceof CodexNativeToolsRefused ? cause.message : safeError('Codex restriction refused a model reroute', cause));
+            this.#events.onProtocolError?.(cause instanceof CodexNativeToolsRefused ? cause.message : safeError('Codex restriction refused a model reroute', cause, this.#secrets));
             this.#finishTurn({ stopReason: null, isError: true, raw: 'nativeTools restriction refused model reroute' });
             return;
           }
@@ -1285,7 +1309,7 @@ export class CodexDriver implements AgentDriver {
         } else {
           // The reason rides on the outcome (tynn #791): a usage limit read as an ordinary failure was never resumed.
           // Its provider message and details are untrusted text: bounded, marked, and never holding the login key.
-          const failure = codexFailureOf(turn.error, this.#loginKey === null ? {} : { redact: [this.#loginKey] });
+          const failure = codexFailureOf(turn.error, { redact: this.#secrets });
           this.#finishTurn({ stopReason: null, isError: true, raw: status, ...(failure === undefined ? {} : { failure }) }, id);
         }
         return;
@@ -1922,6 +1946,61 @@ export class CodexDriver implements AgentDriver {
     this.#emit(withMeta({ sessionUpdate: 'notice', notice: { level: 'debug', message: 'model' } }, { [META_MODEL]: model }));
   }
 
+  get #secrets(): readonly string[] {
+    return this.#loginKey === null ? [] : [this.#loginKey];
+  }
+
+  /**
+   * The texts of every `error` (also `lastError`) in a frame that is passed on as it came, cleaned as they are everywhere
+   * else. A text under the name of a secret is one: it is replaced whole.
+   */
+  #cleanErrors(value: unknown, inError = false, isSecret = false): unknown {
+    if (typeof value === 'string') return !inError || value === '' ? value : isSecret ? REDACTED : cleanProviderText(value, this.#secrets);
+    if (Array.isArray(value)) return value.map((entry) => this.#cleanErrors(entry, inError, isSecret));
+    const object = asObject(value);
+    return object === undefined ? value
+      : Object.fromEntries(Object.entries(object).map(([key, entry]) => [key, this.#cleanErrors(entry, inError || /error$/i.test(key), isSecret || isSecretName(key))]));
+  }
+
+  /** Codex's refusal of a request, for a host that gets the error itself: the same class and code, its texts cleaned. */
+  #cleanRefusal(cause: unknown): unknown {
+    if (!(cause instanceof RpcError)) return cause;
+    const data = nestedDeeper(cause.data, MAX_UNMAPPED_DEPTH) ? TOO_DEEP : this.#cleanErrors(cause.data, true);
+    return new RpcError(cause.code, cleanProviderText(cause.message, this.#secrets), data);
+  }
+
+  /** Codex's own `error` or `warning`, as a notice a client can show. Its text comes from outside. */
+  #tell(type: 'error' | 'warning', params: Record<string, unknown>): void {
+    const error = type === 'error' ? asObject(params.error) ?? {} : {};
+    const clean = (value: unknown) => (asString(value) ? cleanProviderText(value as string, this.#secrets) : undefined);
+    const message = clean(type === 'error' ? error.message : params.message), details = clean(error.additionalDetails);
+    const info = error.codexErrorInfo, code = asString(info) ?? Object.keys(asObject(info) ?? {})[0];
+    const willRetry = type === 'error' && typeof params.willRetry === 'boolean' ? params.willRetry : undefined;
+    // Only the turn that is running: a late error must not be read as the next turn's, nor name the last one.
+    const turnId = type === 'error' && this.#turnInFlight && safeNativeId(params.turnId)
+      && (this.#activeTurn === null ? !this.#completedTurns.has(params.turnId) : params.turnId === this.#activeTurn) ? params.turnId : undefined;
+    const notice: ProviderNotice = {
+      type,
+      ...(message === undefined ? {} : { message }),
+      ...(details === undefined ? {} : { details }),
+      ...(code !== undefined && /^[A-Za-z]\w{0,63}$/.test(code) ? { reason: code } : {}),
+      ...(willRetry === undefined ? {} : { willRetry }),
+      ...(safeNativeId(params.threadId) ? { threadId: params.threadId } : {}),
+      ...(turnId === undefined ? {} : { turnId }),
+    };
+    // Codex repeats itself for as long as it waits. That it has given up is never held back.
+    if (willRetry !== false) {
+      const told = type === 'warning' ? this.#toldWarnings : turnId === undefined ? this.#toldOtherErrors : this.#toldErrors;
+      const key = JSON.stringify(notice);
+      if (told.has(key) || told.size >= MAX_REPEATED_NOTICES) return;
+      told.add(key);
+    }
+    this.#emit(withMeta(
+      { sessionUpdate: 'notice', notice: { level: willRetry === false ? 'error' : 'warning', message: message ?? `Codex reported ${type === 'error' ? 'an error' : 'a warning'} without a message.` } },
+      { [META_PROVIDER_NOTICE]: notice },
+    ));
+  }
+
   #recordUnmapped(reason: string, frame: unknown, replay?: ReplayState, extraMeta: Record<string, unknown> = {}): void {
     if (replay !== undefined) {
       replay.diagnostics++;
@@ -1932,7 +2011,7 @@ export class CodexDriver implements AgentDriver {
       else replay.omittedDiagnostics++;
       return;
     }
-    const safeFrame = stripPrivateIdentifiers(frame);
+    const safeFrame = nestedDeeper(frame, MAX_UNMAPPED_DEPTH) ? TOO_DEEP : this.#cleanErrors(stripPrivateIdentifiers(frame));
     this.#emit(
       withMeta(
         { sessionUpdate: 'notice', notice: { level: 'debug', message: reason } },
@@ -2002,6 +2081,8 @@ export class CodexDriver implements AgentDriver {
     this.#clearTurnDeadline();
     this.#releasePendingCancel();
     this.#activeTurn = null;
+    this.#toldErrors.clear();
+    this.#toldOtherErrors.clear();
     this.#cancellingTurn = null;
     this.#standingInterrupts.clear();
     this.#turnInFlight = false;
@@ -2155,15 +2236,16 @@ function isMintedAcpId(id: string): boolean {
 /**
  * A provider failure, as text an embedder can show. An RPC error keeps its code AND the app-server's own message:
  * dropping the message hid why a graceful restart died ("a codex app-server error", tynn 2026-10-22). The message is
- * provider text, so terminal control sequences are stripped, it is put on one line and bounded; a non-RPC cause
- * still reports only its type, since an arbitrary Error message can carry anything.
+ * provider text, so terminal control sequences are stripped, secrets are replaced, it is put on one line and bounded;
+ * a non-RPC cause still reports only its type, since an arbitrary Error message can carry anything.
  */
-function safeError(prefix: string, cause: unknown): string {
+function safeError(prefix: string, cause: unknown, secrets: readonly string[]): string {
   if (cause !== null && typeof cause === 'object' && 'code' in cause) {
     const code = (cause as { code?: unknown }).code;
     const raw = (cause as { message?: unknown }).message;
     const message = typeof raw === 'string'
-      ? stripAnsiControlSequences(raw).text.replace(/\s+/g, ' ').trim().slice(0, 300)
+      // Before and after: a sequence can split a secret, and without it one can run into the word before.
+      ? redactProviderText(stripAnsiControlSequences(redactProviderText(raw, secrets)).text, secrets).replace(/\s+/g, ' ').trim().slice(0, 300)
       : '';
     return `${prefix} (RPC code ${typeof code === 'number' ? code : 'unknown'}${message === '' ? '' : `: ${message}`})`;
   }
@@ -2218,6 +2300,15 @@ function textToolContent(text: string): Record<string, unknown>[] {
 
 function publicFields(value: Record<string, unknown>): Record<string, unknown> {
   return stripPrivateIdentifiers(value) as Record<string, unknown>;
+}
+
+function nestedDeeper(value: unknown, limit: number): boolean {
+  let level = [value];
+  for (let depth = 0; depth <= limit; depth += 1) {
+    level = level.flatMap((entry) => (typeof entry === 'object' && entry !== null ? Object.values(entry) : []));
+    if (level.length === 0) return false;
+  }
+  return true;
 }
 
 function stripPrivateIdentifiers(value: unknown, sensitiveContext = false): unknown {

@@ -57,6 +57,13 @@ export class RpcError extends Error {
   }
 }
 
+const codeGiven = new WeakSet<RpcError>();
+
+/** Whether the other side itself sent the code of this error. Without one, `code` is {@link RPC_INTERNAL_ERROR}. */
+export function rpcCodeWasGiven(error: RpcError): boolean {
+  return codeGiven.has(error);
+}
+
 export type RequestHandler = (params: unknown) => unknown | Promise<unknown>;
 export type NotificationHandler = (params: unknown) => void;
 
@@ -254,13 +261,14 @@ export class JsonRpcPeer {
     if (isObject(frame.error)) {
       const error = frame.error;
       pending.onRefused?.();
-      pending.reject(
-        new RpcError(
-          typeof error.code === 'number' ? error.code : RPC_INTERNAL_ERROR,
-          typeof error.message === 'string' ? error.message : 'unknown RPC error',
-          error.data,
-        ),
+      const given = typeof error.code === 'number';
+      const refusal = new RpcError(
+        given ? error.code as number : RPC_INTERNAL_ERROR,
+        typeof error.message === 'string' ? error.message : 'unknown RPC error',
+        error.data,
       );
+      if (given) codeGiven.add(refusal);
+      pending.reject(refusal);
       return;
     }
 
