@@ -12,7 +12,7 @@ class Native implements CodexTransport {
   readonly sent: Record<string, any>[] = [];
   readonly held: Record<string, any>[] = [];
   holdCommand = false;
-  commandError: { code: number; message: string } | null = null;
+  commandError: { code?: unknown; message?: string } | null = null;
   malformedReview = false;
   compactReply: unknown = {};
   closes = 0;
@@ -179,6 +179,11 @@ describe('native Codex operations, not model slash emulation', () => {
       driver.prompt('next'); await tick(); native.end('ordinary-turn');
       expect(native.closes).toBe(0); expect(outcomes).toHaveLength(3);
     }
+  });
+  it.each([{}, { message: 'x' }, { code: '-32603', message: 'x' }, { code: null, message: 'x' }])('an error without a code of its own, %j, says nothing of the command: the session is closed', async error => {
+    const { driver, native } = await setup(); native.commandError = error;
+    await expect(driver.runCommand('compact')).rejects.toMatchObject({ reason: 'native_refused' });
+    expect(native.closes).toBe(1); expect(() => driver.prompt('overlap')).toThrow('exited');
   });
   it.each([
     ['turn/started', { turn: { id: 'compact-turn' } }], ['item/started', { turnId: 'compact-turn', item: { type: 'contextCompaction', id: 'c' } }],

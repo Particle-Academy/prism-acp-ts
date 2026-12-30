@@ -5,7 +5,7 @@ import { afterAll, afterEach, describe, expect, it } from 'vitest';
 import { AcpAgent } from '../src/acp/agent.js';
 import { CodexDriver, type CodexDriverOptions } from '../src/codex/driver.js';
 import type { CodexTransport, CodexTransportHandlers } from '../src/codex/transport.js';
-import { JsonRpcPeer } from '../src/jsonrpc.js';
+import { JsonRpcPeer, RpcError } from '../src/jsonrpc.js';
 import { META_PROVIDER_NOTICE, META_TURN_FAILURE, META_UNMAPPED_FRAME } from '../src/meta.js';
 
 type Row = Record<string, any>;
@@ -126,6 +126,13 @@ describe("Codex's own errors and warnings", () => {
     expect(s.seen.slice(151).map((one) => (one as Row).turnId)).toEqual(Array(50).fill('turn-2'));
   });
 
+  it('the ended turn is not named while the next one has no id yet', async () => {
+    const s = await session(); await s.turn(); s.server.end('completed');
+    s.driver.prompt('next'); s.error(GIVEN_UP, 'turn-1');
+    expect(s.seen.at(-1)).toEqual({ type: 'error', message: GIVEN_UP.error.message, reason: 'httpConnectionFailed', willRetry: false, threadId: 'thread-1' });
+    await tick(); s.server.end('completed');
+  });
+
   it('while a turn runs, no other turn is named, and no thread that is not a plain id', async () => {
     const s = await session(); await s.turn();
     for (const id of ['turn-never', 'turn-1']) s.error(GIVEN_UP, id);
@@ -228,6 +235,12 @@ describe("Codex's own errors and warnings", () => {
       ['a refused turn', { 'turn/start': REFUSED }, (s) => s.turn(), problem('Codex turn/start failed')],
       ['a refused interrupt', { 'turn/interrupt': REFUSED }, async (s) => { await s.turn(); await expect(s.driver.cancel()).rejects.toThrow(`(RPC code -1: ${CLEAN})`); }, () => {}],
       ['refused rate limits', { 'account/rateLimits/read': REFUSED }, async (s) => { await s.driver.readRateLimits().catch(() => {}); await tick(); }, (s) => { expect(s.updates.map((update) => update._meta?.[META_UNMAPPED_FRAME]?.reason)).toContain(`account/rateLimits/read failed (RPC code -1: ${CLEAN})`); }],
+      ['a refused list of MCP servers', { 'mcpServerStatus/list': { code: -7, message: TEXT, data: { why: [TEXT, 5], key: null } } }, async (s) => {
+        const error = await s.driver.mcpServerStatus().catch((cause: unknown) => cause);
+        expect(error).toBeInstanceOf(RpcError);
+        expect(error).toMatchObject({ name: 'RpcError', code: -7, message: CLEAN, data: { why: [CLEAN, 5], key: null } });
+        expect(String((error as Error).stack)).not.toContain('fake-key');
+      }, () => {}],
       ['a start that failed', { 'thread/start': REFUSED }, () => tick(), problem('Codex app-server startup failed')],
       ['a refused login', { 'account/login/start': REFUSED }, () => tick(), (s) => { expect(s.problems).toHaveLength(1); }],
     ])('%s does not hold it', async (_route, refusals, act, check) => {
@@ -241,6 +254,20 @@ describe("Codex's own errors and warnings", () => {
     const s = await session(); s.server.refusal = { code: -1, message: 'no key: sk-Ab12\u001b]0;title\u0007Cd34Ef56Gh78' };
     await s.turn();
     expect(s.problems).toEqual(['Codex turn/start failed (RPC code -1: no key: [redacted])']);
+  });
+
+  it.each([['sk-Ab12\u001b[31mCd34Ef56Gh78', '[redacted]'], ['key\u001b[31msk-Ab12Cd34Ef56', 'key[redacted]'], ['key\u0007sk-Ab12Cd34Ef56', 'key[redacted]']])('a refusal with %j: split or run together, the key does not show', async (text, clean) => {
+    const s = await session(); s.server.refusal = { code: -1, message: text };
+    await s.turn();
+    expect(s.problems).toEqual([`Codex turn/start failed (RPC code -1: ${clean})`]);
+  });
+
+  it('a refusal of the list of MCP servers with data that is nested too deeply, or with none', async () => {
+    const s = await session();
+    s.server.refusals['mcpServerStatus/list'] = { code: -7, message: 'no', data: JSON.parse(`${'['.repeat(20_000)}${']'.repeat(20_000)}`) };
+    await expect(s.driver.mcpServerStatus()).rejects.toMatchObject({ code: -7, message: 'no', data: { description: 'nested deeper than 500' } });
+    s.server.refusals['mcpServerStatus/list'] = { code: -7, message: 'no' };
+    await expect(s.driver.mcpServerStatus()).rejects.toMatchObject({ code: -7, data: undefined });
   });
 
   it('a refused turn is reported with its words, and without the secret in them', async () => {

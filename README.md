@@ -1892,23 +1892,28 @@ show, with the detail in `_meta['particle.academy/provider_notice']`
 
 `[redacted]` replaces secrets in these texts from Codex: `message` and `details`
 here, `providerMessage` and `providerDetails` of a failed turn, Codex's refusals of
-a request that go to `onProtocolError`, and every text under `error` in an
-unmapped frame. It replaces
+a request that go to `onProtocolError` or with which `mcpServerStatus()` rejects,
+and every text under `error` in an unmapped frame. It replaces
 
 - the API key the app-server was logged in with;
 - keys and tokens by their form, such as `sk-...`, `ghp_...` or a JWT;
 - the value of an `Authorization` or `Cookie` header, to the end of its line;
 - the value after a name such as `password`, `secret_key` or `token`: to its
-  closing quote, or without quotes to the next space or `&`;
+  closing quote, to the closing bracket when it is wrapped as in `Some("...")` or
+  `["..."]`, or without quotes to the next space or `&`;
 - the login and the query of an address, email addresses, and account ids.
 
 It can take too much, and a secret in a form that is not listed can get through.
+A number of up to nine digits after `token` stays, because it is mostly a count;
+it can also be a one-time code.
 
 These texts are **not** cleaned:
 
 - the question of an MCP server that this driver declines (`onProtocolError`);
 - Codex's other notices, which arrive as unmapped `debug` notices:
   `guardianWarning`, `configWarning`, `deprecationNotice` and the like;
+- Codex's refusal to list its models: `modelState()` rejects with it, and over ACP
+  it goes to `onProtocolError` when a session starts;
 - the report of why an MCP server did not start;
 - what Codex writes to stderr;
 - the conversation itself: messages, tool input and tool results.
@@ -2040,8 +2045,8 @@ data. Native command execution never falls back to model emulation or a host she
 command.
 Cancellation uses the native turn once its ID is known. A lost or malformed
 acknowledgement closes the session because execution may have begun. So does an
-error that comes after a turn or an item was reported, or one with a code other
-than -32600, -32601, -32602, -32603 and -32001.
+error that comes after a turn or an item was reported, or one without a numeric
+code or with a code other than -32600, -32601, -32602, -32603 and -32001.
 
 Codex tool updates use `name: 'shell'` for native command execution,
 `name: '<server>.<tool>'` for MCP calls and `name: 'edit'` for file changes.

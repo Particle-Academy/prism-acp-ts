@@ -50,13 +50,36 @@ describe('text from Codex without secrets', () => {
     ["password='a b\npassword='c d\nend", `password='${R}'${R}\nend`],
     ["password='two\nlines' end", `password='${R}' end`],
     ['{"password":"","n":"1"}', '{"password":"","n":"1"}'],
-    // A bare value.
+    // A wrapped one: up to its closing bracket.
+    ['api_key: Some("SECRET"), next', `api_key: ${R}, next`],
+    ['Auth { api_key: Some(Secret("a) b")), n: 1 }', `Auth { api_key: ${R}, n: 1 }`],
+    ['{"api_key":["S1", "S2"],"n":1}', `{"api_key":${R},"n":1}`],
+    ['{"credentials": { "user": "a]", "key": {"b": "c d"} }, "n": 1}', `{"credentials": ${R}, "n": 1}`],
+    ['password=[["a b"]] end', `password=${R} end`],
+    ["password=('a b') end", `password=${R} end`],
+    ['"{\\"token\\":[\\"a \\\\\\" ] b\\"],\\"n\\":1}"', `"{\\"token\\":${R},\\"n\\":1}"`],
+    ['token: Some("123456")', `token: ${R}`],
+    ['password=["a b\nnext', `password=${R}\nnext`],
+    ['{"cookie": a="1"; b=SECRET\nnext', `{"cookie": ${R}\nnext`],
+    // With the hidden characters around it, but not with the brackets of a mark.
+    ['x \u200bsk-Ab12Cd34Ef56\u200b\u0007 y', `x ${R} y`],
+    [`password=a${R} y`, `password=${R} y`],
+    // A bare value: to the next space or `&`.
+    ['password=ab"cdSECRET next', `password=${R} next`],
+    ['password=ab<SECRET> next', `password=${R} next`],
+    ['password=<SECRET>&n=1', `password=${R}&n=1`],
+    ['{"password":12345,x', `{"password":${R}`],
+    ['{"authorization": Basic dXNl, x', `{"authorization": ${R} ${R}`],
+    // A carriage return alone does not end the line of a header.
+    ['Cookie: a=1;\rb=2\nnext', `Cookie: ${R}\nnext`],
+    [`{"token":${R}}\u200b`, `{"token":${R}}\u200b`],
     ['password=ab,cd;ef&user=me', `password=${R}&user=me`],
     ["password=it's&n=1", `password=${R}&n=1`],
     ['(password=abc), next', `(password=${R}), next`],
     // Addresses.
     ['for jane.doe@163.com, jane@1und1.de', `for ${R}, ${R}`],
     ['https://host.example/a/user:pass@b', `https://host.example/a/${R}`],
+    ['to jane@dev-mail.com, jo@beta.example', `to ${R}, ${R}`],
     // By form.
     ['basic dXNlcjpwYXNzd29yZA==', `basic ${R}`],
     [`x ${'aB3'.repeat(14)} y`, `x ${R} y`],
@@ -115,9 +138,18 @@ describe('text from Codex without secrets', () => {
     expect(cleanProviderText(`https://user:${'p'.repeat(50_000)}@host`)).not.toContain('ppp');
   });
 
+  it('a quote or bracket that the cut leaves open: nothing of its value shows, on any line', () => {
+    const block = `-----BEGIN KEY-----\n${'line of the KEYTEXT\n'.repeat(3_000)}`;
+    for (const open of ['private_key="', "private_key='", '{\\"private_key\\":\\"', 'private_key: Some("', 'private_key=["a", "']) {
+      const clean = cleanProviderText(`${open}${block}" end`);
+      expect(clean).not.toMatch(/KEYTEXT|BEGIN/);
+      expect(clean.endsWith(PROVIDER_TEXT_TRUNCATED)).toBe(true);
+    }
+  });
+
   it('takes no more than linear time on hostile text', () => {
     const size = 200_000;
-    for (const piece of ['a', 'a@', '@', ':', '://', 'sk-', 'bearer ', 'token', 'token ', 'token:', ' ', '%25', '%', '\\', ':\\', '\u001b[', '\u200b', 'https://a:', '/', '?', 'eyJ', 'aA1-', 'password"', '.', '(', '"', 'password="', 'password=\\"', 'password=\'\n', 'password="\n', 'cookie:', 'Cookie: a\n', '"cookie:', 'authorization: a ', 'secret-access-', 'x-', 'a@1.', 'a@1-', '`']) {
+    for (const piece of ['a', 'a@', '@', ':', '://', 'sk-', 'bearer ', 'token', 'token ', 'token:', ' ', '%25', '%', '\\', ':\\', '\u001b[', '\u200b', 'https://a:', '/', '?', 'eyJ', 'aA1-', 'password"', '.', '(', '"', 'password="', 'password=\\"', 'password=\'\n', 'password="\n', 'cookie:', 'Cookie: a\n', '"cookie:', 'authorization: a ', 'secret-access-', 'x-', 'a@1.', 'a@1-', '`', 'password=[', 'password=["', 'password=(\\"', 'password=["a"', 'token:x(', 'password=a(((((((', '\u001b[1111', '\u001b[31msk-']) {
       const began = performance.now();
       const clean = cleanProviderText(piece.repeat(Math.ceil(size / piece.length)));
       expect(performance.now() - began, piece).toBeLessThan(1_000);
@@ -143,6 +175,7 @@ describe('text from Codex without secrets', () => {
       const kinds = [
         () => `sk-${secret()}`, () => `ghp_${secret()}`, () => `Bearer ${secret()}`, () => `api_key=${secret()}`, () => `"password": "${secret()}"`,
         () => `Authorization: ${pick(['Basic', 'token', 'X'])} ${secret()}\n`, () => `{"secret_key":"a ${secret()}, b;${secret()}&"}`, () => `Cookie: a=${secret()}; b=${secret()}\n`, () => `password='${secret()} ${secret()}\n`,
+        () => `api_key: Some("${secret()} ${secret()}")`, () => `{"token":["${secret()}", {"a": "${secret()}"}]}`, () => `password=x"${secret()}<${secret()}>`,
         () => `${secret()}@163.com`, () => `${secret()}@mail.example`, () => own, () => `org-${secret()}`,
         () => `${scheme()}://${pick(['u', 'U', ''])}:${secret()}${pick(['', '/x', '?x', '#x'])}@host.example/p`, () => `${scheme()}://${secret()}@host`,
         () => `${scheme()}://host:80/p?q=${secret()}`, () => encodeURIComponent(`${scheme()}://u:${secret()}@host/`), () => encodeURIComponent(encodeURIComponent(`https://${secret()}@host/`)),

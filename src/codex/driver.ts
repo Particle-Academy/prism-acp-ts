@@ -14,7 +14,7 @@ import { codexMcpConfig, codexMcpSessionConfig, codexMcpShellPolicy, codexMcpDis
 import { isValidCliSessionId } from '../session-id.js';
 import { stripAnsiControlSequences } from '../text.js';
 import { assertRestrictedCli, assertRestrictedConfig, assertRestrictedModel, CODEX_NATIVE_TOOLS_NONE, CodexNativeToolsRefused, RESTRICTED_STARTUP_ARGS, restrictedToolConfig } from './native-tools.js';
-import { JsonRpcPeer, RpcError, RpcTimeoutError } from '../jsonrpc.js';
+import { JsonRpcPeer, RpcError, rpcCodeWasGiven, RpcTimeoutError } from '../jsonrpc.js';
 import { SteerInputError, SteerLedger, SteerUnsupported, safeNativeId, steeringCliVersion, steeringVersionSupported, validSteerId, type SteerAcceptance, type SteerOptions, type SteerState, type SteerUpdate, type SteeringState } from '../steer.js';
 import { readCodexConfig, mergeCodexConfig, type CodexConfig } from './config.js';
 import {
@@ -180,6 +180,7 @@ const MAX_COMMAND_OUTPUT_CHARS = 1_000_000;
 const MAX_REPEATED_NOTICES = 50;
 /** A frame nested deeper than this is not passed on: the copy that is cleaned could not be made. */
 const MAX_UNMAPPED_DEPTH = 500;
+const TOO_DEEP = Object.freeze({ description: `nested deeper than ${MAX_UNMAPPED_DEPTH}` });
 const COMMAND_OUTPUT_INTERVAL_MS = 200;
 
 /**
@@ -508,9 +509,9 @@ export class CodexDriver implements AgentDriver {
       const missing = rejected && (cause.code === -32601 || cause.code === -32600 && /unknown (?:variant|method)|method not found/i.test(cause.message));
       if (generation !== this.#turnGeneration || this.#closed) throw new CommandUnsupported(missing ? 'native_method_missing' : 'native_refused');
       if (missing) this.#missingCommands.add(command);
-      // Codex's own refusal, and nothing of the command was seen: the session goes on. A lost or malformed answer, or an
-      // error of another kind, cannot prove that execution never began. Close before another operation.
-      const refused = rejected && REFUSAL_CODES.has(cause.code) && !this.#commandBegan;
+      // Codex's own refusal, with its code, and nothing of the command was seen: the session goes on. A lost or malformed
+      // answer, or an error of another kind, cannot prove that execution never began. Close before another operation.
+      const refused = rejected && rpcCodeWasGiven(cause) && REFUSAL_CODES.has(cause.code) && !this.#commandBegan;
       if (!missing && !refused) this.#shutdown('SIGTERM');
       const reason = missing ? 'native_method_missing' : 'native_refused';
       this.#finishTurn({ stopReason: null, isError: true, raw: 'command_unsupported', commandFailure: { code: 'command_unsupported', reason } });
@@ -923,7 +924,7 @@ export class CodexDriver implements AgentDriver {
    * Ask Codex now for this thread's MCP servers, with live status and callable tool counts
    * (`mcpServerStatus/list`, scoped to the thread). Scoping is what makes it useful: measured on codex-cli
    * 0.163.0, the unscoped list leaves out servers given to the thread and reports no runtime status. Rejects if
-   * the session has no thread yet or Codex refuses the request.
+   * the session has no thread yet or Codex refuses the request; then its text is cleaned.
    */
   async mcpServerStatus(): Promise<readonly McpServerReport[]> {
     const threadId = this.#threadId;
@@ -936,7 +937,7 @@ export class CodexDriver implements AgentDriver {
         threadId,
         detail: 'toolsAndAuthOnly',
         ...(cursor === undefined ? {} : { cursor }),
-      }));
+      }).catch((cause: unknown) => { throw this.#cleanRefusal(cause); }));
       const data = Array.isArray(response?.data) ? response.data : [];
       for (const entry of data) {
         const report = codexListedReport(asObject(entry) ?? {});
@@ -1956,6 +1957,13 @@ export class CodexDriver implements AgentDriver {
       : Object.fromEntries(Object.entries(object).map(([key, entry]) => [key, this.#cleanErrors(entry, inError || /error$/i.test(key))]));
   }
 
+  /** Codex's refusal of a request, for a host that gets the error itself: the same class and code, its texts cleaned. */
+  #cleanRefusal(cause: unknown): unknown {
+    if (!(cause instanceof RpcError)) return cause;
+    const data = nestedDeeper(cause.data, MAX_UNMAPPED_DEPTH) ? TOO_DEEP : this.#cleanErrors(cause.data, true);
+    return new RpcError(cause.code, cleanProviderText(cause.message, this.#secrets), data);
+  }
+
   /** Codex's own `error` or `warning`, as a notice a client can show. Its text comes from outside. */
   #tell(type: 'error' | 'warning', params: Record<string, unknown>): void {
     const error = type === 'error' ? asObject(params.error) ?? {} : {};
@@ -1998,8 +2006,7 @@ export class CodexDriver implements AgentDriver {
       else replay.omittedDiagnostics++;
       return;
     }
-    const safeFrame = nestedDeeper(frame, MAX_UNMAPPED_DEPTH) ? { description: `nested deeper than ${MAX_UNMAPPED_DEPTH}` }
-      : this.#cleanErrors(stripPrivateIdentifiers(frame));
+    const safeFrame = nestedDeeper(frame, MAX_UNMAPPED_DEPTH) ? TOO_DEEP : this.#cleanErrors(stripPrivateIdentifiers(frame));
     this.#emit(
       withMeta(
         { sessionUpdate: 'notice', notice: { level: 'debug', message: reason } },
@@ -2232,7 +2239,8 @@ function safeError(prefix: string, cause: unknown, secrets: readonly string[]): 
     const code = (cause as { code?: unknown }).code;
     const raw = (cause as { message?: unknown }).message;
     const message = typeof raw === 'string'
-      ? redactProviderText(stripAnsiControlSequences(raw).text, secrets).replace(/\s+/g, ' ').trim().slice(0, 300)
+      // Before and after: a sequence can split a secret, and without it one can run into the word before.
+      ? redactProviderText(stripAnsiControlSequences(redactProviderText(raw, secrets)).text, secrets).replace(/\s+/g, ' ').trim().slice(0, 300)
       : '';
     return `${prefix} (RPC code ${typeof code === 'number' ? code : 'unknown'}${message === '' ? '' : `: ${message}`})`;
   }
