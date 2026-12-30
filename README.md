@@ -1904,6 +1904,9 @@ replaces
   `["..."]`, or without quotes to the next space or `&`;
 - the login and the query of an address, email addresses, and account ids.
 
+In structured data, every text under a key with such a name is replaced as a
+whole; numbers, `true`, `false` and `null` stay.
+
 It can take too much, and a secret in a form that is not listed can get through.
 A number of up to nine digits after `token` stays, because it is mostly a count;
 it can also be a one-time code.

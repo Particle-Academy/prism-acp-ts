@@ -9,7 +9,8 @@ import { apiKeyEnvironment, apiKeyHome, type ProviderCredentials } from '../cred
 import { codexRateLimitReading, unreadableRateLimitReading, unsupportedRateLimitReading } from '../rate-limit-reading.js';
 import { preparePrompt, type PreparedBlock, type PromptContent } from '../prompt.js';
 import { codexFailureOf } from '../turn-failure.js';
-import { cleanProviderText, redactProviderText } from '../provider-text.js';
+import { cleanProviderText, isSecretName, redactProviderText } from '../provider-text.js';
+import { REDACTED } from '../redact.js';
 import { codexMcpConfig, codexMcpSessionConfig, codexMcpShellPolicy, codexMcpDisabledConfig, readDisabledMcpServers, readMcpServers, type McpServer, type McpToolApproval } from '../mcp.js';
 import { isValidCliSessionId } from '../session-id.js';
 import { stripAnsiControlSequences } from '../text.js';
@@ -1949,13 +1950,16 @@ export class CodexDriver implements AgentDriver {
     return this.#loginKey === null ? [] : [this.#loginKey];
   }
 
-  /** The texts of every `error` (also `lastError`) in a frame that is passed on as it came, cleaned as they are everywhere else. */
-  #cleanErrors(value: unknown, inError = false): unknown {
-    if (typeof value === 'string') return inError ? cleanProviderText(value, this.#secrets) : value;
-    if (Array.isArray(value)) return value.map((entry) => this.#cleanErrors(entry, inError));
+  /**
+   * The texts of every `error` (also `lastError`) in a frame that is passed on as it came, cleaned as they are everywhere
+   * else. A text under the name of a secret is one: it is replaced whole.
+   */
+  #cleanErrors(value: unknown, inError = false, isSecret = false): unknown {
+    if (typeof value === 'string') return !inError || value === '' ? value : isSecret ? REDACTED : cleanProviderText(value, this.#secrets);
+    if (Array.isArray(value)) return value.map((entry) => this.#cleanErrors(entry, inError, isSecret));
     const object = asObject(value);
     return object === undefined ? value
-      : Object.fromEntries(Object.entries(object).map(([key, entry]) => [key, this.#cleanErrors(entry, inError || /error$/i.test(key))]));
+      : Object.fromEntries(Object.entries(object).map(([key, entry]) => [key, this.#cleanErrors(entry, inError || /error$/i.test(key), isSecret || isSecretName(key))]));
   }
 
   /** Codex's refusal of a request, for a host that gets the error itself: the same class and code, its texts cleaned. */

@@ -41,11 +41,19 @@ const CARRIERS = new RegExp(
   + '|(?:api|access|private|secret|signing|encryption|client|account|shared|master)(?:[-_ ]?access)?[-_ ]?key'
   + '|secret|password|passphrase|passwd|pwd|credentials?|session[-_ ]?id|account[-_ ]?id|org(?:anization)?[-_ ]?id'
   + ')(?: provided)?["\'\\\\]*\\s*[:=]\\s*', 'gi');
+/** The same names, as the key of a value. */
+const NAME = new RegExp(`${CARRIERS.source}$`, 'i');
 const QUOTE = /(\\*)(["'`])/y;
 /** What a quoted value can be wrapped in, as in `Some("x")` or `["x"]`, up to the first quote. */
 const WRAPPED = /(?:(?:[\w:]{0,64}\(|[[{])\s*)+(?=\\*["'`])/y;
 /** A value without quotes. */
 const BARE = /[^\s&]+/y;
+/**
+ * A value of JSON without quotes, which is no secret text, or the mark that already replaced one: it ends here when only
+ * punctuation follows up to a quote, a space or the end. Only after a name in quotes: in `password=true,x` the rest can
+ * belong to the password.
+ */
+const LITERAL = /(?:null|true|false|-?\d+(?:\.\d+)?(?:e[+-]?\d+)?|\[\]|\{\}|\[redacted\])(?=$|[,}\]{[]+(?:$|\s|\\*"))/iy;
 /** A token COUNT is no secret. */
 const COUNT = /\d{1,9}(?![^\s"'`<>,;&.])/y;
 /** A long run that mixes capitals, small letters and digits. Names, paths and hashes do not. */
@@ -90,6 +98,11 @@ export function redactProviderText(value: string, secrets: readonly string[] = [
 export function cleanProviderText(value: string, secrets: readonly string[] = []): string {
   const text = boundProviderText(redactProviderText(value, secrets));
   return value.length > MAX_SCANNED_CHARS && !text.endsWith(PROVIDER_TEXT_TRUNCATED) ? text + PROVIDER_TEXT_TRUNCATED : text;
+}
+
+/** Whether a value with this key is a secret by its name: the names that {@link redactProviderText} knows in a text. */
+export function isSecretName(key: string): boolean {
+  return NAME.test(`${withoutInvisible(key).plain}:`);
 }
 
 /** The text a reader sees, and where each of its code units stands in `text`. */
@@ -147,8 +160,10 @@ function* named(text: string, cut: boolean): Generator<Range> {
     } else if (wrapped !== null) {
       yield [start, unwrapped(text, start) ?? unclosed(start)];
     } else {
-      end = start + (match[3] !== undefined && sticky(COUNT, text, start) !== null ? 0 : sticky(BARE, text, start)?.[0].length ?? 0);
-      if (end > start) yield untilWord(text, start, end);
+      const literal = /["']/.test(match[0]) ? sticky(LITERAL, text, start) : null;
+      const count = match[3] !== undefined && sticky(COUNT, text, start) !== null;
+      end = start + (count ? 0 : (literal ?? sticky(BARE, text, start))?.[0].length ?? 0);
+      if (end > start) yield literal === null ? untilWord(text, start, end) : [start, end];
     }
   }
 }

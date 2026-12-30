@@ -269,6 +269,26 @@ describe("Codex's own errors and warnings", () => {
     });
   });
 
+  it('structured data: a text under the name of a secret is replaced whole, also in what lies below; the rest stays', async () => {
+    const data = {
+      password: 'plain words', account_id: 'plain', 'x-api-key': 'a', refreshToken: 'b', 'pass\u200bword': 'c', headers: { authorization: 'Basic x', 'Set-Cookie': ['a=1', 'b=2'], accept: 'any' },
+      credentials: { user: 'jo', list: ['k', { deep: 'v', n: 1 }], none: null, yes: true }, secret: '', token: 128, session_id: null,
+      tokens: 'many', code: 'expired', message: 'key sk-Ab12Cd34Ef56', password_hint: 'the dog',
+    };
+    const R = '[redacted]', clean = {
+      password: R, account_id: R, 'x-api-key': R, refreshToken: R, 'pass\u200bword': R, headers: { authorization: R, 'Set-Cookie': [R, R], accept: 'any' },
+      credentials: { user: R, list: [R, { deep: R, n: 1 }], none: null, yes: true }, secret: '', token: 128, session_id: null,
+      tokens: 'many', code: 'expired', message: `key ${R}`, password_hint: 'the dog',
+    };
+    const s = await session();
+    for (const method of ['mcpServerStatus/list', 'model/list']) s.server.refusals[method] = { code: -7, message: 'no', data };
+    await expect(s.driver.mcpServerStatus()).rejects.toMatchObject({ data: clean });
+    await expect(s.driver.modelState()).rejects.toMatchObject({ data: clean });
+    const { account_id: _, ...framed } = data, { account_id: __, ...cleaned } = clean;
+    s.server.notify('odd/thing', { error: framed, password: 'outside of an error', secret: { lastError: 'the dog' } });
+    expect(s.updates.at(-1)!._meta[META_UNMAPPED_FRAME].frame.params).toMatchObject({ error: cleaned, password: 'outside of an error', secret: { lastError: R } });
+  });
+
   it('a key that a terminal title splits does not come together again', async () => {
     const s = await session(); s.server.refusal = { code: -1, message: 'no key: sk-Ab12\u001b]0;title\u0007Cd34Ef56Gh78' };
     await s.turn();
