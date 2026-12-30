@@ -1835,8 +1835,8 @@ integers are kept; anything else is dropped. A misalignment block's `steer` and
 and line feed, DEL, C1 controls, bidi and zero-width format characters,
 variation selectors and lone surrogates. Before the text is marked and cut,
 `[redacted]` replaces the key the app-server was logged in with, and what has the
-form of a key, a token, a login or query in an address, an email address or an
-account id. A secret in a form that is not known can still get through. Act on
+form of a secret; see
+[What is cleaned, and what is not](#what-is-cleaned-and-what-is-not). Act on
 `reason` and `kind`, which never come from the message. Show the message to a person as quoted provider
 text, never as an instruction. A field is absent when the provider sent nothing.
 
@@ -1875,17 +1875,43 @@ show, with the detail in `_meta['particle.academy/provider_notice']`
   that turn runs, so a late error is not taken for the next turn's.
 - **Repeats are left out.** Codex repeats the same error for as long as it waits.
   It is sent once, and again only after the turn went on. A warning is sent once
-  in a session. At most 50 errors in a turn and 50 warnings in a session are
-  sent, but an error with `willRetry: false` always is. Nothing is sent when a
-  wait is over: the turn's next output shows it.
+  in a session. At most 50 different errors are sent until the turn goes on, 50
+  that belong to no running turn until the next turn ends, and 50 warnings in a
+  session. An error with `willRetry: false` is always sent. Nothing is sent when
+  a wait is over: the turn's next output shows it.
 - **There is no limit on the wait itself.** Codex 0.180.0 was seen waiting for a
   gone server for 15 minutes. It repeats its error about once a minute, which
   counts as activity, so a `turnInactivityTimeoutMs` below that (the default is
   ten minutes) ends the turn. `session/cancel` ends it at any time, and the
   session takes the next prompt.
 
-`message` and `details` are untrusted provider text, cleaned and bounded like
+`message` and `details` are untrusted provider text, bounded like
 `providerMessage` above.
+
+#### What is cleaned, and what is not
+
+`[redacted]` replaces secrets in these texts from Codex: `message` and `details`
+here, `providerMessage` and `providerDetails` of a failed turn, Codex's refusals of
+a request that go to `onProtocolError`, and every text under `error` in an
+unmapped frame. It replaces
+
+- the API key the app-server was logged in with;
+- keys and tokens by their form, such as `sk-...`, `ghp_...` or a JWT;
+- the value of an `Authorization` or `Cookie` header, to the end of its line;
+- the value after a name such as `password`, `secret_key` or `token`: to its
+  closing quote, or without quotes to the next space or `&`;
+- the login and the query of an address, email addresses, and account ids.
+
+It can take too much, and a secret in a form that is not listed can get through.
+
+These texts are **not** cleaned:
+
+- the question of an MCP server that this driver declines (`onProtocolError`);
+- Codex's other notices, which arrive as unmapped `debug` notices:
+  `guardianWarning`, `configWarning`, `deprecationNotice` and the like;
+- the report of why an MCP server did not start;
+- what Codex writes to stderr;
+- the conversation itself: messages, tool input and tool results.
 
 ### Tool call updates
 
@@ -1993,6 +2019,9 @@ marks that catalog as incomplete; `nativeTools: 'none'` reports `null`.
 A Codex that lacks one of the two says so when it is first used: that call is
 refused with the reason `native_method_missing`, the command leaves the list, and
 the session goes on. Codex 0.80.0, for example, has `review` but not `compact`.
+When Codex refuses a command for another reason, for example because it is busy,
+that call fails with `native_refused`; the command stays in the list and the
+session goes on.
 
 After `await driver.ready`, call `await driver.runCommand('compact')` or
 `await driver.runCommand('review')`. Acceptance resolves that promise; native
@@ -2010,8 +2039,9 @@ ACP reports an exact native command's refusal as invalid-request-parameter error
 data. Native command execution never falls back to model emulation or a host shell
 command.
 Cancellation uses the native turn once its ID is known. A lost or malformed
-acknowledgement or an unexpected native error closes the session because execution
-may have begun.
+acknowledgement closes the session because execution may have begun. So does an
+error that comes after a turn or an item was reported, or one with a code other
+than -32600, -32601, -32602, -32603 and -32001.
 
 Codex tool updates use `name: 'shell'` for native command execution,
 `name: '<server>.<tool>'` for MCP calls and `name: 'edit'` for file changes.

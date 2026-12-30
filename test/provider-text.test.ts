@@ -29,10 +29,56 @@ describe('text from Codex without secrets', () => {
   ])('%s', (text, clean) => { expect(redactProviderText(text)).toBe(clean); });
 
   it.each([
+    // A header: its scheme and all that follows on the line, or up to the quote it stands in.
+    ['Authorization: Basic dXNlcjpwYXNz', `Authorization: ${R} ${R}`],
+    ['authorization: token abcdef1234567890', `authorization: ${R} ${R}`],
+    ['Proxy-Authorization: Bearer abc', `Proxy-Authorization: ${R} ${R}`],
+    ['Authorization: Digest username="jo", response="66 29"\nnext line', `Authorization: ${R} ${R}\nnext line`],
+    ['Authorization: abc', `Authorization: ${R}`],
+    ['curl -H "Authorization: ApiKey a b" http://127.0.0.1/', `curl -H "Authorization: ${R} ${R}" http://127.0.0.1/`],
+    ['{"authorization":"Basic dXNlcjpwYXNz","n":1}', `{"authorization":"${R}","n":1}`],
+    ['Cookie: theme=dark; session=S3cretS3cret\r\nHost: x', `Cookie: ${R}\nHost: x`],
+    ['Set-Cookie: id=a3f; Path=/; Expires=Wed, 21 Oct', `Set-Cookie: ${R}`],
+    ["'cookie: a=1; b=2' next", `'cookie: ${R}' next`],
+    // A quoted value: up to its closing quote, or else to the end of the line.
+    ['{"password":"correct horse battery staple"}', `{"password":"${R}"}`],
+    ['{"password":"ab,cdSECRET;ef&gh"}', `{"password":"${R}"}`],
+    ['{"password":"ab\\"cd ef","n":1}', `{"password":"${R}","n":1}`],
+    ['"{\\"password\\":\\"ab\\\\\\"cd ef\\",\\"n\\":1}"', `"{\\"password\\":\\"${R}\\",\\"n\\":1}"`],
+    ["password = 'it is, this' and", `password = '${R}' and`],
+    ['password: "never closed, at all\nnext', `password: "${R}\nnext`],
+    ["password='a b\npassword='c d\nend", `password='${R}'${R}\nend`],
+    ["password='two\nlines' end", `password='${R}' end`],
+    ['{"password":"","n":"1"}', '{"password":"","n":"1"}'],
+    // A bare value.
+    ['password=ab,cd;ef&user=me', `password=${R}&user=me`],
+    ["password=it's&n=1", `password=${R}&n=1`],
+    ['(password=abc), next', `(password=${R}), next`],
+    // Addresses.
+    ['for jane.doe@163.com, jane@1und1.de', `for ${R}, ${R}`],
+    ['https://host.example/a/user:pass@b', `https://host.example/a/${R}`],
+    // By form.
+    ['basic dXNlcjpwYXNzd29yZA==', `basic ${R}`],
+    [`x ${'aB3'.repeat(14)} y`, `x ${R} y`],
+  ])('%j: the whole value', (text, clean) => { expect(redactProviderText(text)).toBe(clean); });
+
+  it.each(['sk-', 'pk_', 'rk_', 'sess-', 'ghp_', 'gho_', 'ghu_', 'ghs_', 'ghr_', 'github_pat_', 'glpat-', 'xoxb-', 'xapp-1-', 'hf_', 'gsk_', 'xai-', 'whsec_', 'AIza', 'AKIA', 'ASIA', 'ya29.', 'eyJ',
+    'org-', 'proj_', 'acct_', 'account-', 'user-', 'cus_'])('the prefix %s', (prefix) => {
+    expect(redactProviderText(`got ${prefix}Q7w8e9r0t1y2u3, sorry`)).toBe(`got ${R}, sorry`);
+  });
+
+  it.each(['api_key', 'x-api-key', 'apiKey', 'access_key', 'private-key', 'secret_key', 'secret access key', 'aws_secret_access_key', 'signing_key', 'encryption_key', 'client_key', 'AccountKey', 'shared_key', 'SharedAccessKey', 'master_key',
+    'secret', 'client_secret', 'password', 'passphrase', 'passwd', 'pwd', 'credential', 'credentials', 'session_id', 'sessionId', 'account_id', 'org_id', 'organization-id', 'token', 'refresh_token'])('the name %s, bare and quoted', (name) => {
+    expect(redactProviderText(`${name}=a1b2 ${name}: a1b2, x`)).toBe(`${name}=${R} ${name}: ${R}, x`);
+    expect(redactProviderText(`{"${name}": "a1 b2, c3", "n": 1}`)).toBe(`{"${name}": "${R}", "n": 1}`);
+  });
+
+  it.each([
     'Reconnecting... waiting for network', 'stream disconnected before completion: Transport error: network error: error decoding response body',
     'Model metadata for `qwen3.5:4b` not found. Defaulting to fallback metadata; this can degrade performance and cause issues.',
-    'http://127.0.0.1:11434/v1/responses', 'https://registry.npmjs.org/@openai/codex', '@openai/codex@0.180.0', 'C:/x/node_modules/@openai/codex/bin',
-    'max tokens: 4096 exceeded', 'risk-assessment-of-the-task', 'da39a3ee5e6b4b0d3255bfef95601890afd80709', 'unexpected status 502 Bad Gateway: at 12:30:01',
+    'http://127.0.0.1:11434/v1/responses', 'https://registry.npmjs.org/@openai/codex', 'http://127.0.0.1:4873/@openai/codex', '@openai/codex@0.180.0', 'C:/x/node_modules/@openai/codex/bin',
+    'claude-opus-5-6@default is not available', 'use codex@latest.', 'codex@next, react@19.2.0-rc.1', 'icon@2x.png',
+    'max tokens: 4096 exceeded', 'token: 128, limit', 'max_token=4096', 'risk-assessment-of-the-task', 'da39a3ee5e6b4b0d3255bfef95601890afd80709', 'unexpected status 502 Bad Gateway: at 12:30:01',
   ])('leaves %s as it is', (text) => { expect(redactProviderText(text)).toBe(text); });
 
   it('a key that is split by hidden characters or terminal colours, and one that this process holds in any form', () => {
@@ -44,10 +90,15 @@ describe('text from Codex without secrets', () => {
     expect(redactProviderText('text', [''])).toBe('text');
   });
 
+  it('two secrets side by side leave one mark, and a mark that is there already stays one', () => {
+    expect(redactProviderText('ab', ['a', 'b'])).toBe(R);
+    expect(redactProviderText(`password=${R} Cookie: ${R}.`)).toBe(`password=${R} Cookie: ${R}.`);
+  });
+
   it('is cut after the secrets are out, and a secret at the end of what is read leaves no part of itself', () => {
     expect(cleanProviderText('a'.repeat(100_000))).toBe('a'.repeat(MAX_PROVIDER_TEXT_CHARS) + PROVIDER_TEXT_TRUNCATED);
     for (const before of [MAX_PROVIDER_TEXT_CHARS - 5, 16_384 - 5, 12_288 - 5]) {
-      for (const secret of [KEY, 'https://user:PASSWORD@host/']) {
+      for (const secret of [KEY, 'https://user:PASSWORD@host/', 'password="a PASSWORD, b"', 'Cookie: a=1; b=PASSWORD']) {
         // Hidden characters are long when marked, repeated keys short when replaced: both move the end.
         for (const fill of ['a ', `${KEY} `, '\u200b']) expect(cleanProviderText(fill.repeat(Math.ceil(before / fill.length)).slice(0, before) + ` ${secret} ` + 'b '.repeat(20_000))).not.toMatch(/PASS|sk-|Cd34/);
       }
@@ -59,12 +110,14 @@ describe('text from Codex without secrets', () => {
       expect(clean).not.toMatch(/sk|Ab/);
       expect(clean.endsWith(PROVIDER_TEXT_TRUNCATED)).toBe(true);
     }
+    // The end of what was read is not used, also when a secret is found in it.
+    expect(cleanProviderText(`${long.repeat(13).padEnd(13_000, '. ')} UNUSED ${KEY}${' y'.repeat(5_000)}`)).not.toContain('UNUSED');
     expect(cleanProviderText(`https://user:${'p'.repeat(50_000)}@host`)).not.toContain('ppp');
   });
 
   it('takes no more than linear time on hostile text', () => {
     const size = 200_000;
-    for (const piece of ['a', 'a@', '@', ':', '://', 'sk-', 'bearer ', 'token', 'token ', 'token:', ' ', '%25', '%', '\\', ':\\', '\u001b[', '\u200b', 'https://a:', '/', '?', 'eyJ', 'aA1-', 'password"', '.', '(', '"']) {
+    for (const piece of ['a', 'a@', '@', ':', '://', 'sk-', 'bearer ', 'token', 'token ', 'token:', ' ', '%25', '%', '\\', ':\\', '\u001b[', '\u200b', 'https://a:', '/', '?', 'eyJ', 'aA1-', 'password"', '.', '(', '"', 'password="', 'password=\\"', 'password=\'\n', 'password="\n', 'cookie:', 'Cookie: a\n', '"cookie:', 'authorization: a ', 'secret-access-', 'x-', 'a@1.', 'a@1-', '`']) {
       const began = performance.now();
       const clean = cleanProviderText(piece.repeat(Math.ceil(size / piece.length)));
       expect(performance.now() - began, piece).toBeLessThan(1_000);
@@ -89,7 +142,8 @@ describe('text from Codex without secrets', () => {
       const hidden = (text: string) => (random() < 0.4 ? [...text].map((char) => (random() < 0.2 ? char + pick(['\u200b', '\u202e', '\u0007', '\u001b[0m']) : char)).join('') : text);
       const kinds = [
         () => `sk-${secret()}`, () => `ghp_${secret()}`, () => `Bearer ${secret()}`, () => `api_key=${secret()}`, () => `"password": "${secret()}"`,
-        () => `${secret()}@mail.example`, () => own, () => `org-${secret()}`,
+        () => `Authorization: ${pick(['Basic', 'token', 'X'])} ${secret()}\n`, () => `{"secret_key":"a ${secret()}, b;${secret()}&"}`, () => `Cookie: a=${secret()}; b=${secret()}\n`, () => `password='${secret()} ${secret()}\n`,
+        () => `${secret()}@163.com`, () => `${secret()}@mail.example`, () => own, () => `org-${secret()}`,
         () => `${scheme()}://${pick(['u', 'U', ''])}:${secret()}${pick(['', '/x', '?x', '#x'])}@host.example/p`, () => `${scheme()}://${secret()}@host`,
         () => `${scheme()}://host:80/p?q=${secret()}`, () => encodeURIComponent(`${scheme()}://u:${secret()}@host/`), () => encodeURIComponent(encodeURIComponent(`https://${secret()}@host/`)),
       ];

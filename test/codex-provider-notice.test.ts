@@ -1,6 +1,9 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterAll, afterEach, describe, expect, it } from 'vitest';
 import { AcpAgent } from '../src/acp/agent.js';
-import { CodexDriver } from '../src/codex/driver.js';
+import { CodexDriver, type CodexDriverOptions } from '../src/codex/driver.js';
 import type { CodexTransport, CodexTransportHandlers } from '../src/codex/transport.js';
 import { JsonRpcPeer } from '../src/jsonrpc.js';
 import { META_PROVIDER_NOTICE, META_TURN_FAILURE, META_UNMAPPED_FRAME } from '../src/meta.js';
@@ -14,6 +17,7 @@ class Server implements CodexTransport {
   closes = 0;
   turns = 0;
   refusal: Row | null = null;
+  readonly refusals: Record<string, Row> = {};
   constructor(readonly handlers: CodexTransportHandlers) {}
   async start() {}
   close() { this.closes += 1; }
@@ -22,7 +26,9 @@ class Server implements CodexTransport {
     if (typeof frame.id !== 'number' || !frame.method) return;
     const answer = (result: unknown) => { this.say({ id: frame.id, result }); };
     queueMicrotask(() => {
-      if (frame.method === 'initialize') answer({ userAgent: 'codex_cli_rs/0.180.0 (Linux)' });
+      if (this.refusals[frame.method]) this.say({ id: frame.id, error: this.refusals[frame.method] });
+      else if (frame.method === 'account/login/start') answer({ type: 'apiKey' });
+      else if (frame.method === 'initialize') answer({ userAgent: 'codex_cli_rs/0.180.0 (Linux)' });
       else if (frame.method === 'thread/start') answer({ thread: { id: 'thread-1' } });
       else if (this.refusal !== null) this.say({ id: frame.id, error: this.refusal });
       else if (frame.method === 'turn/start') { this.turns += 1; answer({ turn: { id: `turn-${this.turns}` } }); this.notify('turn/started', { turn: { id: `turn-${this.turns}` } }); }
@@ -43,18 +49,18 @@ const numbered = (n: number) => ({ ...WAITING, error: { ...WAITING.error, messag
 
 const drivers: CodexDriver[] = [];
 afterEach(() => { for (const driver of drivers.splice(0)) driver.kill(); });
-async function session() {
+async function session(options: Partial<CodexDriverOptions> = {}, refusals: Record<string, Row> = {}) {
   let server!: Server;
-  const updates: Row[] = [], seen: unknown[] = [], problems: string[] = [];
-  const driver = new CodexDriver({ cwd: '/owned', parentEnv: {} }, {
+  const updates: Row[] = [], seen: unknown[] = [], problems: string[] = [], outcomes: unknown[] = [];
+  const driver = new CodexDriver({ cwd: '/owned', parentEnv: {}, ...options }, {
     onUpdate: (update) => { updates.push(update); if ((update._meta as Row)?.[META_PROVIDER_NOTICE]) seen.push((update._meta as Row)[META_PROVIDER_NOTICE]); },
-    onTurnEnd: (outcome) => { seen.push(`turn ${outcome.stopReason}`); },
+    onTurnEnd: (outcome) => { outcomes.push(outcome); seen.push(`turn ${outcome.stopReason}`); },
     onProtocolError: (problem) => { problems.push(problem); },
-  }, (_options, handlers) => server = new Server(handlers));
-  drivers.push(driver); driver.start(); await driver.ready;
+  }, (_options, handlers) => { server = new Server(handlers); Object.assign(server.refusals, refusals); return server; });
+  drivers.push(driver); driver.start(); await driver.ready.catch(() => {});
   const turn = async () => { driver.prompt('go'); await tick(); };
   const error = (params: Row, turnId = `turn-${server.turns}`) => { server.notify('error', { ...params, turnId }); };
-  return { driver, server, updates, seen, problems, turn, error };
+  return { driver, server, updates, seen, problems, outcomes, turn, error };
 }
 
 describe("Codex's own errors and warnings", () => {
@@ -95,6 +101,38 @@ describe("Codex's own errors and warnings", () => {
     expect(s.seen.slice(50).map((one) => (one as Row).willRetry)).toEqual([false, false, false]);
     s.server.end('failed'); await s.turn(); s.error(WAITING);
     expect(s.seen).toHaveLength(55);
+  });
+
+  it('a wait after many short ones is still told: only what comes without progress is counted together', async () => {
+    const s = await session(); await s.turn();
+    for (let drop = 0; drop < 12; drop += 1) {
+      for (const n of [1, 2, 3, 4, 5]) s.error(numbered(n));
+      s.server.notify('item/agentMessage/delta', { turnId: 'turn-1', itemId: 'm', delta: 'x' });
+    }
+    s.error(WAITING);
+    expect(s.seen).toHaveLength(61);
+    expect(s.seen.at(-1)).toMatchObject({ message: WAITING.error.message });
+    s.server.notify('turn/plan/updated', { turnId: 'turn-1', plan: [] }); s.error(WAITING);
+    expect(s.seen).toHaveLength(62);
+  });
+
+  it('neither errors between turns, nor late ones, nor warnings use up what the running turn may tell', async () => {
+    const s = await session();
+    for (let n = 0; n < 60; n += 1) s.server.notify('error', numbered(n));
+    await s.turn(); s.server.end('completed'); await s.turn();
+    for (let n = 0; n < 60; n += 1) { s.error(numbered(n), 'turn-1'); s.server.notify('warning', { message: `warning ${n}` }); }
+    expect(s.seen).toHaveLength(151);
+    for (let n = 0; n < 60; n += 1) s.error(numbered(n));
+    expect(s.seen.slice(151).map((one) => (one as Row).turnId)).toEqual(Array(50).fill('turn-2'));
+  });
+
+  it('while a turn runs, no other turn is named, and no thread that is not a plain id', async () => {
+    const s = await session(); await s.turn();
+    for (const id of ['turn-never', 'turn-1']) s.error(GIVEN_UP, id);
+    s.server.notify('warning', { message: 'w', turnId: 'turn-1' });
+    s.server.say({ method: 'warning', params: { message: 'odd', threadId: { a: 1 } } });
+    expect(s.seen.map((one) => (one as Row).turnId)).toEqual([undefined, 'turn-1', undefined, undefined]);
+    expect(s.seen.at(-1)).toEqual({ type: 'warning', message: 'odd' });
   });
 
   it('a warning: once in a session, with no turn and no word about trying again', async () => {
@@ -160,6 +198,49 @@ describe("Codex's own errors and warnings", () => {
     s.server.notify('turn/completed', { turn: { id: 'turn-9', status: 'failed', error: { message: 'jane.doe@example.com', additionalDetails: 'Bearer abcdefgh1234' } } });
     const frame = s.updates.at(-1)!._meta[META_UNMAPPED_FRAME].frame;
     expect(frame.params.turn).toEqual({ id: 'turn-9', status: 'failed', error: { message: '[redacted]', additionalDetails: 'Bearer [redacted]' } });
+  });
+
+  it('lists and other names of an error in an unmapped frame, and one that is nested too deeply', async () => {
+    const s = await session();
+    s.server.say({ method: 'odd/thing', params: { error: ['sk-Ab12Cd34Ef56', { more: ['jane@example.com', 7] }], lastError: 'Cookie: a=1; b=2', other: 'jane@example.com' } });
+    expect(s.updates.at(-1)!._meta[META_UNMAPPED_FRAME].frame.params).toEqual({ error: ['[redacted]', { more: ['[redacted]', 7] }], lastError: 'Cookie: [redacted]', other: 'jane@example.com' });
+    for (const [depth, passes] of [[400, true], [600, false], [20_000, false]] as const) {
+      for (const key of ['error', 'other']) {
+        s.server.say(JSON.parse(`{"method":"odd/thing","params":{"${key}":${'{"a":'.repeat(depth)}"x"${'}'.repeat(depth)}}}`));
+        const { reason, frame } = s.updates.at(-1)!._meta[META_UNMAPPED_FRAME];
+        expect(reason).toBe('unmapped Codex notification: odd/thing');
+        if (passes) expect(JSON.stringify(frame)).toContain('"x"'); else expect(frame).toEqual({ description: 'nested deeper than 500' });
+      }
+    }
+  });
+
+  // The key has none of the known forms: only that this process holds it can find it.
+  describe('the key this app-server was logged in with', () => {
+    const KEY = 'plain-fake-key-12345', TEXT = `you sent ${KEY} and plain-\u200bfake-key-12345`, CLEAN = 'you sent [redacted] and [redacted]';
+    const home = mkdtempSync(join(tmpdir(), 'notice-')); afterAll(() => { rmSync(home, { recursive: true, force: true }); });
+    const options = { credentials: { mode: 'apiKey', apiKey: KEY, home } } as const, REFUSED = { code: -1, message: TEXT };
+    const problem = (what: string) => (s: Awaited<ReturnType<typeof session>>) => { expect(s.problems).toEqual([`${what} (RPC code -1: ${CLEAN})`]); };
+    it.each<[string, Record<string, Row>, (s: Awaited<ReturnType<typeof session>>) => unknown, (s: Awaited<ReturnType<typeof session>>) => void]>([
+      ['an error', {}, async (s) => { await s.turn(); s.error({ error: { message: TEXT, additionalDetails: TEXT } }); }, (s) => { expect(s.seen).toMatchObject([{ message: CLEAN, details: CLEAN }]); }],
+      ['a warning', {}, (s) => { s.server.notify('warning', { message: TEXT }); }, (s) => { expect(s.seen).toMatchObject([{ message: CLEAN }]); }],
+      ['a failed turn', {}, async (s) => { await s.turn(); s.server.end('failed', 'turn-1', { message: TEXT, additionalDetails: TEXT, codexErrorInfo: 'other' }); }, (s) => { expect(s.outcomes).toMatchObject([{ failure: { providerMessage: CLEAN, providerDetails: { additionalDetails: CLEAN } } }]); }],
+      ['an unmapped frame', {}, (s) => { s.server.notify('odd/thing', { error: [TEXT] }); }, (s) => { expect(s.updates.at(-1)!._meta[META_UNMAPPED_FRAME].frame.params.error).toEqual([CLEAN]); }],
+      ['a refused turn', { 'turn/start': REFUSED }, (s) => s.turn(), problem('Codex turn/start failed')],
+      ['a refused interrupt', { 'turn/interrupt': REFUSED }, async (s) => { await s.turn(); await expect(s.driver.cancel()).rejects.toThrow(`(RPC code -1: ${CLEAN})`); }, () => {}],
+      ['refused rate limits', { 'account/rateLimits/read': REFUSED }, async (s) => { await s.driver.readRateLimits().catch(() => {}); await tick(); }, (s) => { expect(s.updates.map((update) => update._meta?.[META_UNMAPPED_FRAME]?.reason)).toContain(`account/rateLimits/read failed (RPC code -1: ${CLEAN})`); }],
+      ['a start that failed', { 'thread/start': REFUSED }, () => tick(), problem('Codex app-server startup failed')],
+      ['a refused login', { 'account/login/start': REFUSED }, () => tick(), (s) => { expect(s.problems).toHaveLength(1); }],
+    ])('%s does not hold it', async (_route, refusals, act, check) => {
+      const s = await session(options, refusals);
+      await act(s); check(s);
+      expect(JSON.stringify([s.updates, s.problems, s.outcomes])).not.toContain('fake-key');
+    });
+  });
+
+  it('a key that a terminal title splits does not come together again', async () => {
+    const s = await session(); s.server.refusal = { code: -1, message: 'no key: sk-Ab12\u001b]0;title\u0007Cd34Ef56Gh78' };
+    await s.turn();
+    expect(s.problems).toEqual(['Codex turn/start failed (RPC code -1: no key: [redacted])']);
   });
 
   it('a refused turn is reported with its words, and without the secret in them', async () => {

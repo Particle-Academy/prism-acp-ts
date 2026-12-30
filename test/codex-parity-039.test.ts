@@ -163,6 +163,38 @@ describe('native Codex operations, not model slash emulation', () => {
     expect(native.closes).toBe(1); expect(JSON.stringify(outcomes)).not.toContain('SECRET');
     expect(() => driver.prompt('overlap')).toThrow('exited');
   });
+  // The first is the measured answer of codex-cli 0.180.0 to a request during a compaction.
+  it.each([
+    ['busy on its side', -32603, 'failed to submit turn input: ActiveTurnNotSteerable { turn_kind: Compact }'], ['overloaded', -32001, 'Server overloaded; retry later.'],
+    ['invalid request', -32600, 'Invalid request: missing field `threadId`'], ['invalid parameters', -32602, 'SECRET'], ['internal error', -32603, 'SECRET'],
+  ])('Codex refuses a command, %s: native_refused, and the session goes on', async (_what, code, message) => {
+    for (const command of ['compact', 'review'] as const) {
+      const { driver, native, updates, outcomes } = await setup(); native.commandError = { code, message };
+      await expect(driver.runCommand(command)).rejects.toMatchObject({ code: 'command_unsupported', reason: 'native_refused' });
+      expect(outcomes).toEqual([{ stopReason: null, isError: true, raw: 'command_unsupported', commandFailure: { code: 'command_unsupported', reason: 'native_refused' } }]);
+      expect(native.closes).toBe(0);
+      expect(updates.filter(u => u.sessionUpdate === 'available_commands_update')).toHaveLength(1);
+      native.commandError = null;
+      await driver.runCommand(command); native.end(`${command}-turn`);
+      driver.prompt('next'); await tick(); native.end('ordinary-turn');
+      expect(native.closes).toBe(0); expect(outcomes).toHaveLength(3);
+    }
+  });
+  it.each([
+    ['turn/started', { turn: { id: 'compact-turn' } }], ['item/started', { turnId: 'compact-turn', item: { type: 'contextCompaction', id: 'c' } }],
+  ])('an error after %s is no refusal: something began, so the session is closed', async (method, params) => {
+    const { driver, native } = await setup(); native.holdCommand = true;
+    const pending = driver.runCommand('compact').catch(error => error); await tick();
+    native.notify(method, { threadId: 'thread-one', ...params });
+    native.frame({ id: native.held[0]!.id, error: { code: -32603, message: 'late' } });
+    expect(await pending).toMatchObject({ reason: 'native_refused' }); expect(native.closes).toBe(1);
+  });
+  it('what an earlier turn did does not count as the beginning of a command', async () => {
+    const { driver, native } = await setup(); driver.prompt('one'); await tick();
+    native.notify('item/started', { threadId: 'thread-one', turnId: 'ordinary-turn', item: { type: 'agentMessage', id: 'm' } }); native.end('ordinary-turn');
+    native.commandError = { code: -32603, message: 'no' };
+    await expect(driver.runCommand('review')).rejects.toMatchObject({ reason: 'native_refused' }); expect(native.closes).toBe(0);
+  });
   it('bounds a lost command acknowledgement and closes without replaying it', async () => {
     const { driver, native } = await setup(); vi.useFakeTimers(); native.holdCommand = true;
     const pending = driver.runCommand('compact').catch(error => error); await vi.advanceTimersByTimeAsync(30_001);

@@ -171,11 +171,15 @@ const APPROVAL_METHODS = new Set([
   'execCommandApproval',
 ]);
 const MAX_HISTORY_PAGES = 10_000;
+/** Codex's codes for a request it did not take: invalid request, invalid parameters, internal error, overloaded. */
+const REFUSAL_CODES: ReadonlySet<number> = new Set([-32600, -32602, -32603, -32001]);
 const MAX_REPLAY_DIAGNOSTIC_REASONS = 32;
 const DEFAULT_TURN_INACTIVITY_TIMEOUT_MS = 600_000;
 const MAX_COMMAND_OUTPUT_CHARS = 1_000_000;
-/** Errors that Codex tries again, in one turn, and warnings, in one session, that are told to the client. */
+/** How many different errors in one wait, and warnings in one session, are told to the client. */
 const MAX_REPEATED_NOTICES = 50;
+/** A frame nested deeper than this is not passed on: the copy that is cleaned could not be made. */
+const MAX_UNMAPPED_DEPTH = 500;
 const COMMAND_OUTPUT_INTERVAL_MS = 200;
 
 /**
@@ -246,9 +250,11 @@ export class CodexDriver implements AgentDriver {
   readonly #messageDeltas = new Set<string>();
   /** The API key this app-server was logged in with, if any: redacted from forwarded provider failure text (G-311). */
   #loginKey: string | null = null;
-  /** The errors told since the turn last made progress, and how many since the last turn ended. */
+  /** The errors of the running turn told since it last made progress; all others since the last turn ended. */
   readonly #toldErrors = new Set<string>();
-  #toldErrorCount = 0;
+  readonly #toldOtherErrors = new Set<string>();
+  /** Whether a turn or an item was reported since a command was sent: then it may have begun, whatever its answer says. */
+  #commandBegan = false;
   readonly #toldWarnings = new Set<string>();
   readonly #reasoningDeltas = new Set<string>();
   readonly #commandOutputs = new Map<string, { text: string; truncated: boolean }>();
@@ -473,6 +479,7 @@ export class CodexDriver implements AgentDriver {
     if (this.#missingCommands.has(command)) throw new CommandUnsupported('native_method_missing');
     if (this.#turnInFlight || this.#queuedPrompt !== null) throw new CommandUnsupported('busy');
     this.#turnInFlight = true;
+    this.#commandBegan = false;
     this.#beginTurnDeadline();
     return { command, generation: ++this.#turnGeneration };
   }
@@ -501,8 +508,10 @@ export class CodexDriver implements AgentDriver {
       const missing = rejected && (cause.code === -32601 || cause.code === -32600 && /unknown (?:variant|method)|method not found/i.test(cause.message));
       if (generation !== this.#turnGeneration || this.#closed) throw new CommandUnsupported(missing ? 'native_method_missing' : 'native_refused');
       if (missing) this.#missingCommands.add(command);
-      // A lost/malformed acknowledgement cannot prove that execution never began. Close before another operation.
-      if (!missing) this.#shutdown('SIGTERM');
+      // Codex's own refusal, and nothing of the command was seen: the session goes on. A lost or malformed answer, or an
+      // error of another kind, cannot prove that execution never began. Close before another operation.
+      const refused = rejected && REFUSAL_CODES.has(cause.code) && !this.#commandBegan;
+      if (!missing && !refused) this.#shutdown('SIGTERM');
       const reason = missing ? 'native_method_missing' : 'native_refused';
       this.#finishTurn({ stopReason: null, isError: true, raw: 'command_unsupported', commandFailure: { code: 'command_unsupported', reason } });
       if (missing) this.#publishCommands();
@@ -1187,7 +1196,7 @@ export class CodexDriver implements AgentDriver {
       return;
     }
     // The turn goes on: what Codex says of its next wait is news again.
-    if (method.startsWith('item/') || method.startsWith('turn/')) this.#toldErrors.clear();
+    if (method.startsWith('item/') || method.startsWith('turn/')) { this.#toldErrors.clear(); this.#commandBegan = true; }
     if (!KNOWN_NOTIFICATIONS.has(method)) {
       this.#recordUnmapped(`unmapped Codex notification: ${method}`, { method, params });
       return;
@@ -1938,13 +1947,13 @@ export class CodexDriver implements AgentDriver {
     return this.#loginKey === null ? [] : [this.#loginKey];
   }
 
-  /** The texts of every `error` in a frame that is passed on as it came, cleaned as they are everywhere else. */
+  /** The texts of every `error` (also `lastError`) in a frame that is passed on as it came, cleaned as they are everywhere else. */
   #cleanErrors(value: unknown, inError = false): unknown {
     if (typeof value === 'string') return inError ? cleanProviderText(value, this.#secrets) : value;
     if (Array.isArray(value)) return value.map((entry) => this.#cleanErrors(entry, inError));
     const object = asObject(value);
     return object === undefined ? value
-      : Object.fromEntries(Object.entries(object).map(([key, entry]) => [key, this.#cleanErrors(entry, inError || key === 'error')]));
+      : Object.fromEntries(Object.entries(object).map(([key, entry]) => [key, this.#cleanErrors(entry, inError || /error$/i.test(key))]));
   }
 
   /** Codex's own `error` or `warning`, as a notice a client can show. Its text comes from outside. */
@@ -1954,8 +1963,9 @@ export class CodexDriver implements AgentDriver {
     const message = clean(type === 'error' ? error.message : params.message), details = clean(error.additionalDetails);
     const info = error.codexErrorInfo, code = asString(info) ?? Object.keys(asObject(info) ?? {})[0];
     const willRetry = type === 'error' && typeof params.willRetry === 'boolean' ? params.willRetry : undefined;
-    // Only a turn that is running: a late error must not be read as the next turn's, nor name the last one.
-    const turnId = type === 'error' && this.#turnInFlight && safeNativeId(params.turnId) && !this.#completedTurns.has(params.turnId) ? params.turnId : undefined;
+    // Only the turn that is running: a late error must not be read as the next turn's, nor name the last one.
+    const turnId = type === 'error' && this.#turnInFlight && safeNativeId(params.turnId)
+      && (this.#activeTurn === null ? !this.#completedTurns.has(params.turnId) : params.turnId === this.#activeTurn) ? params.turnId : undefined;
     const notice: ProviderNotice = {
       type,
       ...(message === undefined ? {} : { message }),
@@ -1967,10 +1977,10 @@ export class CodexDriver implements AgentDriver {
     };
     // Codex repeats itself for as long as it waits. That it has given up is never held back.
     if (willRetry !== false) {
-      const told = type === 'error' ? this.#toldErrors : this.#toldWarnings, key = JSON.stringify(notice);
-      if (told.has(key) || (type === 'error' ? this.#toldErrorCount : told.size) >= MAX_REPEATED_NOTICES) return;
+      const told = type === 'warning' ? this.#toldWarnings : turnId === undefined ? this.#toldOtherErrors : this.#toldErrors;
+      const key = JSON.stringify(notice);
+      if (told.has(key) || told.size >= MAX_REPEATED_NOTICES) return;
       told.add(key);
-      if (type === 'error') this.#toldErrorCount += 1;
     }
     this.#emit(withMeta(
       { sessionUpdate: 'notice', notice: { level: willRetry === false ? 'error' : 'warning', message: message ?? `Codex reported ${type === 'error' ? 'an error' : 'a warning'} without a message.` } },
@@ -1988,7 +1998,8 @@ export class CodexDriver implements AgentDriver {
       else replay.omittedDiagnostics++;
       return;
     }
-    const safeFrame = this.#cleanErrors(stripPrivateIdentifiers(frame));
+    const safeFrame = nestedDeeper(frame, MAX_UNMAPPED_DEPTH) ? { description: `nested deeper than ${MAX_UNMAPPED_DEPTH}` }
+      : this.#cleanErrors(stripPrivateIdentifiers(frame));
     this.#emit(
       withMeta(
         { sessionUpdate: 'notice', notice: { level: 'debug', message: reason } },
@@ -2059,7 +2070,7 @@ export class CodexDriver implements AgentDriver {
     this.#releasePendingCancel();
     this.#activeTurn = null;
     this.#toldErrors.clear();
-    this.#toldErrorCount = 0;
+    this.#toldOtherErrors.clear();
     this.#cancellingTurn = null;
     this.#standingInterrupts.clear();
     this.#turnInFlight = false;
@@ -2213,7 +2224,7 @@ function isMintedAcpId(id: string): boolean {
 /**
  * A provider failure, as text an embedder can show. An RPC error keeps its code AND the app-server's own message:
  * dropping the message hid why a graceful restart died ("a codex app-server error", tynn 2026-10-22). The message is
- * provider text, so secrets are replaced, terminal control sequences are stripped, it is put on one line and bounded;
+ * provider text, so terminal control sequences are stripped, secrets are replaced, it is put on one line and bounded;
  * a non-RPC cause still reports only its type, since an arbitrary Error message can carry anything.
  */
 function safeError(prefix: string, cause: unknown, secrets: readonly string[]): string {
@@ -2221,7 +2232,7 @@ function safeError(prefix: string, cause: unknown, secrets: readonly string[]): 
     const code = (cause as { code?: unknown }).code;
     const raw = (cause as { message?: unknown }).message;
     const message = typeof raw === 'string'
-      ? stripAnsiControlSequences(redactProviderText(raw, secrets)).text.replace(/\s+/g, ' ').trim().slice(0, 300)
+      ? redactProviderText(stripAnsiControlSequences(raw).text, secrets).replace(/\s+/g, ' ').trim().slice(0, 300)
       : '';
     return `${prefix} (RPC code ${typeof code === 'number' ? code : 'unknown'}${message === '' ? '' : `: ${message}`})`;
   }
@@ -2276,6 +2287,15 @@ function textToolContent(text: string): Record<string, unknown>[] {
 
 function publicFields(value: Record<string, unknown>): Record<string, unknown> {
   return stripPrivateIdentifiers(value) as Record<string, unknown>;
+}
+
+function nestedDeeper(value: unknown, limit: number): boolean {
+  let level = [value];
+  for (let depth = 0; depth <= limit; depth += 1) {
+    level = level.flatMap((entry) => (typeof entry === 'object' && entry !== null ? Object.values(entry) : []));
+    if (level.length === 0) return false;
+  }
+  return true;
 }
 
 function stripPrivateIdentifiers(value: unknown, sensitiveContext = false): unknown {
