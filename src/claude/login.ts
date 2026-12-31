@@ -375,7 +375,7 @@ const SIGN_IN_FORM = /^https?:\/\/[^?#]*\/oauth\/authorize\?[\w%-]/;
 
 /** Whether a printed URL is one that the opener got, also when only its beginning was read, or a full stop came with it. */
 function isOpeners(printed: string, openers: readonly string[]): boolean {
-  const plain = /^[!#-;=?-~]*/.exec(printed)![0];
+  const plain = /^[\x21-\x7e]*/.exec(printed)![0];
   return openers.some((opener) => opener.startsWith(plain) || plain.startsWith(opener));
 }
 
