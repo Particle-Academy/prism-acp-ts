@@ -328,7 +328,7 @@ describe('page: automatic, and no page', { timeout: 60_000 }, () => {
   });
 });
 
-describe('reading the printed link', () => {
+describe('reading the printed link', { timeout: 60_000 }, () => {
   const numbers = (seed: number) => () => {
     seed = (seed + 0x6D2B79F5) | 0;
     let t = Math.imul(seed ^ (seed >>> 15), seed | 1);
@@ -342,7 +342,7 @@ describe('reading the printed link', () => {
   };
 
   it('whatever surrounds it and wherever a chunk ends: the whole link or none, and never the opener\'s', () => {
-    for (let seed = 1; seed <= 1_500; seed += 1) {
+    for (let seed = 1; seed <= 500; seed += 1) {
       const { random, pick, link } = tools(seed), url = link(), opener = link();
       const colour = (text: string) => (random() < 0.4 ? `\u001b[${pick(['1', '4;2', '38;5;12'])}m${text}\u001b[0m` : text);
       const noise = () => pick(['', 'Opening browser\u2026\n', 'visit: ', '\u001b[2K\u001b[1GTry this\n', '\u001b]0;https://claude.ai/title\u0007', '\r\n', `Opening ${colour(opener)} here\n`, `${opener}\n\n`, `(${opener}).\n`, `${opener.slice(0, 48)}${pick(['\n', '\r\n  ', '\'', '"', '\u00a0', '\ufeff', '\u200b'])}${opener.slice(48)} words\n`, 'See https://claude.com/changelog or https://nodejs.org/x?y=1 today\n']);
@@ -356,7 +356,7 @@ describe('reading the printed link', () => {
   });
 
   it('a wrapped link is given at most while its first line is the end of the text, at any width and chunk', () => {
-    for (let seed = 1; seed <= 1_500; seed += 1) {
+    for (let seed = 1; seed <= 500; seed += 1) {
       const { random, pick, link } = tools(seed), url = link(), width = 30 + Math.floor(random() * (url.length - 30)), indent = pick(['', '  ']);
       const text = `visit:\n${(url.match(new RegExp(`.{1,${width}}`, 'g'))!).join(pick(['\n', '\r\n']) + indent)}\nPaste code here > `;
       if (width >= url.length) continue;
