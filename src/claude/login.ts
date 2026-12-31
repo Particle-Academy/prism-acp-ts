@@ -17,8 +17,10 @@
  * - It also starts its own browser: the URL goes to `$BROWSER` when set, else (Windows) `rundll32 url,OpenURL`.
  * - There are TWO URLs. The one handed to the browser opener carries `redirect_uri=http://localhost:<port>/callback`
  *   (the CLI listens on 127.0.0.1 for it), so the browser returns the sign-in to the CLI by itself. The PRINTED one is
- *   the manual fallback: for `--console` it carries `redirect_uri=https://platform.claude.com/oauth/code/callback`, a
- *   page that SHOWS a code to paste; for `--claudeai` it is an opaque `https://claude.ai/oauth/authorize?...` link.
+ *   the manual fallback, for a browser that cannot reach that listener. Since 2.1.358 both are opaque
+ *   (`https://claude.ai/oauth/authorize?<key>`, with `--console` `https://platform.claude.com/oauth/authorize?<key>`): no
+ *   parameter tells them apart, only the channel each came through. NOT measured: that the page behind the printed one
+ *   shows a code; that is taken from the CLI's own prompt.
  * - A code written to stdin is read without a TTY: a bogus one was submitted and refused (`Couldn't log in: That code
  *   wasn't accepted...`, exit 1).
  * - `claude auth logout` prints `Successfully logged out from your Anthropic account.` and exits 0, even in a
@@ -28,6 +30,9 @@
  * URL back through a file there instead of opening anything. The host gets the localhost-redirect URL and no code is
  * needed. If the helper never fires (a settings file can name another browser), the printed URL is used and the host
  * is asked for the code; the same happens if the CLI says the browser could not return the sign-in.
+ *
+ * With `page: 'manual'`, for a person whose browser is on ANOTHER computer, it is the other way round: the opener's URL is
+ * still caught, so that no browser opens here, but only the printed one is handed out, and the code is always asked for.
  */
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
@@ -55,13 +60,14 @@ export const CLAUDE_SIGN_IN_HOSTS: readonly string[] = Object.freeze([
  * - `noUrl`: the CLI ended before offering a URL.
  * - `codeRequired`: the flow needs a pasted code and the host gave no `onCodeRequested`.
  * - `invalidCode`: `onCodeRequested` returned something that is not one line of printable text.
+ * - `noManualUrl`: only with `page: 'manual'`: the CLI printed no usable URL within 30 seconds.
  * - `failed`: the CLI exited non-zero (a refused code, a network failure). Its text is not passed on.
  * - `refusedDirectory`: `configDir` was null or the CLI's default directory; these calls are for ADDED accounts.
  * - `missingDirectory`: sign-out of a directory that does not exist.
  */
 export type ClaudeLoginFailure =
   | 'aborted' | 'timeout' | 'refusedUrl' | 'noUrl' | 'codeRequired' | 'invalidCode' | 'failed'
-  | 'refusedDirectory' | 'missingDirectory';
+  | 'refusedDirectory' | 'missingDirectory' | 'noManualUrl';
 
 export class ClaudeLoginError extends ClaudeAccountError {
   override readonly name: string = 'ClaudeLoginError';
@@ -87,6 +93,12 @@ interface ClaudeAuthRunOptions {
 export interface ClaudeSignInOptions extends ClaudeAuthRunOptions {
   /** `subscription` (claude.ai, the default) or `console` (API usage billing). */
   readonly method?: ClaudeLoginMethod;
+  /**
+   * Which of the CLI's two sign-in pages to hand out. `automatic` (the default): the one that returns the sign-in to the
+   * CLI by itself; the browser has to run on the CLI's machine. `manual`: the one the CLI prints for a browser on any
+   * other computer. {@link onCodeRequested} is then required, and is called right after {@link onUrl}.
+   */
+  readonly page?: 'automatic' | 'manual';
   /** Pre-fills the email on Anthropic's sign-in page (`--email`). */
   readonly email?: string;
   /** Receives the sign-in URL, once. Open it in the person's browser. Only a checked `https://` URL arrives here. */
@@ -107,6 +119,10 @@ const MAX_CODE_CHARS = 4096;
 const MAX_OUTPUT_CHARS = 64 * 1024;
 /** How long the printed URL waits for the opener's URL before the manual fallback is used. */
 const OPENER_GRACE_MS = 3_000;
+/** `page: 'manual'`: how long the CLI may take to print a usable URL. Measured with 2.1.358: about 0.7 s. */
+const MANUAL_URL_TIMEOUT_MS = 30_000;
+/** `page: 'manual'`: how long a printed URL has to stand unchanged: it may be the opener's, or its next line may show that it was wrapped. */
+const PRINTED_SETTLE_MS = 500;
 const MANUAL_FALLBACK_TEXT = "can't return the sign-in to Claude Code automatically";
 
 /**
@@ -263,6 +279,8 @@ class AuthRun {
   readonly child: ProviderProcess;
   readonly done: Promise<number | null>;
   #output = '';
+  /** stdout and stderr apart, as they came: text of one can arrive in the middle of a URL in the other. */
+  readonly printed: [stdout: string, stderr: string] = ['', ''];
   #onOutput: (() => void) | null = null;
   #exitCode: number | null = null;
   #exited = false;
@@ -270,15 +288,16 @@ class AuthRun {
   constructor(binary: string, args: readonly string[], cwd: string, env: Record<string, string>, processTree: ProcessTreeOptions | undefined) {
     this.child = launchProvider(binary, args, { ...processTree, cwd, env });
     const io = this.child.io ?? this.child.child;
-    const take = (chunk: string) => {
+    const take = (stream: 0 | 1) => (chunk: string) => {
+      this.printed[stream] += chunk.slice(0, MAX_OUTPUT_CHARS - this.printed[stream].length);
       if (this.#output.length < MAX_OUTPUT_CHARS) this.#output += chunk.slice(0, MAX_OUTPUT_CHARS - this.#output.length);
       this.#onOutput?.();
     };
     io.stdout?.setEncoding('utf8');
-    io.stdout?.on('data', take);
+    io.stdout?.on('data', take(0));
     // stderr is read for the CLI's prompts only (some builds print them there); it is never passed on or kept past this call.
     io.stderr?.setEncoding('utf8');
-    io.stderr?.on('data', take);
+    io.stderr?.on('data', take(1));
     this.child.child.once('exit', (code) => { this.#exitCode = code; });
     const closed = this.child.closed ?? new Promise<void>((done) => { this.child.child.once('close', () => done()); });
     this.done = this.child.started.then(() => closed).then(() => { this.#exited = true; this.#onOutput?.(); return this.#exitCode; });
@@ -321,6 +340,40 @@ function guard(signal: AbortSignal | undefined, deadline: number, what: string):
 }
 
 const URL_PATTERN = /https?:\/\/[^\s"'<>]+/;
+/** Colours, erasing and modes, and whole control strings (titles, the targets of links): they move no text. */
+// eslint-disable-next-line no-control-regex
+const LAYOUT_FREE = /\u001b\[[0-9;:?]*[mKhl]|\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)/g;
+// eslint-disable-next-line no-control-regex
+const CONTROL = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/g;
+const URL_CHARS = /^[A-Za-z0-9._~:/?#[\]@!$&()*+,;=%-]+$/;
+/** The host written out, right after the slashes: spellings that another reader could take for another host are not used. */
+const PLAIN_HOST = /^https:\/\/[a-z.]+(?:[/?#]|$)/;
+
+/**
+ * The first URL that one output stream of the CLI holds so far, apart from `opener`, which is the one for this machine;
+ * null while there is none that can be used. The caller checks its host.
+ *
+ * Only a whole URL counts. One at the end of the text may go on in the next chunk. One whose next line is a single run of
+ * URL characters was wrapped, and a control character in it means that this is not what a person would see: neither is
+ * guessed at.
+ *
+ * @internal
+ */
+export function printedSignInUrl(output: string, opener: string | null): string | null {
+  const text = output.replace(LAYOUT_FREE, '').replace(CONTROL, '\ufffd');
+  for (const match of text.matchAll(new RegExp(URL_PATTERN, 'g'))) {
+    const url = match[0], rest = text.slice(match.index + url.length);
+    if (rest === '') return null;
+    // With a full stop or a bracket behind it, it is still the opener's.
+    if (opener !== null && url.startsWith(opener)) continue;
+    if (claudeSignInUrl(url) === null) return url;
+    if (!URL_CHARS.test(url) || !PLAIN_HOST.test(url)) return null;
+    const next = /^[^\S\r\n]*(?:\r\n|\r|\n)([^\r\n]*)/.exec(rest)?.[1] ?? '';
+    // One run of URL characters: the rest of a wrapped URL, or a sentence that is still coming.
+    return URL_CHARS.test(next.trim()) ? null : url;
+  }
+  return null;
+}
 
 /**
  * Sign an added account in, through the CLI's own flow, with no terminal. Resolves with `describe()`'s answer once the
@@ -332,6 +385,11 @@ export async function signInClaudeAccount(configDir: string, options: ClaudeSign
   if (typeof options?.onUrl !== 'function') throw new ClaudeAccountError('onUrl is required');
   const method = options.method ?? 'subscription';
   if (method !== 'subscription' && method !== 'console') throw new ClaudeAccountError('method must be "subscription" or "console"');
+  const page = options.page === undefined ? 'automatic' : options.page;
+  if (page !== 'automatic' && page !== 'manual') throw new ClaudeAccountError('page must be "automatic" or "manual"');
+  if (page === 'manual' && typeof options.onCodeRequested !== 'function') {
+    throw new ClaudeLoginError('codeRequired', 'page "manual" needs the code shown on Anthropic\'s page, and no onCodeRequested was given');
+  }
   const email = options.email;
   if (email !== undefined && (typeof email !== 'string' || !/^[^\s@'"`$;&|<>()\\%!^]+@[^\s@'"`$;&|<>()\\%!^]+$/.test(email) || email.length > 254)) {
     throw new ClaudeAccountError('email must be a plain email address');
@@ -354,7 +412,7 @@ export async function signInClaudeAccount(configDir: string, options: ClaudeSign
     env.BROWSER = helper.browser;
     const args = [...(options.binaryArgs ?? []), 'auth', 'login', method === 'subscription' ? '--claudeai' : '--console', ...(email === undefined ? [] : ['--email', email])];
     run = new AuthRun(binary, args, helper.dir, env, options.processTree);
-    const flow = drive(run, helper, options, ended.signal);
+    const flow = drive(run, helper, options, page, ended.signal);
     const code = await Promise.race([flow, stop.promise]);
     if (code !== 0) throw new ClaudeLoginError('failed', 'the CLI did not complete the sign-in');
     const status = await describeClaudeAccount(dir, {
@@ -375,10 +433,13 @@ export async function signInClaudeAccount(configDir: string, options: ClaudeSign
 }
 
 /** Hand out the URL, answer a code request, and resolve with the CLI's exit code. */
-async function drive(run: AuthRun, helper: OpenerHelper, options: ClaudeSignInOptions, ended: AbortSignal): Promise<number | null> {
+async function drive(run: AuthRun, helper: OpenerHelper, options: ClaudeSignInOptions, page: 'automatic' | 'manual', ended: AbortSignal): Promise<number | null> {
+  const began = performance.now();
   let urlSent = false;
-  let manual = false;
+  let manual = page === 'manual';
+  let opener: string | null = null;
   let printedAt = 0;
+  let standing: string | null = null;
   let codeAsked = false;
   return await new Promise<number | null>((resolveExit, reject) => {
     let settled = false;
@@ -407,14 +468,34 @@ async function drive(run: AuthRun, helper: OpenerHelper, options: ClaudeSignInOp
       Promise.resolve().then(() => options.onUrl(checked)).catch(() => fail(new ClaudeLoginError('failed', 'onUrl threw; the sign-in was stopped')));
       if (manual) askCode();
     };
+    /** `page: 'manual'`: the printed URL, as soon as it is whole and known not to be the opener's. */
+    const sendPrinted = () => {
+      const opened = helper.take();
+      if (opened !== null) {
+        // Never handed out. A foreign one still stops the sign-in: a CLI that offers it is not to be trusted with the rest.
+        if (claudeSignInUrl(opened) === null) { send(opened); return; }
+        opener = opened;
+      }
+      const printed = printedSignInUrl(run.printed[0], opener) ?? printedSignInUrl(run.printed[1], opener);
+      if (printed !== standing) { standing = printed; printedAt = performance.now(); }
+      if (printed !== null && performance.now() - printedAt >= PRINTED_SETTLE_MS) send(printed);
+    };
     const step = () => {
       if (settled) return;
-      if (!urlSent) {
+      if (!urlSent && page === 'manual') {
+        sendPrinted();
+        if (settled) return;
+        if (!urlSent && performance.now() - began >= MANUAL_URL_TIMEOUT_MS) {
+          fail(new ClaudeLoginError('noManualUrl', 'the CLI printed no sign-in URL that can be used on another computer'));
+          return;
+        }
+      }
+      if (!urlSent && page === 'automatic') {
         const opened = helper.take();
         if (opened !== null) { send(opened); if (settled) return; }
       }
       const text = run.output;
-      if (!urlSent) {
+      if (!urlSent && page === 'automatic') {
         const printed = text.match(URL_PATTERN)?.[0];
         if (printed !== undefined) {
           // A non-Anthropic URL is refused on sight, whichever channel it came through.

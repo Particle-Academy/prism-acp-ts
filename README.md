@@ -579,6 +579,7 @@ const after = await claudeAccounts.logout('C:/Users/me/.claude-accounts/work');
   logged or put in an error message. Its `signal` fires when the sign-in ends
   some other way, so the host can close its paste box. Without
   `onCodeRequested`, such a flow stops with `codeRequired`.
+- **The person's browser is on another computer.** See `page: 'manual'` below.
 - **Only Anthropic and Claude URLs.** `onUrl` receives only an `https://` URL
   whose host is exactly one of `CLAUDE_SIGN_IN_HOSTS` (`claude.ai`,
   `claude.com`, `platform.claude.com`, `console.anthropic.com`). It must have
@@ -594,9 +595,36 @@ const after = await claudeAccounts.logout('C:/Users/me/.claude-accounts/work');
   exist is `missingDirectory`.
 - **Errors** are `ClaudeLoginError` with a `code`: `aborted`, `timeout`,
   `refusedUrl`, `noUrl`, `codeRequired`, `invalidCode`, `failed`,
-  `refusedDirectory`, `missingDirectory`. The CLI's own text is not passed on.
+  `refusedDirectory`, `missingDirectory`, `noManualUrl`. The CLI's own text is
+  not passed on.
 - `loginCommand()` is **deprecated**. It still works, unchanged, for hosts that
   show the person a terminal.
+
+#### When the browser is on another computer
+
+The normal sign-in page returns to `localhost`, so it only works in a browser on
+the machine the CLI runs on. If your app runs on a server or a cloud machine and
+the person signs in from their own computer, pass `page: 'manual'`:
+
+```ts
+const status = await claudeAccounts.login('/home/app/claude-accounts/work', {
+  page: 'manual',
+  onUrl: (url) => showLinkToPerson(url),                 // the page the CLI prints for this case
+  onCodeRequested: (done) => askPersonToPasteCode(done), // required; called right after onUrl
+});
+```
+
+- Show the link and a field for the code together. The person opens the link,
+  signs in and pastes the code. The code goes straight to the CLI's stdin and
+  appears in no error or event.
+- `onCodeRequested` is required. Without it the call stops with `codeRequired`
+  before anything runs.
+- No browser opens on the CLI's machine. The link that only works there is not
+  given to your app.
+- If the CLI prints no usable link within 30 seconds, the call stops with
+  `noManualUrl`. A shorter `timeoutMs` still ends it first, with `timeout`.
+- `page: 'automatic'` is the default and the behaviour described above. Any other
+  value is refused.
 
 Measured with claude-code 2.1.330 on Windows, with no TTY and no sign-in
 completed: the CLI prints the manual URL and `Paste code here if prompted > `,
