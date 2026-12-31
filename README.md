@@ -572,9 +572,10 @@ const after = await claudeAccounts.logout('C:/Users/me/.claude-accounts/work');
   helper passes that URL back to `onUrl` and opens nothing. So the browser
   returns the sign-in to the CLI, and no code is needed.
 - **A pasted code is the fallback.** If the helper never receives the URL (a
-  settings file can name another browser), the CLI's printed URL is used. That
-  URL ends on a page that shows a code. The same happens if the CLI says the
-  browser could not return the sign-in. In both cases `onCodeRequested` is
+  settings file can name another browser), the CLI's printed URL is used, and the
+  CLI waits for a code. The page behind that URL is expected to show one; this
+  has not been verified. The same happens if the CLI says the browser could not
+  return the sign-in. In both cases `onCodeRequested` is
   called. The code it returns goes straight to the CLI's stdin. It is not stored,
   logged or put in an error message. Its `signal` fires when the sign-in ends
   some other way, so the host can close its paste box. Without
@@ -603,8 +604,13 @@ const after = await claudeAccounts.logout('C:/Users/me/.claude-accounts/work');
 #### When the browser is on another computer
 
 The normal sign-in page returns to `localhost`, so it only works in a browser on
-the machine the CLI runs on. If your app runs on a server or a cloud machine and
-the person signs in from their own computer, pass `page: 'manual'`:
+the machine the CLI runs on. For an app on a server or a cloud machine, whose
+person sits at another computer, there is `page: 'manual'`. It hands out the link
+that the CLI prints for this case, and asks for the code that the CLI waits for.
+
+**Not tested yet: a complete sign-in from another computer.** The option was
+tested with a stand-in for the CLI. That the page behind the link shows a code is
+taken from the CLI's prompt.
 
 ```ts
 const status = await claudeAccounts.login('/home/app/claude-accounts/work', {
@@ -614,13 +620,22 @@ const status = await claudeAccounts.login('/home/app/claude-accounts/work', {
 });
 ```
 
-- Show the link and a field for the code together. The person opens the link,
-  signs in and pastes the code. The code goes straight to the CLI's stdin and
-  appears in no error or event.
+- Show the link and a field for the code together. The code that
+  `onCodeRequested` returns goes straight to the CLI's stdin and appears in no
+  error or event.
 - `onCodeRequested` is required. Without it the call stops with `codeRequired`
   before anything runs.
-- No browser opens on the CLI's machine. The link that only works there is not
-  given to your app.
+- The CLI is given a browser that opens nothing. If the CLI uses it, no browser
+  opens on the CLI's machine, and the link meant for that browser is kept from
+  your app. A CLI settings file can name another browser; then neither holds.
+- If the CLI gives its browser the same link that `onUrl` already received, the
+  call stops with `noManualUrl`, and the `signal` of `onCodeRequested` fires. After
+  a code was passed on, the CLI's answer to that code decides instead.
+- `onUrl` is called about half a second after the CLI printed the link, or three
+  seconds after it if the CLI has not used its browser by then.
+- Only a printed link whose path ends in `/oauth/authorize`, with a query, counts.
+  Other links are passed over. Such a link on any other host stops the call with
+  `refusedUrl`.
 - If the CLI prints no usable link within 30 seconds, the call stops with
   `noManualUrl`. A shorter `timeoutMs` still ends it first, with `timeout`.
 - `page: 'automatic'` is the default and the behaviour described above. Any other
@@ -632,7 +647,8 @@ and still runs the whole flow. It hands `BROWSER` (or, on Windows by default,
 `rundll32 url,OpenURL`) a separate URL with
 `redirect_uri=http://localhost:<port>/callback`. It reads a pasted code from
 stdin without a TTY. `claude auth logout` exits 0 with
-`Successfully logged out from your Anthropic account.`
+`Successfully logged out from your Anthropic account.` With 2.1.358 neither URL
+shows a redirect any more; both are `/oauth/authorize?<key>`.
 
 ### Sharing threads across accounts
 

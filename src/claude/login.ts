@@ -32,7 +32,8 @@
  * is asked for the code; the same happens if the CLI says the browser could not return the sign-in.
  *
  * With `page: 'manual'`, for a person whose browser is on ANOTHER computer, it is the other way round: the opener's URL is
- * still caught, so that no browser opens here, but only the printed one is handed out, and the code is always asked for.
+ * still caught (as long as the CLI uses `BROWSER`), but only the printed one is handed out, and the code is always asked
+ * for. NOT measured: a complete sign-in that way.
  */
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
@@ -60,7 +61,8 @@ export const CLAUDE_SIGN_IN_HOSTS: readonly string[] = Object.freeze([
  * - `noUrl`: the CLI ended before offering a URL.
  * - `codeRequired`: the flow needs a pasted code and the host gave no `onCodeRequested`.
  * - `invalidCode`: `onCodeRequested` returned something that is not one line of printable text.
- * - `noManualUrl`: only with `page: 'manual'`: the CLI printed no usable URL within 30 seconds.
+ * - `noManualUrl`: only with `page: 'manual'`: the CLI printed no usable URL within 30 seconds, or it gave its own browser
+ *   the URL that it had printed, which then only works on the CLI's machine.
  * - `failed`: the CLI exited non-zero (a refused code, a network failure). Its text is not passed on.
  * - `refusedDirectory`: `configDir` was null or the CLI's default directory; these calls are for ADDED accounts.
  * - `missingDirectory`: sign-out of a directory that does not exist.
@@ -95,8 +97,9 @@ export interface ClaudeSignInOptions extends ClaudeAuthRunOptions {
   readonly method?: ClaudeLoginMethod;
   /**
    * Which of the CLI's two sign-in pages to hand out. `automatic` (the default): the one that returns the sign-in to the
-   * CLI by itself; the browser has to run on the CLI's machine. `manual`: the one the CLI prints for a browser on any
-   * other computer. {@link onCodeRequested} is then required, and is called right after {@link onUrl}.
+   * CLI by itself; the browser has to run on the CLI's machine. `manual`: the one the CLI prints in
+   * case that browser cannot be used, for a person at another computer. {@link onCodeRequested} is then required, and is
+   * called right after {@link onUrl}. A complete sign-in with `manual` has not been tested yet.
    */
   readonly page?: 'automatic' | 'manual';
   /** Pre-fills the email on Anthropic's sign-in page (`--email`). */
@@ -121,7 +124,10 @@ const MAX_OUTPUT_CHARS = 64 * 1024;
 const OPENER_GRACE_MS = 3_000;
 /** `page: 'manual'`: how long the CLI may take to print a usable URL. Measured with 2.1.358: about 0.7 s. */
 const MANUAL_URL_TIMEOUT_MS = 30_000;
-/** `page: 'manual'`: how long a printed URL has to stand unchanged: it may be the opener's, or its next line may show that it was wrapped. */
+/**
+ * `page: 'manual'`: how long a printed URL has to stand unchanged, as its next line may show that it was wrapped. While the
+ * opener has not been called, it may be the opener's: it then waits as long as the automatic page does, OPENER_GRACE_MS.
+ */
 const PRINTED_SETTLE_MS = 500;
 const MANUAL_FALLBACK_TEXT = "can't return the sign-in to Claude Code automatically";
 
@@ -225,10 +231,12 @@ interface OpenerHelper {
   readonly browser: string;
   /** The URL the opener received, once; null until then. The file is deleted when read. */
   take(): string | null;
+  /** With `every`: the URLs of all calls since the last time, each in its own file, so that none replaces another. */
+  takeAll(): string[];
   remove(): void;
 }
 
-function createOpenerHelper(): OpenerHelper {
+function createOpenerHelper(every: boolean): OpenerHelper {
   const dir = mkdtempSync(join(tmpdir(), 'prism-acp-login-'));
   try {
     restrictToCurrentUser(dir);
@@ -239,8 +247,13 @@ function createOpenerHelper(): OpenerHelper {
         "import { fileURLToPath } from 'node:url';",
         "const here = (name) => fileURLToPath(new URL(name, import.meta.url));",
         `const url = String(process.argv[2] ?? '').slice(0, ${MAX_URL_CHARS + 1});`,
-        "writeFileSync(here('url.tmp'), url, { mode: 0o600 });",
-        "renameSync(here('url.tmp'), here('url'));",
+        ...(every ? [
+          "writeFileSync(here('tmp-' + process.pid), url, { mode: 0o600 });",
+          "renameSync(here('tmp-' + process.pid), here('url-' + process.pid));",
+        ] : [
+          "writeFileSync(here('url.tmp'), url, { mode: 0o600 });",
+          "renameSync(here('url.tmp'), here('url'));",
+        ]),
         '',
       ].join('\n'));
       browser = join(dir, 'opener.cmd');
@@ -250,21 +263,28 @@ function createOpenerHelper(): OpenerHelper {
     } else {
       browser = join(dir, 'opener.sh');
       const quoted = `'${dir.replace(/'/g, `'\\''`)}'`;
-      writeFileSync(browser, `#!/bin/sh\numask 077\nprintf '%s' "$1" > ${quoted}/url.tmp && mv -f ${quoted}/url.tmp ${quoted}/url\n`, { mode: 0o700 });
+      const [part, whole] = every ? ['tmp-$$', 'url-$$'] : ['url.tmp', 'url'];
+      writeFileSync(browser, `#!/bin/sh\numask 077\nprintf '%s' "$1" > ${quoted}/${part} && mv -f ${quoted}/${part} ${quoted}/${whole}\n`, { mode: 0o700 });
       chmodSync(browser, 0o700);
     }
+    const takeFile = (name: string): string | null => {
+      const file = join(dir, name);
+      if (!existsSync(file)) return null;
+      try {
+        if (statSync(file).size > MAX_URL_CHARS + 1) { rmSync(file, { force: true }); return ''; }
+        const url = readFileSync(file, 'utf8');
+        rmSync(file, { force: true });
+        return url;
+      } catch { return null; }
+    };
     return {
       dir,
       browser,
-      take() {
-        const file = join(dir, 'url');
-        if (!existsSync(file)) return null;
-        try {
-          if (statSync(file).size > MAX_URL_CHARS + 1) { rmSync(file, { force: true }); return ''; }
-          const url = readFileSync(file, 'utf8');
-          rmSync(file, { force: true });
-          return url;
-        } catch { return null; }
+      take: () => takeFile('url'),
+      takeAll() {
+        let names: string[];
+        try { names = readdirSync(dir); } catch { return []; }
+        return names.filter((name) => name.startsWith('url-')).map(takeFile).filter((url) => url !== null);
       },
       remove() { rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); },
     };
@@ -345,13 +365,23 @@ const URL_PATTERN = /https?:\/\/[^\s"'<>]+/;
 const LAYOUT_FREE = /\u001b\[[0-9;:?]*[mKhl]|\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)/g;
 // eslint-disable-next-line no-control-regex
 const CONTROL = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/g;
+/** Blanks other than space, tab and line ends. They would end a URL unseen, in its middle. */
+const ODD_BLANK = /[^\S \t\r\n]/g;
 const URL_CHARS = /^[A-Za-z0-9._~:/?#[\]@!$&()*+,;=%-]+$/;
 /** The host written out, right after the slashes: spellings that another reader could take for another host are not used. */
 const PLAIN_HOST = /^https:\/\/[a-z.]+(?:[/?#]|$)/;
+/** What makes a printed URL the sign-in URL, on whatever host: the path ends in `/oauth/authorize`, and there is a query. */
+const SIGN_IN_FORM = /^https?:\/\/[^?#]*\/oauth\/authorize\?[\w%-]/;
+
+/** Whether a printed URL is one that the opener got, also when only its beginning was read, or a full stop came with it. */
+function isOpeners(printed: string, openers: readonly string[]): boolean {
+  const plain = /^[!#-;=?-~]*/.exec(printed)![0];
+  return openers.some((opener) => opener.startsWith(plain) || plain.startsWith(opener));
+}
 
 /**
- * The first URL that one output stream of the CLI holds so far, apart from `opener`, which is the one for this machine;
- * null while there is none that can be used. The caller checks its host.
+ * The first sign-in URL that one output stream of the CLI holds so far, apart from the `openers`, which are for this
+ * machine; null while there is none that can be used. Other URLs are passed over. The caller checks its host.
  *
  * Only a whole URL counts. One at the end of the text may go on in the next chunk. One whose next line is a single run of
  * URL characters was wrapped, and a control character in it means that this is not what a person would see: neither is
@@ -359,18 +389,20 @@ const PLAIN_HOST = /^https:\/\/[a-z.]+(?:[/?#]|$)/;
  *
  * @internal
  */
-export function printedSignInUrl(output: string, opener: string | null): string | null {
-  const text = output.replace(LAYOUT_FREE, '').replace(CONTROL, '\ufffd');
+export function printedSignInUrl(output: string, openers: readonly string[]): string | null {
+  const text = output.replace(LAYOUT_FREE, '').replace(CONTROL, '\ufffd').replace(ODD_BLANK, '\ufffd');
   for (const match of text.matchAll(new RegExp(URL_PATTERN, 'g'))) {
     const url = match[0], rest = text.slice(match.index + url.length);
     if (rest === '') return null;
-    // With a full stop or a bracket behind it, it is still the opener's.
-    if (opener !== null && url.startsWith(opener)) continue;
+    if (!SIGN_IN_FORM.test(url)) continue;
     if (claudeSignInUrl(url) === null) return url;
+    if (isOpeners(url, openers)) continue;
     if (!URL_CHARS.test(url) || !PLAIN_HOST.test(url)) return null;
+    // A quote or a bracket inside a word: the URL went on.
+    if (/^["'<>][A-Za-z0-9]/.test(rest)) return null;
     const next = /^[^\S\r\n]*(?:\r\n|\r|\n)([^\r\n]*)/.exec(rest)?.[1] ?? '';
     // One run of URL characters: the rest of a wrapped URL, or a sentence that is still coming.
-    return URL_CHARS.test(next.trim()) ? null : url;
+    return URL_CHARS.test(next.replace(/[\ufffd\p{Cf}]/gu, '').trim()) ? null : url;
   }
   return null;
 }
@@ -388,7 +420,7 @@ export async function signInClaudeAccount(configDir: string, options: ClaudeSign
   const page = options.page === undefined ? 'automatic' : options.page;
   if (page !== 'automatic' && page !== 'manual') throw new ClaudeAccountError('page must be "automatic" or "manual"');
   if (page === 'manual' && typeof options.onCodeRequested !== 'function') {
-    throw new ClaudeLoginError('codeRequired', 'page "manual" needs the code shown on Anthropic\'s page, and no onCodeRequested was given');
+    throw new ClaudeLoginError('codeRequired', 'page "manual" needs a code from the person, and no onCodeRequested was given');
   }
   const email = options.email;
   if (email !== undefined && (typeof email !== 'string' || !/^[^\s@'"`$;&|<>()\\%!^]+@[^\s@'"`$;&|<>()\\%!^]+$/.test(email) || email.length > 254)) {
@@ -407,7 +439,7 @@ export async function signInClaudeAccount(configDir: string, options: ClaudeSign
   const stop = guard(options.signal, deadline, 'sign-in');
   let succeeded = false;
   try {
-    helper = createOpenerHelper();
+    helper = createOpenerHelper(page === 'manual');
     const { env } = claudeAccountEnv(dir, options.parentEnv ?? process.env, options.allowEnv);
     env.BROWSER = helper.browser;
     const args = [...(options.binaryArgs ?? []), 'auth', 'login', method === 'subscription' ? '--claudeai' : '--console', ...(email === undefined ? [] : ['--email', email])];
@@ -437,7 +469,9 @@ async function drive(run: AuthRun, helper: OpenerHelper, options: ClaudeSignInOp
   const began = performance.now();
   let urlSent = false;
   let manual = page === 'manual';
-  let opener: string | null = null;
+  const openers: string[] = [];
+  let handedOut: string | null = null;
+  let codePassed = false;
   let printedAt = 0;
   let standing: string | null = null;
   let codeAsked = false;
@@ -458,6 +492,8 @@ async function drive(run: AuthRun, helper: OpenerHelper, options: ClaudeSignInOp
           fail(new ClaudeLoginError('invalidCode', 'the code must be one line of printable text'));
           return;
         }
+        if (page === 'manual') { readOpener(); if (settled) return; }
+        codePassed = true;
         run.write(`${code.trim()}\n`);
       }, () => { if (!settled && !ended.aborted) fail(new ClaudeLoginError('aborted', 'the code request was cancelled')); });
     };
@@ -468,20 +504,34 @@ async function drive(run: AuthRun, helper: OpenerHelper, options: ClaudeSignInOp
       Promise.resolve().then(() => options.onUrl(checked)).catch(() => fail(new ClaudeLoginError('failed', 'onUrl threw; the sign-in was stopped')));
       if (manual) askCode();
     };
+    /**
+     * `page: 'manual'`: the opener's URLs. None is handed out. Before the printed one is out, a foreign one stops the
+     * sign-in: a CLI that offers it is not to be trusted with the rest. When the one that is out turns out to be the
+     * opener's, the person has a page that cannot finish, so the sign-in ends. Once a code was passed on, that page did
+     * finish, and the CLI's own answer to the code is the outcome.
+     */
+    const readOpener = () => {
+      for (const opened of helper.takeAll()) {
+        if (claudeSignInUrl(opened) !== null) openers.push(opened);
+        else if (!urlSent) { send(opened); return; }
+      }
+      if (handedOut !== null && !codePassed && isOpeners(handedOut, openers)) {
+        fail(new ClaudeLoginError('noManualUrl', 'the sign-in URL that the CLI printed only works on the CLI\'s own machine'));
+      }
+    };
     /** `page: 'manual'`: the printed URL, as soon as it is whole and known not to be the opener's. */
     const sendPrinted = () => {
-      const opened = helper.take();
-      if (opened !== null) {
-        // Never handed out. A foreign one still stops the sign-in: a CLI that offers it is not to be trusted with the rest.
-        if (claudeSignInUrl(opened) === null) { send(opened); return; }
-        opener = opened;
-      }
-      const printed = printedSignInUrl(run.printed[0], opener) ?? printedSignInUrl(run.printed[1], opener);
+      const printed = printedSignInUrl(run.printed[0], openers) ?? printedSignInUrl(run.printed[1], openers);
+      if (printed === null) { standing = null; return; }
+      if (claudeSignInUrl(printed) === null) { send(printed); return; }
       if (printed !== standing) { standing = printed; printedAt = performance.now(); }
-      if (printed !== null && performance.now() - printedAt >= PRINTED_SETTLE_MS) send(printed);
+      if (performance.now() - printedAt < (openers.length > 0 ? PRINTED_SETTLE_MS : OPENER_GRACE_MS)) return;
+      handedOut = printed;
+      send(printed);
     };
     const step = () => {
       if (settled) return;
+      if (page === 'manual') { readOpener(); if (settled) return; }
       if (!urlSent && page === 'manual') {
         sendPrinted();
         if (settled) return;

@@ -13,10 +13,11 @@ import { CLAUDE_SIGN_IN_HOSTS, ClaudeAccountError, ClaudeLoginError, claudeSignI
 const OPENER = 'https://claude.ai/oauth/authorize?KEYOPENERaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
 const PRINTED = 'https://claude.ai/oauth/authorize?KEYPRINTEDbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
 const CONSOLE = 'https://platform.claude.com/oauth/authorize?KEYPRINTEDccccccccccccccccccc';
+const LATE = 'https://claude.ai/oauth/authorize?KEYOTHERdddddddddddddddddddddddddddddddd';
 const CODE = 'CODEcode123#STATEstate456';
 const BEFORE = 'Opening browser to sign in\u2026\nIf the browser didn\'t open, visit:\n', ASK = '\nPaste code here if prompted > ';
 
-type Step = { open: string } | { out: string } | { err: string } | { wait: number } | { mark: string } | { code: 'finish' | 'refuse' | 'ignore' } | { exit: number } | { stay: true };
+type Step = { open: string } | { opens: readonly string[] } | { out: string } | { err: string } | { wait: number } | { mark: string } | { code: 'finish' | 'refuse' | 'ignore' } | { exit: number } | { stay: true };
 const dirs: string[] = [];
 const tmp = () => { const dir = mkdtempSync(join(tmpdir(), 'prism-manual-')); dirs.push(dir); return dir; };
 afterAll(() => { for (const dir of dirs) rmSync(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 }); });
@@ -35,10 +36,15 @@ if (args[1] === 'status') { const signed = existsSync(marker); console.log(JSON.
 note({ args, browser: process.env.BROWSER, pid: process.pid });
 writeFileSync(join(dir, '.claude.json'), '{}');
 const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
+const open = (url) => new Promise((done) => {
+  const b = process.env.BROWSER;
+  (process.platform === 'win32' ? spawn('"' + b + '" "' + url + '"', { shell: true, stdio: 'ignore', windowsHide: true }) : spawn(b, [url], { stdio: 'ignore' })).on('close', done);
+});
 for (const step of JSON.parse(readFileSync(join(state, 'steps.json'), 'utf8'))) {
   if (step.open !== undefined) {
-    const b = process.env.BROWSER, child = process.platform === 'win32' ? spawn('"' + b + '" "' + step.open + '"', { shell: true, stdio: 'ignore', windowsHide: true }) : spawn(b, [step.open], { stdio: 'ignore' });
-    note({ opened: await new Promise((done) => child.on('close', done)) });
+    note({ opened: await open(step.open) });
+  } else if (step.opens !== undefined) {
+    await Promise.all(step.opens.map(open));
   } else if (step.out !== undefined) await new Promise((done) => process.stdout.write(step.out, done));
   else if (step.err !== undefined) await new Promise((done) => process.stderr.write(step.err, done));
   else if (step.wait !== undefined) await sleep(step.wait);
@@ -137,16 +143,80 @@ describe('page: manual', { timeout: 60_000 }, () => {
     ['two printed links: the first', PRINTED, [{ open: OPENER }, { out: `${BEFORE}${PRINTED}\n\nor ${CONSOLE}${ASK}` }]],
     ['the opener\'s link printed first', PRINTED, [{ open: OPENER }, { out: `Opening ${OPENER} here\n${BEFORE}${PRINTED}${ASK}` }]],
     ['the opener\'s link printed first, the opener 200 ms late', PRINTED, [{ out: `Opening ${OPENER} here\n` }, { open: OPENER }, { out: BEFORE + PRINTED + ASK }]],
+    ['the opener\'s link printed first, the opener 1.5 s late', PRINTED, [{ out: `Opening ${OPENER} here\n` }, { wait: 1_500 }, { open: OPENER }, { out: BEFORE + PRINTED + ASK }]],
+    ['three opener links at once, all printed first', PRINTED, [{ opens: [OPENER, LATE, CONSOLE] }, { out: `Opening ${OPENER} here\nor ${LATE} here\nor ${CONSOLE} here\n${BEFORE}${PRINTED}${ASK}` }]],
+    ['two opener links after each other, the first printed', PRINTED, [{ open: OPENER }, { wait: 300 }, { open: LATE }, { out: `Opening ${OPENER} here\n${BEFORE}${PRINTED}${ASK}` }]],
+    ...([['wrapped, with words behind it', '\n', ' and more\n'], ['cut by a quote', '\'', ' here\n'], ['cut by a no-break space', '\u00a0', ' here\n'], ['cut by a hidden character', '\u200b', ' here\n']] as const).map(([what, cut, behind]): [string, string, Step[]] =>
+      [`the opener's link printed first, ${what}`, PRINTED, [{ open: OPENER }, { out: `Opening ${OPENER.slice(0, 45)}${cut}${OPENER.slice(45)}${behind}${BEFORE}${PRINTED}${ASK}` }]]),
+    ...['https://claude.com/changelog', 'https://claude.ai/public/artifacts/KEY', 'https://claude.ai/oauth/authorize?'].map((other): [string, string, Step[]] => [`another link before it: ${other}`, PRINTED, [{ open: OPENER }, { out: `See ${other} today\n` }, { wait: 700 }, { out: BEFORE + PRINTED + ASK }]]),
+    ['a warning with a link on stderr, a second before it', PRINTED, [{ open: OPENER }, { err: '(node:1) Warning: see https://nodejs.org/api/cli.html for more\n' }, { wait: 1_000 }, { out: BEFORE + PRINTED + ASK }]],
+    ['a longer path', 'https://claude.com/cai/oauth/authorize?KEYPRINTED', [{ open: OPENER }, { out: `${BEFORE}https://claude.com/cai/oauth/authorize?KEYPRINTED${ASK}` }]],
   ])('%s', async (_, url, steps) => { await works(standIn([...steps, ...LOGIN]), url); });
 
   it('an opener call after the code changes nothing', async () => {
     await works(standIn([{ out: BEFORE + PRINTED + ASK }, { code: 'finish' }, { open: 'https://evil.example/KEY' }, { wait: 300 }, { exit: 0 }]), PRINTED);
   });
 
+  it('is quick once the opener was called, and gives it three seconds before that', async () => {
+    const waited = async (steps: Step[]) => {
+      const fake = standIn([...steps, { out: BEFORE + PRINTED + ASK }, { mark: 'printed' }, ...LOGIN]), run = signIn(fake);
+      await until('the link', () => fake.has('printed'));
+      const from = Date.now();
+      expect((await run.result).status?.signedIn).toBe(true);
+      expect(run.events).toEqual([PRINTED, 'code']);
+      return run.times[0]! - from;
+    };
+    expect(await waited([{ open: OPENER }])).toBeLessThan(2_000);
+    expect(await waited([])).toBeGreaterThan(2_500);
+  });
+
+  describe('the opener gets the link that is already out', () => {
+    it.each<[string, string, string]>([
+      ['whole', `Opening ${OPENER} here\n`, OPENER],
+      ['cut by wrapping', `Opening ${OPENER.slice(0, 45)}\n${OPENER.slice(45)} here\n`, OPENER.slice(0, 45)],
+      ['with a full stop', `Opening ${OPENER}.\n`, `${OPENER}.`],
+    ])('%s, while the code is awaited: noManualUrl, once, and the code is not taken any more', async (_, text, out) => {
+      let give: ((code: string) => void) | undefined;
+      const fake = standIn([{ out: text }, { wait: 4_200 }, { open: OPENER }, { code: 'finish' }, { exit: 0 }]);
+      const run: ReturnType<typeof signIn> = signIn(fake, { onCodeRequested: (ended) => { run.events.push('code'); ended.addEventListener('abort', () => { run.events.push('ended'); give!(CODE); }); return new Promise<string>((done) => { give = done; }); } });
+      await failed(fake, run, 'noManualUrl');
+      await new Promise((next) => setTimeout(next, 200));
+      expect(run.events).toEqual([out, 'code', 'ended']);
+      expect(fake.codes()).toEqual([]);
+    });
+
+    it('at the moment the code comes: noManualUrl, and the code is not passed on', async () => {
+      const fake = standIn([{ out: `Opening ${OPENER} here\n` }, { code: 'finish' }, { exit: 0 }]);
+      const run = signIn(fake, { onCodeRequested: async () => { writeFileSync(join(dirname(fake.entries()[0]!.browser as string), 'url-1'), OPENER); return CODE; } });
+      await failed(fake, run, 'noManualUrl');
+      expect(fake.codes()).toEqual([]);
+    });
+
+    it('after the code was passed on: the CLI\'s answer to the code is the outcome', async () => {
+      await works(standIn([{ out: `Opening ${OPENER} here\n` }, { code: 'finish' }, { open: OPENER }, { wait: 500 }, { exit: 0 }]), OPENER);
+      const fake = standIn([{ out: `Opening ${OPENER} here\n` }, { code: 'ignore' }, { open: OPENER }, { wait: 500 }, { exit: 1 }]);
+      await failed(fake, signIn(fake), 'failed');
+    });
+
+    it('another link, a foreign one or an empty one changes nothing', async () => {
+      const fake = standIn([{ out: BEFORE + PRINTED + ASK }, { wait: 4_200 }, { opens: [LATE, 'https://evil.example/oauth/authorize?KEY', ''] }, { wait: 300 }, { mark: 'there' }, ...LOGIN]);
+      const run: ReturnType<typeof signIn> = signIn(fake, { onCodeRequested: async () => { run.events.push('code'); await until('the opener', () => fake.has('there')); return CODE; } });
+      expect((await run.result).status?.signedIn).toBe(true);
+      expect(run.events).toEqual([PRINTED, 'code']);
+      clean(fake, run);
+    });
+  });
+
+  it('refuses a wrong host at once, also when the CLI ends right after it and other links came before', async () => {
+    const fake = standIn([{ out: `See https://claude.com/changelog today\n${BEFORE}https://evil.example/oauth/authorize?KEY${ASK}` }, { wait: 400 }, { exit: 1 }]), run = signIn(fake);
+    await failed(fake, run, 'refusedUrl');
+    expect(run.events).toEqual([]);
+  });
+
   it.each([
     ['another host', 'https://evil.example/oauth/authorize?KEY'], ['a look-alike host', 'https://claude.ai.evil.example/oauth/authorize?KEY'], ['a look-alike letter', 'https://cl\u0430ude.ai/oauth/authorize?KEY'],
-    ['a login in the link', 'https://claude.ai@evil.example/authorize?KEY'], ['a login on the right host', 'https://evil@claude.ai/authorize?KEY'], ['http', 'http://claude.ai/oauth/authorize?KEY'], ['a port', 'https://claude.ai:8443/oauth/authorize?KEY'],
-    ['a control character in the host', 'https://claude.ai\u0000.evil.example/authorize?KEY'],
+    ['a login in the link', 'https://claude.ai@evil.example/oauth/authorize?KEY'], ['a login on the right host', 'https://evil@claude.ai/oauth/authorize?KEY'], ['http', 'http://claude.ai/oauth/authorize?KEY'], ['a port', 'https://claude.ai:8443/oauth/authorize?KEY'],
+    ['a control character in the host', 'https://claude.ai\u0000.evil.example/oauth/authorize?KEY'],
   ])('refuses %s, printed', async (_, url) => {
     const fake = standIn([{ open: OPENER }, { out: BEFORE + url + ASK }, { stay: true }]), run = signIn(fake);
     await failed(fake, run, 'refusedUrl');
@@ -154,7 +224,7 @@ describe('page: manual', { timeout: 60_000 }, () => {
   });
 
   it('refuses a foreign link that is handed to the opener', async () => {
-    const fake = standIn([{ open: 'https://evil.example/authorize?KEY' }, { out: BEFORE + PRINTED + ASK }, { stay: true }]), run = signIn(fake);
+    const fake = standIn([{ open: 'https://evil.example/oauth/authorize?KEY' }, { out: BEFORE + PRINTED + ASK }, { stay: true }]), run = signIn(fake);
     await failed(fake, run, 'refusedUrl');
     expect(run.events).toEqual([]);
   });
@@ -167,12 +237,15 @@ describe('page: manual', { timeout: 60_000 }, () => {
     ['the link is wrapped, its second line comes later, and the opener\'s link stood there first', [{ out: `Opening ${OPENER} here\n` }, { open: OPENER }, { wait: 300 }, { out: `${BEFORE}${PRINTED.slice(0, 40)}\n` }, { wait: 200 }, { out: `${PRINTED.slice(40)}${ASK}` }]],
     ['the link comes after 64 KiB of other output', [{ open: OPENER }, { out: 'x \n'.repeat(24_000) }, { out: BEFORE + PRINTED + ASK }]],
     ['the link is wrapped in lines filled up with blanks', [{ open: OPENER }, { out: `${BEFORE}${PRINTED.slice(0, 40)}   \n${PRINTED.slice(40)}   ${ASK}` }]],
+    ...(['\ufeff', '\''].map((cut): [string, Step[]] => [`the link is cut by ${JSON.stringify(cut)}`, [{ open: OPENER }, { out: `${BEFORE}${PRINTED.slice(0, 40)}${cut}${PRINTED.slice(40)}${ASK}` }]])),
+    ['the link is wrapped, with a hidden character on the next line', [{ open: OPENER }, { out: `${BEFORE}${PRINTED.slice(0, 40)}\n\u200b\u00a0${PRINTED.slice(40)}${ASK}` }]],
+    ['only other links are printed', [{ open: OPENER }, { out: 'See https://claude.com/changelog and https://nodejs.org/api today\n' }]],
     ['the link never ends', [{ open: OPENER }, { out: BEFORE + PRINTED }]],
     ['a cursor movement in the link', [{ open: OPENER }, { out: `${BEFORE}${PRINTED.slice(0, 40)}\u001b[1C${PRINTED.slice(40)}${ASK}` }]],
     ['a hidden character in the link', [{ open: OPENER }, { out: `${BEFORE}${PRINTED.slice(0, 40)}\u200b${PRINTED.slice(40)}${ASK}` }]],
     ['a host in another spelling', [{ open: OPENER }, { out: `${BEFORE}https://claude%2eai/oauth/authorize?KEY${ASK}` }]],
     ['a third slash before the host', [{ open: OPENER }, { out: `${BEFORE}https:///claude.ai/oauth/authorize?KEY${ASK}` }]],
-    ['a backslash after the host', [{ open: OPENER }, { out: `${BEFORE}https://claude.ai\\@evil.example/KEY${ASK}` }]],
+    ['a backslash after the host', [{ open: OPENER }, { out: `${BEFORE}https://claude.ai\\@evil.example/oauth/authorize?KEY${ASK}` }]],
   ])('noManualUrl after the fixed time, not before: %s', async (_, steps) => {
     const fake = standIn([...steps, { mark: 'done' }, { stay: true }]), run = signIn(fake);
     let over = false; void run.result.then(() => { over = true; });
@@ -265,20 +338,20 @@ describe('reading the printed link', () => {
   const tools = (seed: number) => {
     const random = numbers(seed), pick = <T,>(from: readonly T[]): T => from[Math.floor(random() * from.length)]!;
     const key = (length: number) => Array.from({ length }, () => pick([...'ABCDEFGHabcdefgh0123456789-_=&%.'])).join('');
-    return { random, pick, link: () => `https://${pick(CLAUDE_SIGN_IN_HOSTS)}/oauth/authorize?${key(10 + Math.floor(random() * 200))}Z` };
+    return { random, pick, link: () => `https://${pick(CLAUDE_SIGN_IN_HOSTS)}/oauth/authorize?k${key(10 + Math.floor(random() * 200))}Z` };
   };
 
   it('whatever surrounds it and wherever a chunk ends: the whole link or none, and never the opener\'s', () => {
     for (let seed = 1; seed <= 1_500; seed += 1) {
       const { random, pick, link } = tools(seed), url = link(), opener = link();
       const colour = (text: string) => (random() < 0.4 ? `\u001b[${pick(['1', '4;2', '38;5;12'])}m${text}\u001b[0m` : text);
-      const noise = () => pick(['', 'Opening browser\u2026\n', 'visit: ', '\u001b[2K\u001b[1GTry this\n', '\u001b]0;https://claude.ai/title\u0007', '\r\n', `Opening ${colour(opener)} here\n`, `${opener}\n\n`, `(${opener}).\n`]);
+      const noise = () => pick(['', 'Opening browser\u2026\n', 'visit: ', '\u001b[2K\u001b[1GTry this\n', '\u001b]0;https://claude.ai/title\u0007', '\r\n', `Opening ${colour(opener)} here\n`, `${opener}\n\n`, `(${opener}).\n`, `${opener.slice(0, 48)}${pick(['\n', '\r\n  ', '\'', '"', '\u00a0', '\ufeff', '\u200b'])}${opener.slice(48)} words\n`, 'See https://claude.com/changelog or https://nodejs.org/x?y=1 today\n']);
       const text = noise() + noise() + noise() + colour(url) + pick(['\n', '\r\n', '\n\n', ' \n', '\r\n\r\n', ' ']) + colour(pick(['Paste code here > ', 'Then go on\n', `or ${link()}\n`]));
       for (let end = 0; end <= text.length; end += end < text.length - 40 ? 1 + Math.floor(random() * 9) : 1) {
-        const read = printedSignInUrl(text.slice(0, end), opener);
+        const read = printedSignInUrl(text.slice(0, end), [link(), opener]);
         if (read !== null && read !== url) throw new Error(`seed ${seed}, ${end}: ${JSON.stringify(read)} of ${JSON.stringify(text)}`);
       }
-      expect(printedSignInUrl(text, opener), `seed ${seed}`).toBe(url);
+      expect(printedSignInUrl(text, [link(), opener]), `seed ${seed}`).toBe(url);
     }
   });
 
@@ -287,20 +360,20 @@ describe('reading the printed link', () => {
       const { random, pick, link } = tools(seed), url = link(), width = 30 + Math.floor(random() * (url.length - 30)), indent = pick(['', '  ']);
       const text = `visit:\n${(url.match(new RegExp(`.{1,${width}}`, 'g'))!).join(pick(['\n', '\r\n']) + indent)}\nPaste code here > `;
       if (width >= url.length) continue;
-      for (let end = 0; end <= text.length; end += 1) if (!/\s$/.test(text.slice(0, end))) expect(printedSignInUrl(text.slice(0, end), null), `seed ${seed}, ${end}`).toBeNull();
-      expect(printedSignInUrl(text, null), `seed ${seed}`).toBeNull();
+      for (let end = 0; end <= text.length; end += 1) if (!/\s$/.test(text.slice(0, end))) expect(printedSignInUrl(text.slice(0, end), []), `seed ${seed}, ${end}`).toBeNull();
+      expect(printedSignInUrl(text, []), `seed ${seed}`).toBeNull();
     }
   });
 
   it('hostile pieces: a link that passes the host check has the right host for every reader, and stands in the text', () => {
-    const pieces = ['https://', 'http://', 'claude.ai', 'claude.com', 'platform.claude.com', '.evil.example', '@', ':', '/', '\\', '?', '#', '%', '%2e', 'KEY', ' ', '\n', '\r', '\t', '"', '\'', '<', '>', '\u0000', '\u0007', '\u0008', '\u001b', '\u001b[', '\u001b[31m', '\u001b[1C', '\u001b]8;;', '\u001b\\', '\u009b', '\u200b', '\u202e', '\u2028', '\u3002', '\u0430', '\ud800', OPENER];
+    const pieces = ['https://', 'http://', '/oauth/authorize?', '/oauth/authorize', 'claude.ai', 'claude.com', 'platform.claude.com', '.evil.example', '@', ':', '/', '\\', '?', '#', '%', '%2e', 'KEY', ' ', '\n', '\r', '\t', '"', '\'', '<', '>', '\u0000', '\u0007', '\u0008', '\u001b', '\u001b[', '\u001b[31m', '\u001b[1C', '\u001b]8;;', '\u001b\\', '\u009b', '\u200b', '\u202e', '\u2028', '\u3002', '\u0430', '\ud800', OPENER];
     let taken = 0;
     for (let seed = 1; seed <= 60_000; seed += 1) {
-      const { random, pick } = tools(seed), text = (random() < 0.5 ? 'https://claude.ai/' : '') + Array.from({ length: 1 + Math.floor(random() * 12) }, () => pick(pieces)).join('');
-      const read = printedSignInUrl(text, OPENER);
+      const { random, pick } = tools(seed), text = (random() < 0.6 ? pick(['https://claude.ai', 'https://claude.ai/oauth/authorize?', 'https://claude.ai/oauth/authorize?K']) : '') + Array.from({ length: 1 + Math.floor(random() * 12) }, () => pick(pieces)).join('');
+      const read = printedSignInUrl(text, [OPENER]);
       if (read === null || claudeSignInUrl(read) === null) continue;
       taken += 1;
-      expect(read, JSON.stringify(text)).toMatch(/^https:\/\/(?:claude\.ai|claude\.com|platform\.claude\.com|console\.anthropic\.com)(?:[/?#][\x21-\x7e]*)?$/);
+      expect(read, JSON.stringify(text)).toMatch(/^https:\/\/(?:claude\.ai|claude\.com|platform\.claude\.com|console\.anthropic\.com)\/(?:[\x21-\x7e]*\/)?oauth\/authorize\?[\x21-\x7e]+$/);
       expect(read).not.toContain('\\');
       expect(read).not.toBe(OPENER);
       // A bare ESC [ takes the next letter with it, as a terminal does; those texts have only the checks above.
@@ -309,10 +382,26 @@ describe('reading the printed link', () => {
     expect(taken).toBeGreaterThan(1_000);
   });
 
+  it.each(['https://claude.com/changelog', 'https://claude.ai/public/artifacts/KEY', 'https://claude.ai/oauth/authorize', 'https://claude.ai/oauth/authorize?', 'https://claude.ai/oauth/authorize?#KEY', 'https://claude.ai/oauth/authorize/more?KEY', 'https://claude.ai/go?to=/oauth/authorize?KEY', 'https://claude.ai/go#/oauth/authorize?KEY',
+      'https://nodejs.org/api/cli.html?KEY', 'http://localhost:1234/callback?KEY', 'https://evil.example/go?to=/oauth/authorize?KEY'])('%s is passed over', (other) => {
+    for (const around of [`${other}\n`, `(${other})\n`, `See ${other} today\n`]) {
+      expect(printedSignInUrl(around, [])).toBeNull();
+      expect(printedSignInUrl(`${around}${PRINTED}${ASK}`, [OPENER])).toBe(PRINTED);
+    }
+  });
+
+  it.each(['\ufeff', '\u00a0', '\u2028', '\u3000', '\'', '"', '<', '>'])('a link cut by %j is not used', (cut) => {
+    for (const at of [40, 60]) expect(printedSignInUrl(`${BEFORE}${PRINTED.slice(0, at)}${cut}${PRINTED.slice(at)}${ASK}`, [])).toBeNull();
+  });
+
+  it.each(['"', '\'', '<', '>', '.', ')'])('a link with %s behind it, at the end of a word, is used', (behind) => {
+    expect(printedSignInUrl(`visit ${PRINTED}${behind} now${ASK}`, [])?.startsWith(PRINTED)).toBe(true);
+  });
+
   it('takes no more than linear time on hostile text', () => {
-    for (const piece of ['https://', 'https://claude.ai/ ', `${OPENER} `, '\u001b[', '\u001b]', '\u001b[0;', '\n', ' ', 'a', '\u0000']) {
+    for (const piece of ['https://', '/oauth/authorize', `${PRINTED}/oauth/authorize?`, '\u00a0', '\u200b', 'https://claude.ai/ ', `${OPENER} `, '\u001b[', '\u001b]', '\u001b[0;', '\n', ' ', 'a', '\u0000']) {
       const text = piece.repeat(Math.ceil(65_536 / piece.length)), began = performance.now();
-      printedSignInUrl(text, OPENER); printedSignInUrl(`${PRINTED}${text}`, OPENER);
+      printedSignInUrl(text, [OPENER]); printedSignInUrl(`${PRINTED}${text}`, [OPENER]);
       expect(performance.now() - began, JSON.stringify(piece)).toBeLessThan(500);
     }
   });
