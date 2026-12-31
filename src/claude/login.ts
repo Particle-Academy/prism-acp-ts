@@ -17,8 +17,10 @@
  * - It also starts its own browser: the URL goes to `$BROWSER` when set, else (Windows) `rundll32 url,OpenURL`.
  * - There are TWO URLs. The one handed to the browser opener carries `redirect_uri=http://localhost:<port>/callback`
  *   (the CLI listens on 127.0.0.1 for it), so the browser returns the sign-in to the CLI by itself. The PRINTED one is
- *   the manual fallback: for `--console` it carries `redirect_uri=https://platform.claude.com/oauth/code/callback`, a
- *   page that SHOWS a code to paste; for `--claudeai` it is an opaque `https://claude.ai/oauth/authorize?...` link.
+ *   the manual fallback, for a browser that cannot reach that listener. Since 2.1.358 both are opaque
+ *   (`https://claude.ai/oauth/authorize?<key>`, with `--console` `https://platform.claude.com/oauth/authorize?<key>`): no
+ *   parameter tells them apart, only the channel each came through. NOT measured: that the page behind the printed one
+ *   shows a code; that is taken from the CLI's own prompt.
  * - A code written to stdin is read without a TTY: a bogus one was submitted and refused (`Couldn't log in: That code
  *   wasn't accepted...`, exit 1).
  * - `claude auth logout` prints `Successfully logged out from your Anthropic account.` and exits 0, even in a
@@ -28,6 +30,10 @@
  * URL back through a file there instead of opening anything. The host gets the localhost-redirect URL and no code is
  * needed. If the helper never fires (a settings file can name another browser), the printed URL is used and the host
  * is asked for the code; the same happens if the CLI says the browser could not return the sign-in.
+ *
+ * With `page: 'manual'`, for a person whose browser is on ANOTHER computer, it is the other way round: the opener's URL is
+ * still caught (as long as the CLI uses `BROWSER`), but only the printed one is handed out, and the code is always asked
+ * for. NOT measured: a complete sign-in that way.
  */
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
@@ -55,13 +61,15 @@ export const CLAUDE_SIGN_IN_HOSTS: readonly string[] = Object.freeze([
  * - `noUrl`: the CLI ended before offering a URL.
  * - `codeRequired`: the flow needs a pasted code and the host gave no `onCodeRequested`.
  * - `invalidCode`: `onCodeRequested` returned something that is not one line of printable text.
+ * - `noManualUrl`: only with `page: 'manual'`: the CLI printed no usable URL within 30 seconds, or it gave its own browser
+ *   the URL that it had printed, which then only works on the CLI's machine.
  * - `failed`: the CLI exited non-zero (a refused code, a network failure). Its text is not passed on.
  * - `refusedDirectory`: `configDir` was null or the CLI's default directory; these calls are for ADDED accounts.
  * - `missingDirectory`: sign-out of a directory that does not exist.
  */
 export type ClaudeLoginFailure =
   | 'aborted' | 'timeout' | 'refusedUrl' | 'noUrl' | 'codeRequired' | 'invalidCode' | 'failed'
-  | 'refusedDirectory' | 'missingDirectory';
+  | 'refusedDirectory' | 'missingDirectory' | 'noManualUrl';
 
 export class ClaudeLoginError extends ClaudeAccountError {
   override readonly name: string = 'ClaudeLoginError';
@@ -87,6 +95,13 @@ interface ClaudeAuthRunOptions {
 export interface ClaudeSignInOptions extends ClaudeAuthRunOptions {
   /** `subscription` (claude.ai, the default) or `console` (API usage billing). */
   readonly method?: ClaudeLoginMethod;
+  /**
+   * Which of the CLI's two sign-in pages to hand out. `automatic` (the default): the one that returns the sign-in to the
+   * CLI by itself; the browser has to run on the CLI's machine. `manual`: the one the CLI prints in
+   * case that browser cannot be used, for a person at another computer. {@link onCodeRequested} is then required, and is
+   * called right after {@link onUrl}. A complete sign-in with `manual` has not been tested yet.
+   */
+  readonly page?: 'automatic' | 'manual';
   /** Pre-fills the email on Anthropic's sign-in page (`--email`). */
   readonly email?: string;
   /** Receives the sign-in URL, once. Open it in the person's browser. Only a checked `https://` URL arrives here. */
@@ -107,6 +122,13 @@ const MAX_CODE_CHARS = 4096;
 const MAX_OUTPUT_CHARS = 64 * 1024;
 /** How long the printed URL waits for the opener's URL before the manual fallback is used. */
 const OPENER_GRACE_MS = 3_000;
+/** `page: 'manual'`: how long the CLI may take to print a usable URL. Measured with 2.1.358: about 0.7 s. */
+const MANUAL_URL_TIMEOUT_MS = 30_000;
+/**
+ * `page: 'manual'`: how long a printed URL has to stand unchanged, as its next line may show that it was wrapped. While the
+ * opener has not been called, it may be the opener's: it then waits as long as the automatic page does, OPENER_GRACE_MS.
+ */
+const PRINTED_SETTLE_MS = 500;
 const MANUAL_FALLBACK_TEXT = "can't return the sign-in to Claude Code automatically";
 
 /**
@@ -209,10 +231,12 @@ interface OpenerHelper {
   readonly browser: string;
   /** The URL the opener received, once; null until then. The file is deleted when read. */
   take(): string | null;
+  /** With `every`: the URLs of all calls since the last time, each in its own file, so that none replaces another. */
+  takeAll(): string[];
   remove(): void;
 }
 
-function createOpenerHelper(): OpenerHelper {
+function createOpenerHelper(every: boolean): OpenerHelper {
   const dir = mkdtempSync(join(tmpdir(), 'prism-acp-login-'));
   try {
     restrictToCurrentUser(dir);
@@ -223,8 +247,13 @@ function createOpenerHelper(): OpenerHelper {
         "import { fileURLToPath } from 'node:url';",
         "const here = (name) => fileURLToPath(new URL(name, import.meta.url));",
         `const url = String(process.argv[2] ?? '').slice(0, ${MAX_URL_CHARS + 1});`,
-        "writeFileSync(here('url.tmp'), url, { mode: 0o600 });",
-        "renameSync(here('url.tmp'), here('url'));",
+        ...(every ? [
+          "writeFileSync(here('tmp-' + process.pid), url, { mode: 0o600 });",
+          "renameSync(here('tmp-' + process.pid), here('url-' + process.pid));",
+        ] : [
+          "writeFileSync(here('url.tmp'), url, { mode: 0o600 });",
+          "renameSync(here('url.tmp'), here('url'));",
+        ]),
         '',
       ].join('\n'));
       browser = join(dir, 'opener.cmd');
@@ -234,21 +263,28 @@ function createOpenerHelper(): OpenerHelper {
     } else {
       browser = join(dir, 'opener.sh');
       const quoted = `'${dir.replace(/'/g, `'\\''`)}'`;
-      writeFileSync(browser, `#!/bin/sh\numask 077\nprintf '%s' "$1" > ${quoted}/url.tmp && mv -f ${quoted}/url.tmp ${quoted}/url\n`, { mode: 0o700 });
+      const [part, whole] = every ? ['tmp-$$', 'url-$$'] : ['url.tmp', 'url'];
+      writeFileSync(browser, `#!/bin/sh\numask 077\nprintf '%s' "$1" > ${quoted}/${part} && mv -f ${quoted}/${part} ${quoted}/${whole}\n`, { mode: 0o700 });
       chmodSync(browser, 0o700);
     }
+    const takeFile = (name: string): string | null => {
+      const file = join(dir, name);
+      if (!existsSync(file)) return null;
+      try {
+        if (statSync(file).size > MAX_URL_CHARS + 1) { rmSync(file, { force: true }); return ''; }
+        const url = readFileSync(file, 'utf8');
+        rmSync(file, { force: true });
+        return url;
+      } catch { return null; }
+    };
     return {
       dir,
       browser,
-      take() {
-        const file = join(dir, 'url');
-        if (!existsSync(file)) return null;
-        try {
-          if (statSync(file).size > MAX_URL_CHARS + 1) { rmSync(file, { force: true }); return ''; }
-          const url = readFileSync(file, 'utf8');
-          rmSync(file, { force: true });
-          return url;
-        } catch { return null; }
+      take: () => takeFile('url'),
+      takeAll() {
+        let names: string[];
+        try { names = readdirSync(dir); } catch { return []; }
+        return names.filter((name) => name.startsWith('url-')).map(takeFile).filter((url) => url !== null);
       },
       remove() { rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); },
     };
@@ -263,6 +299,8 @@ class AuthRun {
   readonly child: ProviderProcess;
   readonly done: Promise<number | null>;
   #output = '';
+  /** stdout and stderr apart, as they came: text of one can arrive in the middle of a URL in the other. */
+  readonly printed: [stdout: string, stderr: string] = ['', ''];
   #onOutput: (() => void) | null = null;
   #exitCode: number | null = null;
   #exited = false;
@@ -270,15 +308,16 @@ class AuthRun {
   constructor(binary: string, args: readonly string[], cwd: string, env: Record<string, string>, processTree: ProcessTreeOptions | undefined) {
     this.child = launchProvider(binary, args, { ...processTree, cwd, env });
     const io = this.child.io ?? this.child.child;
-    const take = (chunk: string) => {
+    const take = (stream: 0 | 1) => (chunk: string) => {
+      this.printed[stream] += chunk.slice(0, MAX_OUTPUT_CHARS - this.printed[stream].length);
       if (this.#output.length < MAX_OUTPUT_CHARS) this.#output += chunk.slice(0, MAX_OUTPUT_CHARS - this.#output.length);
       this.#onOutput?.();
     };
     io.stdout?.setEncoding('utf8');
-    io.stdout?.on('data', take);
+    io.stdout?.on('data', take(0));
     // stderr is read for the CLI's prompts only (some builds print them there); it is never passed on or kept past this call.
     io.stderr?.setEncoding('utf8');
-    io.stderr?.on('data', take);
+    io.stderr?.on('data', take(1));
     this.child.child.once('exit', (code) => { this.#exitCode = code; });
     const closed = this.child.closed ?? new Promise<void>((done) => { this.child.child.once('close', () => done()); });
     this.done = this.child.started.then(() => closed).then(() => { this.#exited = true; this.#onOutput?.(); return this.#exitCode; });
@@ -321,6 +360,52 @@ function guard(signal: AbortSignal | undefined, deadline: number, what: string):
 }
 
 const URL_PATTERN = /https?:\/\/[^\s"'<>]+/;
+/** Colours, erasing and modes, and whole control strings (titles, the targets of links): they move no text. */
+// eslint-disable-next-line no-control-regex
+const LAYOUT_FREE = /\u001b\[[0-9;:?]*[mKhl]|\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)/g;
+// eslint-disable-next-line no-control-regex
+const CONTROL = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/g;
+/** Blanks other than space, tab and line ends. They would end a URL unseen, in its middle. */
+const ODD_BLANK = /[^\S \t\r\n]/g;
+const URL_CHARS = /^[A-Za-z0-9._~:/?#[\]@!$&()*+,;=%-]+$/;
+/** The host written out, right after the slashes: spellings that another reader could take for another host are not used. */
+const PLAIN_HOST = /^https:\/\/[a-z.]+(?:[/?#]|$)/;
+/** What makes a printed URL the sign-in URL, on whatever host: the path ends in `/oauth/authorize`, and there is a query. */
+const SIGN_IN_FORM = /^https?:\/\/[^?#]*\/oauth\/authorize\?[\w%-]/;
+
+/** Whether a printed URL is one that the opener got, also when only its beginning was read, or a full stop came with it. */
+function isOpeners(printed: string, openers: readonly string[]): boolean {
+  const plain = /^[\x21-\x7e]*/.exec(printed)![0];
+  return openers.some((opener) => opener.startsWith(plain) || plain.startsWith(opener));
+}
+
+/**
+ * The first sign-in URL that one output stream of the CLI holds so far, apart from the `openers`, which are for this
+ * machine; null while there is none that can be used. Other URLs are passed over. The caller checks its host.
+ *
+ * Only a whole URL counts. One at the end of the text may go on in the next chunk. One whose next line is a single run of
+ * URL characters was wrapped, and a control character in it means that this is not what a person would see: neither is
+ * guessed at.
+ *
+ * @internal
+ */
+export function printedSignInUrl(output: string, openers: readonly string[]): string | null {
+  const text = output.replace(LAYOUT_FREE, '').replace(CONTROL, '\ufffd').replace(ODD_BLANK, '\ufffd');
+  for (const match of text.matchAll(new RegExp(URL_PATTERN, 'g'))) {
+    const url = match[0], rest = text.slice(match.index + url.length);
+    if (rest === '') return null;
+    if (!SIGN_IN_FORM.test(url)) continue;
+    if (claudeSignInUrl(url) === null) return url;
+    if (isOpeners(url, openers)) continue;
+    if (!URL_CHARS.test(url) || !PLAIN_HOST.test(url)) return null;
+    // A quote or a bracket inside a word: the URL went on.
+    if (/^["'<>][A-Za-z0-9]/.test(rest)) return null;
+    const next = /^[^\S\r\n]*(?:\r\n|\r|\n)([^\r\n]*)/.exec(rest)?.[1] ?? '';
+    // One run of URL characters: the rest of a wrapped URL, or a sentence that is still coming.
+    return URL_CHARS.test(next.replace(/[\ufffd\p{Cf}]/gu, '').trim()) ? null : url;
+  }
+  return null;
+}
 
 /**
  * Sign an added account in, through the CLI's own flow, with no terminal. Resolves with `describe()`'s answer once the
@@ -332,6 +417,11 @@ export async function signInClaudeAccount(configDir: string, options: ClaudeSign
   if (typeof options?.onUrl !== 'function') throw new ClaudeAccountError('onUrl is required');
   const method = options.method ?? 'subscription';
   if (method !== 'subscription' && method !== 'console') throw new ClaudeAccountError('method must be "subscription" or "console"');
+  const page = options.page === undefined ? 'automatic' : options.page;
+  if (page !== 'automatic' && page !== 'manual') throw new ClaudeAccountError('page must be "automatic" or "manual"');
+  if (page === 'manual' && typeof options.onCodeRequested !== 'function') {
+    throw new ClaudeLoginError('codeRequired', 'page "manual" needs a code from the person, and no onCodeRequested was given');
+  }
   const email = options.email;
   if (email !== undefined && (typeof email !== 'string' || !/^[^\s@'"`$;&|<>()\\%!^]+@[^\s@'"`$;&|<>()\\%!^]+$/.test(email) || email.length > 254)) {
     throw new ClaudeAccountError('email must be a plain email address');
@@ -349,12 +439,12 @@ export async function signInClaudeAccount(configDir: string, options: ClaudeSign
   const stop = guard(options.signal, deadline, 'sign-in');
   let succeeded = false;
   try {
-    helper = createOpenerHelper();
+    helper = createOpenerHelper(page === 'manual');
     const { env } = claudeAccountEnv(dir, options.parentEnv ?? process.env, options.allowEnv);
     env.BROWSER = helper.browser;
     const args = [...(options.binaryArgs ?? []), 'auth', 'login', method === 'subscription' ? '--claudeai' : '--console', ...(email === undefined ? [] : ['--email', email])];
     run = new AuthRun(binary, args, helper.dir, env, options.processTree);
-    const flow = drive(run, helper, options, ended.signal);
+    const flow = drive(run, helper, options, page, ended.signal);
     const code = await Promise.race([flow, stop.promise]);
     if (code !== 0) throw new ClaudeLoginError('failed', 'the CLI did not complete the sign-in');
     const status = await describeClaudeAccount(dir, {
@@ -375,10 +465,15 @@ export async function signInClaudeAccount(configDir: string, options: ClaudeSign
 }
 
 /** Hand out the URL, answer a code request, and resolve with the CLI's exit code. */
-async function drive(run: AuthRun, helper: OpenerHelper, options: ClaudeSignInOptions, ended: AbortSignal): Promise<number | null> {
+async function drive(run: AuthRun, helper: OpenerHelper, options: ClaudeSignInOptions, page: 'automatic' | 'manual', ended: AbortSignal): Promise<number | null> {
+  const began = performance.now();
   let urlSent = false;
-  let manual = false;
+  let manual = page === 'manual';
+  const openers: string[] = [];
+  let handedOut: string | null = null;
+  let codePassed = false;
   let printedAt = 0;
+  let standing: string | null = null;
   let codeAsked = false;
   return await new Promise<number | null>((resolveExit, reject) => {
     let settled = false;
@@ -397,6 +492,8 @@ async function drive(run: AuthRun, helper: OpenerHelper, options: ClaudeSignInOp
           fail(new ClaudeLoginError('invalidCode', 'the code must be one line of printable text'));
           return;
         }
+        if (page === 'manual') { readOpener(); if (settled) return; }
+        codePassed = true;
         run.write(`${code.trim()}\n`);
       }, () => { if (!settled && !ended.aborted) fail(new ClaudeLoginError('aborted', 'the code request was cancelled')); });
     };
@@ -407,14 +504,48 @@ async function drive(run: AuthRun, helper: OpenerHelper, options: ClaudeSignInOp
       Promise.resolve().then(() => options.onUrl(checked)).catch(() => fail(new ClaudeLoginError('failed', 'onUrl threw; the sign-in was stopped')));
       if (manual) askCode();
     };
+    /**
+     * `page: 'manual'`: the opener's URLs. None is handed out. Before the printed one is out, a foreign one stops the
+     * sign-in: a CLI that offers it is not to be trusted with the rest. When the one that is out turns out to be the
+     * opener's, the person has a page that cannot finish, so the sign-in ends. Once a code was passed on, that page did
+     * finish, and the CLI's own answer to the code is the outcome.
+     */
+    const readOpener = () => {
+      for (const opened of helper.takeAll()) {
+        if (claudeSignInUrl(opened) !== null) openers.push(opened);
+        else if (!urlSent) { send(opened); return; }
+      }
+      if (handedOut !== null && !codePassed && isOpeners(handedOut, openers)) {
+        fail(new ClaudeLoginError('noManualUrl', 'the sign-in URL that the CLI printed only works on the CLI\'s own machine'));
+      }
+    };
+    /** `page: 'manual'`: the printed URL, as soon as it is whole and known not to be the opener's. */
+    const sendPrinted = () => {
+      const printed = printedSignInUrl(run.printed[0], openers) ?? printedSignInUrl(run.printed[1], openers);
+      if (printed === null) { standing = null; return; }
+      if (claudeSignInUrl(printed) === null) { send(printed); return; }
+      if (printed !== standing) { standing = printed; printedAt = performance.now(); }
+      if (performance.now() - printedAt < (openers.length > 0 ? PRINTED_SETTLE_MS : OPENER_GRACE_MS)) return;
+      handedOut = printed;
+      send(printed);
+    };
     const step = () => {
       if (settled) return;
-      if (!urlSent) {
+      if (page === 'manual') { readOpener(); if (settled) return; }
+      if (!urlSent && page === 'manual') {
+        sendPrinted();
+        if (settled) return;
+        if (!urlSent && performance.now() - began >= MANUAL_URL_TIMEOUT_MS) {
+          fail(new ClaudeLoginError('noManualUrl', 'the CLI printed no sign-in URL that can be used on another computer'));
+          return;
+        }
+      }
+      if (!urlSent && page === 'automatic') {
         const opened = helper.take();
         if (opened !== null) { send(opened); if (settled) return; }
       }
       const text = run.output;
-      if (!urlSent) {
+      if (!urlSent && page === 'automatic') {
         const printed = text.match(URL_PATTERN)?.[0];
         if (printed !== undefined) {
           // A non-Anthropic URL is refused on sight, whichever channel it came through.
