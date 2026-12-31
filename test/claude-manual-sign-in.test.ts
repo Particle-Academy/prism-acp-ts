@@ -17,7 +17,7 @@ const LATE = 'https://claude.ai/oauth/authorize?KEYOTHERdddddddddddddddddddddddd
 const CODE = 'CODEcode123#STATEstate456';
 const BEFORE = 'Opening browser to sign in\u2026\nIf the browser didn\'t open, visit:\n', ASK = '\nPaste code here if prompted > ';
 
-type Step = { open: string } | { opens: readonly string[] } | { out: string } | { err: string } | { wait: number } | { mark: string } | { code: 'finish' | 'refuse' | 'ignore' } | { exit: number } | { stay: true };
+type Step = { open: string } | { opens: readonly string[] } | { out: string } | { err: string } | { wait: number } | { mark: string } | { gone: true } | { code: 'finish' | 'refuse' | 'ignore' } | { exit: number } | { stay: true };
 const dirs: string[] = [];
 const tmp = () => { const dir = mkdtempSync(join(tmpdir(), 'prism-manual-')); dirs.push(dir); return dir; };
 afterAll(() => { for (const dir of dirs) rmSync(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 }); });
@@ -26,9 +26,9 @@ function standIn(steps: readonly Step[]) {
   const state = tmp(), script = join(state, 'claude.mjs'), log = join(state, 'log.jsonl');
   writeFileSync(join(state, 'steps.json'), JSON.stringify(steps));
   writeFileSync(script, `
-import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { spawn } from 'node:child_process';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
 const [state, ...args] = process.argv.slice(2), dir = process.env.CLAUDE_CONFIG_DIR, marker = join(dir, 'signed-in');
 const note = (entry) => appendFileSync(join(state, 'log.jsonl'), JSON.stringify(entry) + '\\n');
@@ -48,6 +48,7 @@ for (const step of JSON.parse(readFileSync(join(state, 'steps.json'), 'utf8'))) 
   } else if (step.out !== undefined) await new Promise((done) => process.stdout.write(step.out, done));
   else if (step.err !== undefined) await new Promise((done) => process.stderr.write(step.err, done));
   else if (step.wait !== undefined) await sleep(step.wait);
+  else if (step.gone !== undefined) { process.chdir(state); rmSync(dirname(process.env.BROWSER), { recursive: true, force: true, maxRetries: 20, retryDelay: 50 }); }
   else if (step.mark !== undefined) writeFileSync(join(state, step.mark), '');
   else if (step.code !== undefined) {
     const line = await new Promise((done) => createInterface({ input: process.stdin }).once('line', done)); note({ code: line });
@@ -274,6 +275,17 @@ describe('page: manual', { timeout: 60_000 }, () => {
     }
     expect(fake.entries()).toEqual([]);
     expect(existsSync(missing.account)).toBe(false);
+  });
+
+  // On Windows the folder is in use as the CLI's working directory, and cannot be removed.
+  it.skipIf(process.platform === 'win32')('a temporary folder that disappears while the CLI runs does not throw into the host', async () => {
+    const fake = standIn([{ open: OPENER }, { wait: 300 }, { gone: true }, { out: BEFORE + PRINTED + ASK }, { stay: true }]), controller = new AbortController();
+    const run: ReturnType<typeof signIn> = signIn(fake, { signal: controller.signal, onCodeRequested: () => { run.events.push('code'); return new Promise<string>(() => {}); } });
+    await until('the link', () => run.events.length === 2);
+    expect(existsSync(dirname(fake.entries()[0]!.browser as string))).toBe(false);
+    controller.abort();
+    await failed(fake, run, 'aborted');
+    expect(run.events).toEqual([PRINTED, 'code']);
   });
 
   it('a refused code fails without naming it', async () => {
