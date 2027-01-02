@@ -880,11 +880,11 @@ was still called and the person was asked. Measured on 2.1.310 and 2.1.358, with
 
 | setting | where | measured on | callback | other hooks |
 |---|---|---|---|---|
-| `disableAllHooks: true` | the project's `.claude/settings.json` or `settings.local.json` | @PROJECT@ | called | off |
-| `disableAllHooks: true` | `.claude/settings.json` at the git root, session in a subfolder | @ROOT@ | called | on: the CLI does not read that file |
-| `disableAllHooks: true` | `.claude/settings.local.json` at the git root, or both files, session in a subfolder | @ROOT@ | called | @LOCAL@ |
-| `disableAllHooks: true` | the person's `settings.json` | @PROJECT@ | called | off |
-| `disableAllHooks: true`, `allowManagedHooksOnly: true`, or both | the managed settings file of the machine | @MANAGED@ | called | off |
+| `disableAllHooks: true` | the project's `.claude/settings.json` or `settings.local.json` | Windows, Linux, macOS | called | off |
+| `disableAllHooks: true` | `.claude/settings.json` at the git root, session in a subfolder | Windows, Linux, macOS | called | on: the CLI does not read that file |
+| `disableAllHooks: true` | `.claude/settings.local.json` at the git root, or both files, session in a subfolder | Windows, Linux, macOS | called | Linux, macOS: off. Windows: on, the CLI did not read the file (measured, cause unknown) |
+| `disableAllHooks: true` | the person's `settings.json` | Windows, Linux, macOS | called | off |
+| `disableAllHooks: true`, `allowManagedHooksOnly: true`, or both | the managed settings file of the machine | Windows, Linux, macOS | called | off |
 
 With a managed settings file the CLI ignores the driver's launch policy, so the session ends before the first prompt unless the
 host chose [`continueWithoutPolicy`](#plugins); the last row was measured with it.

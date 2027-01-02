@@ -1,5 +1,5 @@
 import { createServer } from 'node:http';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -78,7 +78,8 @@ describe.runIf(process.env.PRISM_ACP_CLAUDE_APPROVAL === '1')('native Claude per
   beforeAll(async () => {
     if (!binary) throw new Error('Set PRISM_ACP_CLAUDE_BINARY to a native Claude executable');
     await prepareProcessTree();
-    base = mkdtempSync(join(tmpdir(), 'prism-approval-native-'));
+    // The full path: Claude Code asks about files under a shortened Windows name (RUNNER~1), whatever the rules say.
+    base = realpathSync.native(mkdtempSync(join(tmpdir(), 'prism-approval-native-')));
   }, 60_000);
   afterAll(() => { if (base) rmSync(base, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 }); });
 
@@ -413,7 +414,11 @@ else if(m.id!==undefined)say(m.id,{});});`);
       ws.settings(allow); ws.write('settings.json', allow, ws.home);
       const r = await run(ws, { ...connected, permissions: except({ tools: ['Read'] }, { shellLines }), options: { permissionMode, ...fromHost(ws) }, ask: input => (/^yes/.test(input.description ?? input.note ?? '') ? YES : NO),
         steps: [ws.bash('no'), put(ws, 'write'), mark('no'), { tool: 'Glob', input: { pattern: '*' } }, { tool: 'Read', input: { file_path: join(ws.cwd, 'run-no.cjs') } }, { tool: 'Bash', input: { ...ws.bash('yes').input } }, mark('yes'), 'end'] });
-      expect(titles(r)).toEqual(['Bash', 'Write', 'mcp__docs__mark', 'Glob', 'Bash', 'mcp__docs__mark']);
+      // The CLI has this search tool on Windows only; elsewhere the call fails as one of an unknown tool.
+      const search = process.platform === 'win32';
+      expect(ws.seen().find(f => f.kind === 'init')!.tools.includes('Glob')).toBe(search);
+      expect(titles(r)).toEqual(['Bash', 'Write', 'mcp__docs__mark', ...(search ? ['Glob'] : []), 'Bash', 'mcp__docs__mark']);
+      expect(r.results.some(text => text.includes('No such tool available: Glob'))).toBe(!search);
       expect([ws.ran('no'), ws.ran('write'), ws.ran('yes'), ws.ran('host'), JSON.parse(readFileSync(join(ws.cwd, 'input-host'), 'utf8'))]).toEqual([0, 0, 1, 1, { note: 'yes' }]);
       expect([r.errors, r.results.some(text => text.includes('appendFileSync'))]).toEqual([[], true]);
     }, 90_000);
@@ -518,9 +523,10 @@ else if(m.id!==undefined)say(m.id,{});});`);
 
     describe('settings that switch hooks off', () => {
       const off = { disableAllHooks: true };
-      const ownHook = (ws: Workspace) => ws.write('settings.json', { hooks: { PreToolUse: [{ matcher: '*', hooks: [{ type: 'command', command: `node "${slash(ws.cwd)}/run-hook.cjs"` }] }] } }, ws.home);
+      const ownHook = (ws: Workspace, more: Row = {}) => ws.write('settings.json', { ...more, hooks: { PreToolUse: [{ matcher: '*', hooks: [{ type: 'command', command: `node "${slash(ws.cwd)}/run-hook.cjs"` }] }] } }, ws.home);
       const place: Array<[string, (ws: Workspace) => Partial<ClaudeDriverOptions> | void]> = [
         ["the project's settings.json", ws => ws.settings(off)], ["the project's settings.local.json", ws => ws.write('.claude/settings.local.json', off)],
+        ["the person's settings.json", ws => ownHook(ws, off)],
         ...[['settings.json'], ['settings.local.json'], ['settings.json', 'settings.local.json']].map(files => [`${files.join(' and ')} at the git root, session in a subfolder`, (ws: Workspace) => {
           ws.write('.git/HEAD', 'ref: refs/heads/main\n'); ws.write('.git/config', '[core]\n\trepositoryformatversion = 0\n'); mkdirSync(join(ws.cwd, '.git/objects')); mkdirSync(join(ws.cwd, '.git/refs')); mkdirSync(join(ws.cwd, 'deep/er'), { recursive: true });
           for (const file of files) ws.write(`.claude/${file}`, { ...off, permissions: { deny: ['OwnedSeen'] } });

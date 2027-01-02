@@ -60,7 +60,9 @@ describe('the rules for every name except the given ones', () => {
     for (let seed = 1; seed <= 300; seed++) {
       const r = random(seed), c = makeCase(r), { rules, verdict } = everyToolExcept(c.except, undefined, c.host), prefixes = [...new Set([...c.servers, ...c.users])].map(name => `mcp__${name}__`);
       const names = [...c.own, ...KNOWN, ...c.full, ...prefixes.flatMap(p => [`${p}get`, `${p}a__b`, `${p}_get`, `${p}get_`, `${p}get__`, `${p.slice(0, -2)}x__get`, `${p.slice(0, -2)}_x__get`, `${p.slice(0, -3)}__get`]), 'mcp__new__tool', 'mcp__b__mark'];
-      for (const name of [...names, ...names.map(n => near(r, n)), ...r.some(() => r.word('ABCabc019_-.', 6), 30)]) {
+      // Every letter, as the first one and after a beginning of an excepted name: one rule stands for each.
+      const begun = r.pick([...c.own, 'Bash']), cut = begun.slice(0, 1 + r.below(begun.length)), each = [...'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-'].flatMap(letter => [letter, `${letter}x`, cut + letter, `mcp__${letter}__x`]);
+      for (const name of [...names, ...each, ...names.map(n => near(r, n)), ...r.some(() => r.word('ABCabc019_-.', 6), 30)]) {
         if (c.own.some(own => same(own, name))) { excepted++; expect([seed, name, asks(rules, name)]).toEqual([seed, name, false]); continue; }
         const rest = prefixes.map(p => (name.startsWith(p) ? name.slice(p.length) : '')).find(Boolean);
         const named = name.startsWith('mcp__') && (c.all || c.full.includes(name) || (rest !== undefined && /^[A-Za-z0-9-]+(_[A-Za-z0-9-]+)*_?$/.test(rest)));

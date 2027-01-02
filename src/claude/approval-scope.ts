@@ -69,8 +69,6 @@ export interface ApprovalScope {
   readonly matcher: string | undefined;
   /** The ask rules of the second check. */
   readonly rules: readonly string[];
-  /** Tools the model is not offered. */
-  readonly withheld: readonly string[];
   /** Whether a call of this tool can reach the callback. */
   includes(tool: string): boolean;
   /** What becomes of a call. `server` is what the CLI says about the MCP server behind it. */
@@ -127,7 +125,7 @@ function fields(value: unknown, known: readonly string[], where: string): Record
 export function namedTools(tools: readonly string[]): ApprovalScope {
   const all = approvalTools(tools), set = new Set(all);
   return {
-    matcher: all.join('|'), rules: all, withheld: approvalWithheldTools(tools),
+    matcher: all.join('|'), rules: all,
     includes: tool => set.has(tool), verdict: tool => (set.has(tool) ? 'ask' : 'uncovered'),
   };
 }
@@ -194,7 +192,6 @@ export function everyToolExcept(except: ToolsExcept, offer: readonly OfferedTool
   };
   return {
     matcher: undefined, rules,
-    withheld: approvalWithheldTools(offered as readonly string[]),
     includes: tool => tool !== '',
     verdict: (tool, server) => {
       if (tool.startsWith('mcp__')) {
