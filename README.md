@@ -772,6 +772,11 @@ new ClaudeDriver({ cwd, permissionPrompts: { tools: ['Bash', 'WebFetch'] } }, {
 `tools` takes earlier names of the CLI's tools too, such as `Task` for `Agent` or `RunWorkflow` for `Workflow`: the tool is
 then asked about under its present name, which is the one the request shows.
 
+Calls of a listed tool are denied without a question, with either value of `shellLines`, when no ask rule stands behind its
+name: a name that begins with a small letter and has no `_`, such as `code`; one that begins with `mcp_` and is not a full
+`mcp__server__tool` name; and one over 200 characters. We know of no tool of Claude Code with such a name. Names such as
+`memory_write` are asked about.
+
 Each matching call waits for the answer: **Allow once** runs it, anything else (Deny, a cancel, an unknown option, no
 handler) denies it, and the denial reason reaches the model. The driver waits until the other PreToolUse hooks
 announced for a call have ended, shows the input they leave behind, and answers with that input. A yes counts for one
