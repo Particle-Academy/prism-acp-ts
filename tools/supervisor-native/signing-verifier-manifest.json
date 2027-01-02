@@ -14,7 +14,7 @@
     {
       "file": "package.json",
       "mode": "lf",
-      "sha256": "ade7cf8b10a6310505976d3e309af712939306cb500c29850cdf4ee93209f94f"
+      "sha256": "aac4c88ad97da79aa0e5062ccaf526336a5994f440609db9c0bf916a2c3cbea6"
     },
     {
       "file": "tools/supervisor-native/publisher-signature.ps1",
