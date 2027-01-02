@@ -13,7 +13,7 @@ const RENAMED: Record<string, string> = { Task: 'Agent', KillShell: 'TaskStop', 
 /** Whether the CLI asks about `tool` because of `rule`. */
 function cliMatches(rule: string, tool: string): boolean {
   const mcp = tool.startsWith('mcp__');
-  if (!rule.startsWith('mcp_') && /^[a-z]/.test(rule)) return false; // dropped
+  if (/^[a-z][^_]*$/.test(rule)) return false; // dropped
   if (rule.startsWith('mcp_') !== mcp && rule !== '*') return false;
   if (!rule.includes('*')) return rule === tool || RENAMED[rule] === tool || (mcp && rule.split('__').length === 2 && tool.startsWith(`${rule}__`));
   const pieces = rule.split('*');
@@ -29,6 +29,7 @@ it('the matcher agrees with every rule measured on the CLI', () => {
   for (const [rule, expected] of Object.entries({ mcp__: '', 'mcp__o*': '3', 'mcp__O*': '', 'mcp__s*': '012', 'mcp__srv*': '012', 'mcp__srv_*': '01', 'mcp__srv__*': '01', mcp__srv: '01', 'mcp__srv__m*': '01', 'mcp__srv__mark*': '01', mcp__srv__mark: '0', 'mcp__srv__markX*': '', 'mcp__srvX*': '',
     'mcp_*': '0123', 'mcp_A*': '', 'mcp*': '', 'm*': '', 'mcp__a*__*': '', 'mcp__*__mark': '023', 'mcp__o*__*': '3', 'mcp__s*__m*': '012', 'mcp__*__*2': '1' })) expect([rule, hits(rule, four)]).toEqual([rule, expected]);
   for (const [rule, expected] of Object.entries({ 'T*': '', 'Ta*': '', 'A*': '0', Task: '0', 'Task*': '', 'a*': '', 'b*': '', 'Bash*': '1', 'Bas*': '1', 'Ba*': '1', 'Basha*': '', 'B*': '1', '*ash': '1' })) expect([rule, hits(rule, ['Agent', 'Bash'])]).toEqual([rule, expected]);
+  for (const [rule, expected] of Object.entries({ propose_skills: '0', 'p*': '', 'pro*': '', Propose_skills: '', code: '' })) expect([rule, hits(rule, ['propose_skills', 'code'])]).toEqual([rule, expected]);
 });
 
 /** Random values that can be repeated: a failure names its seed. */
@@ -39,6 +40,8 @@ function random(seed: number) {
   return { below, pick, some: <T>(make: () => T, most: number) => Array.from({ length: below(most + 1) }, make), word: (letters: string, most: number) => Array.from({ length: 1 + below(most) }, () => letters[below(letters.length)]).join('') };
 }
 const KNOWN = ['Bash', 'BashOutput', 'Read', 'Write', 'Edit', 'Agent', 'Task', 'TaskList', 'TaskStop', 'KillShell', 'KillBash', 'Brief', 'Workflow', 'RunWorkflow', 'SetGoal', 'ProposeGoal', 'ListMcpResources', 'ListMcpResourcesTool', 'ReadMcpResourceDirTool', 'B', 'Ba', 'R', 'WebFetch', 'WebSearch', 'X9_', 'X9'];
+/** Tools of Claude Code that begin with a small letter. */
+const SMALL = ['memory_write', 'memory_read', 'memory_list', 'propose_skills', 'self_hosted_runner_get_pool'];
 /** Names near an excepted one: shorter, longer, other case, one letter changed. */
 function near(r: ReturnType<typeof random>, name: string): string {
   const cut = 1 + r.below(name.length);
@@ -59,7 +62,7 @@ describe('the rules for every name except the given ones', () => {
     let covered = 0, excepted = 0;
     for (let seed = 1; seed <= 300; seed++) {
       const r = random(seed), c = makeCase(r), { rules, verdict } = everyToolExcept(c.except, undefined, c.host), prefixes = [...new Set([...c.servers, ...c.users])].map(name => `mcp__${name}__`);
-      const names = [...c.own, ...KNOWN, ...c.full, ...prefixes.flatMap(p => [`${p}get`, `${p}a__b`, `${p}_get`, `${p}get_`, `${p}get__`, `${p.slice(0, -2)}x__get`, `${p.slice(0, -2)}_x__get`, `${p.slice(0, -3)}__get`]), 'mcp__new__tool', 'mcp__b__mark'];
+      const names = [...c.own, ...KNOWN, ...SMALL, ...c.full, ...prefixes.flatMap(p => [`${p}get`, `${p}a__b`, `${p}_get`, `${p}get_`, `${p}get__`, `${p.slice(0, -2)}x__get`, `${p.slice(0, -2)}_x__get`, `${p.slice(0, -3)}__get`]), 'mcp__new__tool', 'mcp__b__mark'];
       // Every letter, as the first one and after a beginning of an excepted name: one rule stands for each.
       const begun = r.pick([...c.own, 'Bash']), cut = begun.slice(0, 1 + r.below(begun.length)), each = [...'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-'].flatMap(letter => [letter, `${letter}x`, cut + letter, `mcp__${letter}__x`]);
       for (const name of [...names, ...each, ...names.map(n => near(r, n)), ...r.some(() => r.word('ABCabc019_-.', 6), 30)]) {
@@ -124,12 +127,12 @@ describe('what a host may give', () => {
 });
 
 /** The approvals of a session with `except`, and a CLI that follows the measured order. What ran is all it reports. */
-function cli(except: ToolsExcept, host: string[], answer: (input: Row, tool: string) => boolean, broken = false) {
-  const scope = everyToolExcept(except, undefined, host), notices: McpServerProblem[] = [], sent = new Map<string, Row>(), asked: Array<{ tool: string; request: PermissionRequest }> = [];
+function cli(except: ToolsExcept | readonly string[], host: string[], answer: (input: Row, tool: string) => boolean, broken = false, strict = true) {
+  const scope = Array.isArray(except) ? namedTools(except) : everyToolExcept(except as ToolsExcept, undefined, host), rules = strict ? scope.rules : [], decisions: unknown[] = [], notices: McpServerProblem[] = [], sent = new Map<string, Row>(), asked: Array<{ tool: string; request: PermissionRequest }> = [];
   const approvals = new ClaudeApprovals({
     tools: scope, send: frame => { const { request_id, response } = frame.response as Row; expect(sent.has(request_id)).toBe(false); sent.set(request_id, response); },
     ask: async request => { const tool = String(request.toolCall.title).split(':')[0]!; asked.push({ tool, request }); return { outcome: 'selected', optionId: answer(request.toolCall.rawInput as Row, tool) ? 'allow_once' : 'reject_once' }; },
-    strict: () => true, ready: () => true, confirm: async () => true, fault: reason => { throw new Error(reason); },
+    strict: () => strict, ready: () => true, confirm: async () => true, fault: reason => { throw new Error(reason); },
     notice: (_message, problem) => { notices.push(problem); },
   });
   let n = 0;
@@ -140,20 +143,21 @@ function cli(except: ToolsExcept, host: string[], answer: (input: Row, tool: str
     approvals.handle({ type: 'control_request', request_id: `cb${n}`, request: { subtype: 'hook_callback', callback_id: 'prism-acp-approval', input: { tool_name: tool, tool_input: input, tool_use_id: id, permission_mode: 'bypassPermissions', ...more } } });
     await settle();
     const hook = broken ? undefined : sent.get(`cb${n}`)?.hookSpecificOutput;
+    decisions.push(hook?.permissionDecision);
     if (hook?.permissionDecision === 'deny') return null;
     if (hook?.updatedInput) now = hook.updatedInput;
     // An answer 'ask' is only sent while a rule covers the name.
-    if (hook?.permissionDecision === 'ask' && !asks(scope.rules, tool)) throw new Error(`asked about ${tool} without a rule`);
-    if (asks(scope.rules, tool)) {
+    if (hook?.permissionDecision === 'ask' && !asks(rules, tool)) throw new Error(`asked about ${tool} without a rule`);
+    if (asks(rules, tool)) {
       approvals.handle({ type: 'control_request', request_id: `can${n}`, request: { subtype: 'can_use_tool', tool_name: tool, input: now, tool_use_id: id, ...(more.mcp_server ? { mcp_server: more.mcp_server } : {}) } });
       await settle();
-      const second = sent.get(`can${n}`)!;
+      const second = sent.get(`can${n}`)!; decisions.push(second.behavior);
       if (second.behavior !== 'allow') return null;
       now = second.updatedInput;
     }
     return now;
   }
-  return { call, asked, notices, scope };
+  return { call, asked, notices, scope, decisions };
 }
 
 describe('a call the callback was never called for', () => {
@@ -223,16 +227,18 @@ describe('calls', () => {
   }, 60_000);
 
   it('no scope asks about a name that none of its rules stands for', () => {
-    let ruled = 0, without = 0;
+    let ruled = 0, without = 0, listed = 0;
     for (let seed = 1; seed <= 300; seed++) {
-      const r = random(seed * 11), c = makeCase(r), named = r.some(() => r.pick([...KNOWN, 'future', 'mcp_x', 'mcp__a', 'mcp__docs__mark', 'mcp__docs__a__b']), 4);
+      const r = random(seed * 11), c = makeCase(r), named = r.some(() => r.pick([...KNOWN, ...SMALL, 'future', 'mcp_x', 'mcp__a', 'mcp__docs__mark', 'mcp__docs__a__b']), 4);
       for (const scope of [everyToolExcept(c.except, undefined, c.host), namedTools([...named, 'Bash'])]) for (let i = 0; i < 60; i++) {
-        const name = r.pick([() => r.pick([...KNOWN, ...named, ...c.own, ...c.full, 'Bash']), () => near(r, r.pick([...KNOWN, ...c.full, 'mcp__docs__mark'])), () => `mcp__${r.pick([...c.servers, ...c.users, 'docs', 'plugin_a_docs'])}__${r.word('abA0_-', 5)}`, () => `mcp__docs__${'a'.repeat(r.pick([188, 189, 190, 300]))}`])();
+        const name = r.pick([() => r.pick([...KNOWN, ...SMALL, ...named, ...c.own, ...c.full, 'Bash']), () => near(r, r.pick([...KNOWN, ...SMALL, ...c.full, 'mcp__docs__mark'])), () => `mcp__${r.pick([...c.servers, ...c.users, 'docs', 'plugin_a_docs'])}__${r.word('abA0_-', 5)}`, () => `mcp__docs__${'a'.repeat(r.pick([188, 189, 190, 300]))}`])();
         const server = r.pick([undefined, null, 'docs', {}, { name: name.split('__')[1], source: r.pick(['dynamic', 'user', 'project', 'plugin', undefined, 7]) }]);
+        // A tool listed by its name is asked about, whatever its first letter, if the CLI keeps the rule.
+        if (scope.matcher !== undefined && named.includes(name) && /^(?!mcp_)([A-Z]|.*_)/.test(name)) { if (SMALL.includes(name)) listed++; expect([seed, name, scope.verdict(name, server)]).toEqual([seed, name, 'ask']); }
         if (asks(scope.rules, name)) ruled++; else { without++; expect([seed, name, scope.verdict(name, server)]).not.toEqual([seed, name, 'ask']); }
       }
     }
-    expect([ruled > 5_000, without > 5_000]).toEqual([true, true]);
+    expect([ruled > 5_000, without > 5_000, listed > 50]).toEqual([true, true, true]);
   }, 60_000);
 
   it('an excepted name of another server is denied without a question, and the host is told once per server', async () => {
@@ -264,7 +270,27 @@ describe('calls', () => {
     expect(await s.call('Read', { a: 1 })).toEqual({ a: 1 });
   });
 
+  it.each(SMALL)('%s, listed by its name: asked about in both settings, and with shell lines blocked checked a second time', async tool => {
+    for (const strict of [true, false]) for (const yes of [true, false]) for (const tools of [[tool], ['Bash', tool, tool]]) {
+      const s = cli(tools, [], () => yes, false, strict);
+      expect([strict, yes, await s.call(tool, { a: 1 }), s.asked.length, s.decisions]).toEqual([strict, yes, yes ? { a: 1 } : null, 1, !yes ? ['deny'] : strict ? ['ask', 'allow'] : ['allow']]);
+      expect(s.scope.rules.filter(rule => rule === tool)).toEqual([tool]);
+    }
+  });
+
+  it('a name that begins with a small letter and is not listed is denied: no rule with a star stands for it, and no other spelling', async () => {
+    for (const tool of SMALL) {
+      const s = cli({}, [], () => true);
+      expect([tool, s.scope.covers(tool), await s.call(tool, {}), s.asked.length, s.decisions]).toEqual([tool, false, null, 0, ['deny']]);
+      for (const other of [tool.toUpperCase(), tool[0]!.toUpperCase() + tool.slice(1), `${tool}_`, tool.slice(0, -1)]) for (const strict of [true, false]) {
+        const t = cli([other], [], () => true, false, strict);
+        expect([tool, other, t.scope.covers(tool), await t.call(tool, {}), t.asked.length]).toEqual([tool, other, false, null, 0]);
+      }
+    }
+  });
+
   it('a tool name no rule can stand for is denied without a question', async () => {
+    for (const strict of [true, false]) { const listed = cli(['future', 'Bash'], [], () => true, false, strict); expect([await listed.call('future', {}), listed.asked.length]).toEqual([null, 0]); }
     const s = cli({ tools: ['Read'] }, [], () => true);
     for (const tool of ['future', 'B.sh', 'Re\u0430d', 'Read ', 'mcp__a__b.c', 'mcp__a', `B${'a'.repeat(200)}`]) expect([tool, await s.call(tool, {})]).toEqual([tool, null]);
     expect(s.asked).toEqual([]);

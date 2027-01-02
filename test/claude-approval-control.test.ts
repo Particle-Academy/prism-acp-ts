@@ -1893,7 +1893,7 @@ describe('changes of shellLines and open calls', () => {
   });
 
   const numbers = (seed: number) => () => { seed = (seed + 0x6D2B79F5) | 0; let t = Math.imul(seed ^ (seed >>> 15), seed | 1); t ^= t + Math.imul(t ^ (t >>> 7), t | 61); return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
-  interface Played { id: string; second?: string; over: boolean; began: number }
+  interface Played { id: string; tool: string; second?: string; over: boolean; began: number }
   /**
    * A CLI that reads what the driver writes in order, each line `lag` ms after it was written. `host` 'any' changes the
    * setting at any time; 'app' changes to 'block' at any time and to 'run' only while no question is open. `broken` counts
@@ -1902,8 +1902,8 @@ describe('changes of shellLines and open calls', () => {
   async function play(seed: number, host: 'any' | 'app') {
     vi.useFakeTimers();
     const next = numbers(seed), pick = <T,>(...list: T[]) => list[Math.floor(next() * list.length)]!, lag = pick(0, 1, 5, 30, 60);
-    let rules = false, ids = 0, clock = 0, blockedAt = Infinity, broken = 0; const check = () => { if (!rules && calls.some(c => c.second !== undefined && !c.over)) broken++; }; const ran: string[] = [], single: string[] = [], refused: string[] = [], calls: Played[] = [];
-    const s = await session({ prompts: { shellLines: 'run' } });
+    let rules = false, names: string[] = [], ids = 0, clock = 0, blockedAt = Infinity, broken = 0; const check = () => { if (calls.some(c => c.second !== undefined && !c.over && !names.includes(c.tool))) broken++; }; const ran: string[] = [], single: string[] = [], refused: string[] = [], calls: Played[] = [];
+    const s = await session({ prompts: { shellLines: 'run', tools: ['Bash', 'propose_skills'] } });
     const write = (frame: Row) => { if (s.child.exitCode === null) s.child.stdout.write(encodeLine(frame)); };
     const answer = (id: string, response?: Row) => write({ type: 'control_response', response: { subtype: 'success', request_id: id, ...(response === undefined ? {} : { response }) } });
     const over = (call: Played, error: boolean, after = 0) => { call.over = true; setTimeout(() => write({ type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: call.id, content: 'x', ...(error ? { is_error: true } : {}) }] } }), after); };
@@ -1911,7 +1911,7 @@ describe('changes of shellLines and open calls', () => {
     const policy = { behavior: 'deny', source: 'policySettings', rule: JSON.parse(launched[launched.indexOf('--managed-settings') + 1]!).permissions.deny[0], editability: 'readonly' };
     const read = (frame: Row) => {
       const request = frame.request;
-      if (request?.subtype === 'apply_flag_settings') { rules = request.settings.permissions !== null; check(); answer(frame.request_id); }
+      if (request?.subtype === 'apply_flag_settings') { rules = request.settings.permissions !== null; names = request.settings.permissions?.ask ?? []; check(); answer(frame.request_id); }
       if (request?.subtype === 'get_settings') answer(frame.request_id, { effective: { ...(rules ? { disableSkillShellExecution: true } : {}), sandbox: { autoAllowBashIfSandboxed: false } } });
       if (request?.subtype === 'list_permission_rules') answer(frame.request_id, { state: { rules: [policy], workspaceDirectories: [], originalCwd: '/', managedOnly: false } });
       if (frame.type !== 'control_response') return;
@@ -1923,7 +1923,7 @@ describe('changes of shellLines and open calls', () => {
       if (permissionDecision === 'deny') { refused.push(call.id); over(call, true); return; }
       if (permissionDecision === 'allow' && !rules) { ran.push(`${call.id} ${updatedInput.command}`); if (call.began > blockedAt) single.push(call.id); over(call, false, pick(0, 3, 40)); return; }
       const second = call.second = `can-${call.id}`; check();
-      write({ type: 'control_request', request_id: second, request: { subtype: 'can_use_tool', tool_name: 'Bash', input: updatedInput, tool_use_id: call.id } });
+      write({ type: 'control_request', request_id: second, request: { subtype: 'can_use_tool', tool_name: call.tool, input: updatedInput, tool_use_id: call.id } });
       setTimeout(() => {
         if (call.over) return;
         // The CLI takes its question back.
@@ -1931,7 +1931,8 @@ describe('changes of shellLines and open calls', () => {
       }, pick(0, 2, lag, 2 * lag + 1));
     };
     s.child.stdin.removeAllListeners('data');
-    let rest = ''; s.child.stdin.on('data', chunk => { const lines = (rest + chunk).split('\n'); rest = lines.pop()!; for (const line of lines) if (line) setTimeout(() => read(JSON.parse(line)), lag); });
+    const queue: string[] = []; // read in order, also when the clock fires two timers the other way round
+    let rest = ''; s.child.stdin.on('data', chunk => { const lines = (rest + chunk).split('\n'); rest = lines.pop()!; for (const line of lines) if (line) { queue.push(line); setTimeout(() => read(JSON.parse(queue.shift()!)), lag); } });
     const changes: string[] = []; let last: 'run' | 'block' = 'run', answered = 0; const yes = new Set<string>();
     const reply = (good: boolean) => { const ask = s.asks[answered]; if (ask === undefined) return; answered++; if (good) yes.add(ask.request.toolCall.toolCallId); ask.answer(good ? YES : NO); };
     const change = (to: 'run' | 'block') => {
@@ -1940,7 +1941,7 @@ describe('changes of shellLines and open calls', () => {
     };
     for (let step = 0; step < 14; step++) {
       clock++;
-      pick(() => { const id = `t${++ids}`; calls.push({ id, over: false, began: clock }); write({ type: 'control_request', request_id: `cb-${id}`, request: { subtype: 'hook_callback', callback_id: 'prism-acp-approval', tool_use_id: id, input: { hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: cmd(`shown ${id}`), tool_use_id: id, permission_mode: 'bypassPermissions' } } }); },
+      pick(() => { const id = `t${++ids}`, tool = pick('Bash', 'propose_skills'); calls.push({ id, tool, over: false, began: clock }); write({ type: 'control_request', request_id: `cb-${id}`, request: { subtype: 'hook_callback', callback_id: 'prism-acp-approval', tool_use_id: id, input: { hook_event_name: 'PreToolUse', tool_name: tool, tool_input: cmd(`shown ${id}`), tool_use_id: id, permission_mode: 'bypassPermissions' } } }); },
         () => reply(next() < 0.8),
         () => { const to = pick('run' as const, 'block' as const); if (host === 'app' && to === 'run' && s.asks.length > answered) return; change(to); })();
       await settle(pick(0, 0, 1, lag, lag + 1, 3 * lag, 70));

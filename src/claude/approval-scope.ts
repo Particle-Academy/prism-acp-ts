@@ -7,7 +7,8 @@
  * An excepted tool has no rule of ours, and the person's own rules decide about it.
  *
  * Measured on claude-code 2.1.310 and 2.1.358: such a rule is case-sensitive, `*` also stands for nothing, a rule for
- * built-in tools never matches an MCP tool, and one that begins with a small letter and is not `mcp_...` is dropped.
+ * built-in tools never matches an MCP tool, and one that begins with a small letter and has no `_` is dropped (`a*`, `code`).
+ * A full name such as `memory_write` is kept and stands for that tool.
  */
 
 /** A tool name that could widen the callback's matcher (a regex) is refused. */
@@ -98,6 +99,8 @@ export const MAX_ASK_RULES = 40_000;
 const LETTERS = [...'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-'];
 const SMALL = /^[a-z]/;
 const COVERED = /^(?:[A-Z0-9_-][A-Za-z0-9_-]*|mcp__[A-Za-z0-9_-]+__[A-Za-z0-9_-]+)$/;
+/** Names with a small first letter that an ask rule can stand for when it holds the full name; without a `_` the CLI drops it. */
+const COVERED_IN_FULL = /^(?!mcp_)[a-z][A-Za-z0-9-]*_[A-Za-z0-9_-]*$/;
 const MAX_NAME = 200;
 /** A server or tool name in which `__` cannot be read in two ways. */
 const MCP_PART = '[A-Za-z0-9-]+(?:_[A-Za-z0-9-]+)*';
@@ -120,7 +123,7 @@ function everyNameExcept(root: string, names: ReadonlySet<string>, closed: Reado
     if (!names.has(beginning) && single(beginning)) out.push(beginning);
     for (const letter of LETTERS) {
       const next = beginning + letter;
-      // The CLI drops a rule that begins with a small letter; such a name is denied by the callback.
+      // The CLI drops a rule such as `a*`, which begins with a small letter; such a name is denied by the callback.
       if (!beginnings.has(next) && !(root === '' && SMALL.test(next))) out.push(`${next}*`);
     }
     if (out.length > MAX_ASK_RULES) throw tooMany();
@@ -140,8 +143,9 @@ function coveredBy(rules: readonly string[]): (tool: string) => boolean {
     else if (rest.length === 1 && rest[0] === '') inside.push([start, middle]);
   }
   return tool => {
-    if (tool.length > MAX_NAME || !COVERED.test(tool)) return false;
-    if (exact.has(tool)) return true;
+    if (tool.length > MAX_NAME) return false;
+    if (exact.has(tool)) return COVERED.test(tool) || COVERED_IN_FULL.test(tool);
+    if (!COVERED.test(tool)) return false;
     for (let length = 1; length <= tool.length; length++) if (beginnings.has(tool.slice(0, length))) return true;
     return inside.some(([start, middle]) => tool.startsWith(start) && tool.includes(middle, start.length));
   };
