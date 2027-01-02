@@ -142,8 +142,8 @@ function cli(except: ToolsExcept, host: string[], answer: (input: Row, tool: str
     const hook = broken ? undefined : sent.get(`cb${n}`)?.hookSpecificOutput;
     if (hook?.permissionDecision === 'deny') return null;
     if (hook?.updatedInput) now = hook.updatedInput;
-    // Without a rule of the host a PermissionRequest hook of the project can answer first, with an input of its own.
-    if (hook?.permissionDecision === 'ask' && !asks(scope.rules, tool)) return { changed: true };
+    // An answer 'ask' is only sent while a rule covers the name.
+    if (hook?.permissionDecision === 'ask' && !asks(scope.rules, tool)) throw new Error(`asked about ${tool} without a rule`);
     if (asks(scope.rules, tool)) {
       approvals.handle({ type: 'control_request', request_id: `can${n}`, request: { subtype: 'can_use_tool', tool_name: tool, input: now, tool_use_id: id, ...(more.mcp_server ? { mcp_server: more.mcp_server } : {}) } });
       await settle();
@@ -252,6 +252,7 @@ describe('calls', () => {
     const told = async (mcp_server: unknown) => { const s = cli({ mcp: { servers: ['do_cs'] } }, ['do_cs'], () => true); expect(await s.call('mcp__do_cs__mark', {}, { mcp_server })).toBeNull(); return s.notices.map(({ server, source }) => [server, source]); };
     const hidden = String.fromCharCode(0x202e), escape = String.fromCharCode(27);
     expect(await told({ name: `do.cs${hidden}`, source: `project${escape}[2J` })).toEqual([['do.cs<U+202E>', expect.stringMatching(/^project<U[+]001B>/)]]);
+    expect(await told({ name: 'do.cs'.concat(String.fromCharCode(10), 'x', String.fromCharCode(9)), source: `user${String.fromCharCode(13, 10)}ok` })).toEqual([['do.cs<U+000A>x<U+0009>', 'user<U+000D><U+000A>ok']]);
     for (const server of [undefined, null, 'docs', { name: 7, source: {} }, { name: '', source: '' }]) expect(await told(server)).toEqual([['do_cs', null]]);
     const [[server, source]] = await told({ name: 'x'.repeat(5_000), source: 'y'.repeat(5_000) }) as [[string, string]];
     expect([server.length < 230, source.length < 70]).toEqual([true, true]);

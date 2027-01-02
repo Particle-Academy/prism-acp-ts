@@ -1179,9 +1179,11 @@ export class ClaudeDriver {
    * others are rejected. Before {@link start} it changes the launch setting.
    *
    * To 'block': new calls are strict at once and prompts wait for the confirmation. If the CLI refuses, the session
-   * ends. To 'run': a call that was asked about under 'block' keeps that setting, so the change waits a moment for it to
-   * be decided and fails when it is not. If the CLI refuses, the session stays in 'block'. Either way, no answer in time
-   * ends the session, because it is then not known which setting holds. In a session that goes on without the launch
+   * ends. To 'run': the change waits for every open call, whatever the setting was when it came in, because its second check
+   * needs the ask rules. That can be an open question or a call approved under 'run' that still runs. After 10 seconds it
+   * fails with `shell_lines_question_open` in both cases; the session stays in 'block', and the host asks again once the
+   * call is over. If the CLI refuses, the session stays in 'block' as well. Either way, no answer of the CLI in time ends
+   * the session, because it is then not known which setting holds. In a session that goes on without the launch
    * policy (`plugins.continueWithoutPolicy`) every change is refused with `shell_lines_unavailable`, and so is a change to
    * 'run' in a session launched with 'block'.
    */
@@ -1223,6 +1225,8 @@ export class ClaudeDriver {
       const response = await this.#control({ subtype: 'list_permission_rules' }, POLICY_ANSWER_MS);
       if (response.subtype === 'success') state = policyState(response.response, this.#plugins!);
     } catch { /* no answer shows nothing */ }
+    // The answer about the settings has to fit what is expected of them: not in the middle of a change.
+    await this.#lines!.steady();
     if (this.#over) return false;
     if (this.#policy !== null) {
       if (state === 'listed' || (state === 'other' && this.#policy === 'other')) return this.shellLines !== 'block' || await this.#shellLinesHeld();

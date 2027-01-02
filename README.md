@@ -860,7 +860,7 @@ When a call is denied because its name was excepted for another server, `onProto
 | `server` | the name of the server the call was for, as the CLI reports it, or from the tool name when it reports none |
 | `source` | where the CLI says that server is from, for example `project` or `user`; `null` when it does not say |
 
-Both texts are ready to be shown: signs that are not seen are marked `<U+XXXX>`, and they are cut after 200 and 40
+Both texts are ready to be shown: signs that are not seen, line breaks and tabs included, are marked `<U+XXXX>`, and they are cut after 200 and 40
 characters. Escape them for the place where you show them, as any text. The detail comes with the first such call to each
 server name in a session; later calls are denied without another one.
 
@@ -868,8 +868,8 @@ server name in a session; later calls are denied without another one.
 The driver therefore writes rules for the beginnings of all other names (`A*`, `C*`, `Ba*` and so on without `Bash`), once per
 session, before the CLI starts. They cover names made of the letters `A-Z`, `a-z`, `0-9`, `_` and `-`, up to 200 long, that do
 not begin with a small letter, and MCP names of the same letters. A call with any other name is denied without a question.
-Nobody is asked about a name that none of the rules stands for, because there would be no second check. That is why a call
-to a server other than the meant one is denied when its name is excepted.
+Nobody is asked about a name that none of the rules stands for; such a call is denied. That is why a call to a server other
+than the meant one is denied when its name is excepted.
 
 The list grows with the number and length of the names. More than 40,000 rules are refused with an error before the CLI
 starts; except a whole server, or all MCP tools, instead of many long names. Measured on Windows, one machine, median of ten
@@ -946,7 +946,15 @@ library method for the host; there is no ACP request for it. **A session launche
 The promise resolves after the CLI has confirmed the change. For tool calls the change holds from the next call on, also
 within the running turn; for a typed `/name` from the next prompt on. It rejects within 30 seconds with a
 `ShellLinesError` whose `code` is `shell_lines_refused`, `shell_lines_no_answer`, `shell_lines_question_open` or
-`shell_lines_unavailable`. After a refused change to `'run'` the session goes on with `'block'`. A refused change to
+`shell_lines_unavailable`.
+
+**A change back to `'run'` can fail while any tool call is open, not only a question.** It takes back the ask rules, so it
+waits until the driver has no open call: none whose question waits for an answer, and none that was approved under `'run'`
+and still runs. After 10 seconds it fails with `shell_lines_question_open`; despite its name, the code stands for both. The
+session then stays with `'block'`, and the host asks again once the call is over. Ending the session ends the wait as well.
+When several changes are asked for, the earlier ones are rejected and the last one counts, if it succeeds.
+
+After a refused change to `'run'` the session goes on with `'block'`. A refused change to
 `'block'`, one that does not take effect, and any change the CLI does not answer end the session. In a session that goes on
 without the launch policy (see below) every change fails with `shell_lines_unavailable`, and the setting of the launch
 holds.

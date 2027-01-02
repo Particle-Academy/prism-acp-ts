@@ -537,16 +537,6 @@ else if(m.id!==undefined)say(m.id,{});});`);
         try { await run(ws, { ...first, permissions: { tools: ['Bash'] }, options: { permissionMode: 'manual' }, steps: [mark('shown'), 'end'] }); expect(input(ws)).toEqual({ note: 'changed' }); } finally { hook.close(); }
       }, 60_000);
 
-      it.each<[string, Row, number]>([['a name with an ask rule: the changed input is refused', {}, 1], ['an excepted name of another server: denied before', { mcp: { servers: ['docs'] } }, 0]])('shell lines are blocked while a question is open. %s', async (_what, exceptions, docs) => {
-        const ws = new Workspace(base), hook = await answering(ws, 'http'); let driver!: ClaudeDriver, changed: Promise<unknown> = Promise.resolve();
-        try {
-          // The change comes with the question about Bash, in the same answer of the model as the call to the server.
-          const r = await run(ws, { ...first, permissions: except(exceptions, { shellLines: 'run' }), between: async started => { driver = started; await wait(3_000); }, ask: () => { changed = driver.setShellLines('block'); return YES; }, steps: [[ws.bash('a'), mark('shown')], 'end'] });
-          await changed;
-          expect([r.asked.length, input(ws), driver.shellLines]).toEqual([1 + docs, null, 'block']);
-        } finally { hook.close(); }
-      }, 60_000);
-
       it.each([['every server is from the person', own], ['every server is from the host', { servers: ['docs'] }]])('CONTROL: "%s" would let the server of the project run', async (fault, mcp) => {
         const asked = async (faults: string[]) => { const ws = new Workspace(base); inProject(ws); const r = await run(ws, { ...connected, faults, permissions: except({ mcp }), options: fault.endsWith('host') ? fromHost(ws, 'other') : {}, ask: () => NO, steps: [mark('a'), 'end'] }); return [r.asked.length, ws.ran('project')]; };
         expect(await asked([])).toEqual([0, 0]);
