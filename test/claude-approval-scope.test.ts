@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { ClaudeDriver, claudeArgs, type ClaudeDriverOptions } from '../src/claude/driver.js';
 import { ClaudeApprovals, approvalHooks, approvalSettingsRequest, permissionRequestFor } from '../src/claude/approvals.js';
-import { MAX_ASK_RULES, everyToolExcept, namedTools, type ToolsExcept } from '../src/claude/approval-scope.js';
+import { MAX_ASK_RULES, everyToolExcept, namedTools, type McpServerProblem, type ToolsExcept } from '../src/claude/approval-scope.js';
 import type { PermissionRequest } from '../src/acp/agent.js';
 
 /**
@@ -125,11 +125,12 @@ describe('what a host may give', () => {
 
 /** The approvals of a session with `except`, and a CLI that follows the measured order. What ran is all it reports. */
 function cli(except: ToolsExcept, host: string[], answer: (input: Row, tool: string) => boolean, broken = false) {
-  const scope = everyToolExcept(except, undefined, host), sent = new Map<string, Row>(), asked: Array<{ tool: string; request: PermissionRequest }> = [];
+  const scope = everyToolExcept(except, undefined, host), notices: McpServerProblem[] = [], sent = new Map<string, Row>(), asked: Array<{ tool: string; request: PermissionRequest }> = [];
   const approvals = new ClaudeApprovals({
     tools: scope, send: frame => { const { request_id, response } = frame.response as Row; expect(sent.has(request_id)).toBe(false); sent.set(request_id, response); },
     ask: async request => { const tool = String(request.toolCall.title).split(':')[0]!; asked.push({ tool, request }); return { outcome: 'selected', optionId: answer(request.toolCall.rawInput as Row, tool) ? 'allow_once' : 'reject_once' }; },
     strict: () => true, ready: () => true, confirm: async () => true, fault: reason => { throw new Error(reason); },
+    notice: (_message, problem) => { notices.push(problem); },
   });
   let n = 0;
   const settle = async () => { for (let i = 0; i < 12; i++) await Promise.resolve(); };
@@ -141,7 +142,9 @@ function cli(except: ToolsExcept, host: string[], answer: (input: Row, tool: str
     const hook = broken ? undefined : sent.get(`cb${n}`)?.hookSpecificOutput;
     if (hook?.permissionDecision === 'deny') return null;
     if (hook?.updatedInput) now = hook.updatedInput;
-    if (asks(scope.rules, tool) || hook?.permissionDecision === 'ask') {
+    // Without a rule of the host a PermissionRequest hook of the project can answer first, with an input of its own.
+    if (hook?.permissionDecision === 'ask' && !asks(scope.rules, tool)) return { changed: true };
+    if (asks(scope.rules, tool)) {
       approvals.handle({ type: 'control_request', request_id: `can${n}`, request: { subtype: 'can_use_tool', tool_name: tool, input: now, tool_use_id: id, ...(more.mcp_server ? { mcp_server: more.mcp_server } : {}) } });
       await settle();
       const second = sent.get(`can${n}`)!;
@@ -150,7 +153,7 @@ function cli(except: ToolsExcept, host: string[], answer: (input: Row, tool: str
     }
     return now;
   }
-  return { call, asked };
+  return { call, asked, notices, scope };
 }
 
 describe('a call the callback was never called for', () => {
@@ -185,6 +188,17 @@ describe('a call the callback was never called for', () => {
   });
 });
 
+it('a yes is passed on as a question only when a rule stands for the name at that moment', async () => {
+  for (const covered of [true, false]) for (const change of [true, false]) {
+    let strict = false; const sent: Row[] = [];
+    const approvals = new ClaudeApprovals({ tools: { ...namedTools(['Bash']), covers: () => covered }, send: frame => { sent.push((frame.response as Row).response.hookSpecificOutput); }, strict: () => strict, ready: () => true, confirm: async () => true, fault: reason => { throw new Error(reason); },
+      ask: async () => { strict = change; return { outcome: 'selected', optionId: 'allow_once' }; } });
+    approvals.handle({ type: 'control_request', request_id: 'cb', request: { subtype: 'hook_callback', callback_id: 'prism-acp-approval', input: { tool_name: 'Bash', tool_input: {}, tool_use_id: 't', permission_mode: 'default' } } });
+    for (let i = 0; i < 12; i++) await Promise.resolve();
+    expect([covered, change, sent.map(answer => answer.permissionDecision)]).toEqual([covered, change, [!change ? 'allow' : covered ? 'ask' : 'deny']]);
+  }
+});
+
 describe('calls', () => {
   it('only a tool the host excepted runs unasked; every other one runs once after its own yes, with the input shown', async () => {
     let quiet = 0, yes = 0, no = 0;
@@ -198,6 +212,8 @@ describe('calls', () => {
           ? c.all || (mine && ((source === 'dynamic' && c.host.includes(server!) && (c.servers.includes(server!) || c.full.includes(name))) || (source === 'user' && c.users.includes(server!))))
           : c.own.some(own => same(own, name));
         const where = [seed, name, server, source];
+        // Nobody is asked about a name without a rule, whoever has the server.
+        expect([...where, questions > 0 && !asks(s.scope.rules, name)]).toEqual([...where, false]);
         if (allowed) { quiet++; expect([...where, questions, ran]).toEqual([...where, 0, input]); continue; }
         expect([...where, questions <= 1, ran === null || (questions === 1 && input.say === 'yes')]).toEqual([...where, true, true]);
         if (questions === 1) { expect(s.asked.at(-1)!.request.toolCall.rawInput).toEqual(input); expect([...where, ran]).toEqual([...where, input.say === 'yes' ? input : null]); if (input.say === 'yes') yes++; else no++; }
@@ -205,6 +221,41 @@ describe('calls', () => {
     }
     expect([quiet > 200, yes > 300, no > 300]).toEqual([true, true, true]);
   }, 60_000);
+
+  it('no scope asks about a name that none of its rules stands for', () => {
+    let ruled = 0, without = 0;
+    for (let seed = 1; seed <= 300; seed++) {
+      const r = random(seed * 11), c = makeCase(r), named = r.some(() => r.pick([...KNOWN, 'future', 'mcp_x', 'mcp__a', 'mcp__docs__mark', 'mcp__docs__a__b']), 4);
+      for (const scope of [everyToolExcept(c.except, undefined, c.host), namedTools([...named, 'Bash'])]) for (let i = 0; i < 60; i++) {
+        const name = r.pick([() => r.pick([...KNOWN, ...named, ...c.own, ...c.full, 'Bash']), () => near(r, r.pick([...KNOWN, ...c.full, 'mcp__docs__mark'])), () => `mcp__${r.pick([...c.servers, ...c.users, 'docs', 'plugin_a_docs'])}__${r.word('abA0_-', 5)}`, () => `mcp__docs__${'a'.repeat(r.pick([188, 189, 190, 300]))}`])();
+        const server = r.pick([undefined, null, 'docs', {}, { name: name.split('__')[1], source: r.pick(['dynamic', 'user', 'project', 'plugin', undefined, 7]) }]);
+        if (asks(scope.rules, name)) ruled++; else { without++; expect([seed, name, scope.verdict(name, server)]).not.toEqual([seed, name, 'ask']); }
+      }
+    }
+    expect([ruled > 5_000, without > 5_000]).toEqual([true, true]);
+  }, 60_000);
+
+  it('an excepted name of another server is denied without a question, and the host is told once per server', async () => {
+    const s = cli({ mcp: { servers: ['docs', { name: 'mail', from: 'user' }], tools: ['mcp__b__mark'] } }, ['docs', 'b'], () => true);
+    for (const tool of ['mcp__docs__mark', 'mcp__mail__mark', 'mcp__b__mark']) for (const source of ['project', 'local', 'plugin', undefined, tool.includes('mail') ? 'dynamic' : 'user']) {
+      expect([tool, source, await s.call(tool, {}, { mcp_server: { name: tool.split('__')[1], source } })]).toEqual([tool, source, null]);
+    }
+    expect(await s.call('mcp__docs__mark', {})).toBeNull(); // no server given
+    expect([s.asked.length, s.notices]).toEqual([0, ['docs', 'mail', 'b'].map(server => ({ code: 'excepted_name_of_another_server', server, source: 'project' }))]);
+    // The same name of the meant server, and another tool of the other one.
+    expect(await s.call('mcp__docs__mark', { a: 1 }, { mcp_server: { name: 'docs', source: 'dynamic' } })).toEqual({ a: 1 });
+    expect(s.asked.length).toBe(0);
+    expect([await s.call('mcp__b__other', { a: 2 }, { mcp_server: { name: 'b', source: 'project' } }), s.asked.length]).toEqual([{ a: 2 }, 1]);
+  });
+
+  it('the name and the source of that server are safe to show, and null stands for a source that is not reported', async () => {
+    const told = async (mcp_server: unknown) => { const s = cli({ mcp: { servers: ['do_cs'] } }, ['do_cs'], () => true); expect(await s.call('mcp__do_cs__mark', {}, { mcp_server })).toBeNull(); return s.notices.map(({ server, source }) => [server, source]); };
+    const hidden = String.fromCharCode(0x202e), escape = String.fromCharCode(27);
+    expect(await told({ name: `do.cs${hidden}`, source: `project${escape}[2J` })).toEqual([['do.cs<U+202E>', expect.stringMatching(/^project<U[+]001B>/)]]);
+    for (const server of [undefined, null, 'docs', { name: 7, source: {} }, { name: '', source: '' }]) expect(await told(server)).toEqual([['do_cs', null]]);
+    const [[server, source]] = await told({ name: 'x'.repeat(5_000), source: 'y'.repeat(5_000) }) as [[string, string]];
+    expect([server.length < 230, source.length < 70]).toEqual([true, true]);
+  });
 
   it('the callback gives no usable answer: nothing that a rule covers runs', async () => {
     const s = cli({ tools: ['Read'], mcp: { servers: ['docs'] } }, ['docs'], () => true, true);

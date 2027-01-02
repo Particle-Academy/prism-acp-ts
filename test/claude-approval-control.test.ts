@@ -1750,6 +1750,29 @@ describe('changing shellLines on the running session', () => {
     await change;
     expect(s.ruleRequests()).toHaveLength(3);
   });
+  it('the host is told about a server with an excepted name, in fields, and the session goes on when its reporter throws', async () => {
+    const s = await session({ prompts: { tools: undefined, toolsExcept: { mcp: { servers: ['docs'] } } } as never, problem: () => { throw new Error('the host threw'); } });
+    const call = (id: string, tool_name: string) => s.cli.say({ type: 'control_request', request_id: `cb-${id}`, request: { subtype: 'hook_callback', callback_id: 'prism-acp-approval', tool_use_id: id, input: { tool_name, tool_input: {}, tool_use_id: id, permission_mode: 'default', mcp_server: { name: 'docs', source: 'project' } } } });
+    for (const id of ['m1', 'm2']) call(id, 'mcp__docs__mark');
+    await flush();
+    expect(['m1', 'm2'].map(id => s.hookAnswer(`cb-${id}`)?.permissionDecision)).toEqual(['deny', 'deny']);
+    expect(s.details).toEqual([{ recoverable: true, mcpServer: { code: 'excepted_name_of_another_server', server: 'docs', source: 'project' } }]);
+    expect([s.errors.length, s.asks.length, s.child.killed ?? false]).toEqual([1, 0, false]);
+  });
+  it("to 'run': a call that comes in while the CLI takes the rules back is not answered with a question once they are gone", async () => {
+    const s = await blocked({ rule: (_settings, n) => (n <= 2 ? 'success' : 'silent') });
+    const change = s.driver.setShellLines('run');
+    await flush();
+    const request = s.child.sent.filter(f => f.request?.subtype === 'apply_flag_settings').at(-1)!;
+    expect(request.request.settings.permissions).toBeNull();
+    const open = s.cli.callback('t1', cmd('x'));
+    await flush();
+    s.cli.say({ type: 'control_response', response: { subtype: 'success', request_id: request.request_id } });
+    await change;
+    s.asks[0]!.answer(YES);
+    await flush();
+    expect(s.hookAnswer(open)).toMatchObject({ permissionDecision: 'allow', updatedInput: cmd('x') });
+  });
   it("to 'block': an open question gets the stricter setting, and prompts wait for the confirmation", async () => {
     const s = await session({ prompts: { shellLines: 'run' }, rule: (_settings, n) => (n === 1 ? 'success' : 'silent') });
     const open = s.cli.callback('t1', cmd('x'));

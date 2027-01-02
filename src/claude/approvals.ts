@@ -2,7 +2,8 @@ import { randomBytes } from 'node:crypto';
 import type { PermissionOutcome, PermissionRequest } from '../acp/agent.js';
 import { META_SUBAGENT } from '../meta.js';
 import { ALLOW_ONCE_OR_DENY, permissionDecision } from '../permissions.js';
-import { namedTools, type ApprovalScope } from './approval-scope.js';
+import { boundProviderText } from '../text.js';
+import { namedTools, type ApprovalScope, type McpServerProblem } from './approval-scope.js';
 
 /**
  * PERMISSION PROMPTS FOR CLAUDE (issue #1): a person approves a tool call before it runs, as CodexDriver already
@@ -16,8 +17,14 @@ import { namedTools, type ApprovalScope } from './approval-scope.js';
  *     once, and always with the stored input.
  *
  * Which tools those are is the {@link ApprovalScope}: the named ones, or every tool except the named ones. In the second
- * form the callback sees every call and has no opinion about an excepted one. An MCP tool whose name is excepted, but
- * whose server is not the one the host meant, has no ask rule; the callback's `ask` brings the CLI to step 4 all the same.
+ * form the callback sees every call and has no opinion about an excepted one.
+ *
+ * `ask` WITHOUT AN ASK RULE IS NO SECOND CHECK. In step 4 a `PermissionRequest` hook of the workspace can answer before the
+ * host, with an input of its own. The CLI checks a changed input against the rules again, and an ask rule turns it into a
+ * refusal; without one the changed input runs. Read in the code of 2.1.310; 2.1.358 behaves the same. So the callback
+ * answers `ask` only for a name that one of the rules stands for, which is looked up when the answer is sent. An MCP tool
+ * whose name is excepted, but whose server is not the one the host meant, has no rule and is denied without a question; so
+ * it is with `shellLines: 'run'`, where the same call could be asked about, to have one rule for both.
  *
  * With `shellLines: 'run'` there is no ask rule and step 3 answers `allow`; see the README for what that leaves out.
  * Measured on claude-code 2.1.310 and 2.1.354.
@@ -230,6 +237,8 @@ export interface ClaudeApprovalsOptions {
   readonly ready: () => boolean;
   /** Checked after a yes and before it is passed on. False: the call is denied. */
   readonly confirm: () => Promise<boolean>;
+  /** Something the host should know; the session goes on. Called after the answer was sent. */
+  readonly notice?: (message: string, mcpServer: McpServerProblem) => void;
   /** The CLI broke an order this package relies on. Called after the denial was sent. */
   readonly fault: (reason: string) => void;
 }
@@ -246,6 +255,8 @@ export class ClaudeApprovals {
   /** Ids that were asked about once are never asked about again. */
   readonly #used = new Set<string>();
   readonly #hooks = new Map<string, Announced>();
+  /** The MCP servers the host was told about. */
+  readonly #others = new Set<string>();
   readonly #idle: Array<() => void> = [];
   readonly #tooLong = new Map<string, InputTooLong>();
   #sequence = 0;
@@ -374,6 +385,16 @@ export class ClaudeApprovals {
     if (tool === 'AskUserQuestion') return refuse('A permission prompt cannot answer a question to the person; the tool call is blocked.');
     const verdict = this.#scope.verdict(tool, input.mcp_server);
     if (verdict === 'uncovered') return refuse('Nobody can be asked about a tool with this name; the tool call is blocked.');
+    if (verdict === 'other-server') {
+      refuse('This name was excepted from permission prompts for another MCP server; the tool call is blocked.');
+      const inName = tool.split('__')[1]!, reported = isRecord(input.mcp_server) ? input.mcp_server : {};
+      if (this.#others.has(inName)) return;
+      this.#others.add(inName);
+      const shown = (value: unknown, max: number) => (typeof value === 'string' && value !== '' ? boundProviderText(value, max) : null);
+      const server = shown(reported.name, 200) ?? inName, source = shown(reported.source, 40);
+      this.#options.notice?.(`the MCP server ${JSON.stringify(server)} (source: ${source ?? 'not reported'}) is not the one permissionPrompts.toolsExcept means; calls of its tools with an excepted name are denied`, { code: 'excepted_name_of_another_server', server, source });
+      return;
+    }
     if (verdict === 'exempt') {
       for (const [key] of mine) this.#hooks.delete(key);
       this.#send(requestId, { to: 'callback', decision: 'none' });
@@ -425,10 +446,11 @@ export class ClaudeApprovals {
       const confirmed = await this.#options.confirm();
       if ((call.state as Call['state']) !== 'asking') return;
       if (!confirmed || this.#closed || !this.#options.ready()) return this.#deny(call, ENDED);
+      // What holds now: after a change to 'run' the ask rules are gone, and a question has no second check.
+      const second = this.#options.strict();
+      if (second && !this.#scope.covers(call.tool)) return this.#deny(call, NO_APPROVAL);
       call.state = 'approved';
       if (call.timer !== null) clearTimeout(call.timer);
-      // The stricter setting wins when it changed while the question was open.
-      const second = call.strict || this.#options.strict();
       this.#send(call.requestId, { to: 'callback', decision: second ? 'ask' : 'allow', reason: decision.reason, input: JSON.parse(call.input) as Record<string, unknown> });
     } catch { this.#deny(call, NO_APPROVAL); }
   }

@@ -781,10 +781,10 @@ Everything travels on the CLI's own stdin and stdout. The driver registers a Pre
 `initialize` request and sets an ask rule for the same tools, so the CLI asks the driver a second time right before the
 call (with the default `shellLines: 'block'`). That second answer allows only a call the person has approved. A
 `PermissionRequest` hook of the workspace can answer in its place; in the measured cases nothing ran without the person's
-yes. If such a hook answers at the same moment as the driver, Claude Code may refuse a call the person has approved. The
-call then does not run, the model sees the refusal, and the driver does not report it (seen once in 24 runs with an HTTP
-hook). From `cancel()` until the cancelled turns have ended, further calls are denied without a question. Prompts are
-held until the CLI has confirmed this setup, and nobody is asked before the CLI's `system/init` has shown that its own
+yes. When such a hook changes the input and answers before the driver, Claude Code refuses the approved call, every time
+(30 of 30 calls): it checks the changed input against the ask rule again. The call then does not run, the model sees the
+refusal, and the driver does not report it. From `cancel()` until the cancelled turns have ended, further calls are
+denied without a question. Prompts are held until the CLI has confirmed this setup, and nobody is asked before the CLI's `system/init` has shown that its own
 plugin guard is in place. Without the confirmation the session ends. A command that
 runs in the CLI's sandbox is asked about as well: the callback asks. The driver also turns the sandbox setting
 `autoAllowBashIfSandboxed` off. This is defence in depth, and for a command in the sandbox it carries the second check: with
@@ -840,19 +840,36 @@ later CLI versions included; `toolsExcept: {}` asks about all of them. Everythin
 - **`mcp: 'all'`** excepts all MCP tools, **wherever their server comes from**, those of the project's `.mcp.json` included.
 - **`mcp.servers` and `mcp.tools`** are tied to where the server comes from, as the CLI reports it with each call. A plain
   name and a full tool name count only for a server the host passes in `mcpServers`. `{ name, from: 'user' }` counts only for
-  one in the person's user scope. When another server has the name, for example one of the project, the person is asked. Server and
-  tool names consist of letters, digits, `-` and single `_`; a tool whose name has `__` in it is asked about.
+  one in the person's user scope. When another server has the name, for example one of the project, or the CLI does not say where
+  it is from, the call is **denied without a question**, with either value of `shellLines`. The host is told once per server
+  name, see [below](#a-server-with-an-excepted-name). Server and tool names consist of letters, digits,
+  `-` and single `_`; a tool whose name has `__` in it is asked about.
   An exception says who is asked, not what a server does: the `env` of a project's settings reaches every server the CLI starts.
 - **`offer`** gives the model `EnterPlanMode` and `ExitPlanMode`, which it does not have otherwise. They are asked about.
 - **`Bash` and `PowerShell`** should not be excepted with `shellLines: 'block'`: the ask rules for them are what refuses a
   shell line should that setting not hold.
 
+#### A server with an excepted name
+
+When a call is denied because its name was excepted for another server, `onProtocolError` gets a detail with
+`recoverable: true`, because the session goes on, and `mcpServer`:
+
+| field | value |
+|---|---|
+| `code` | always `excepted_name_of_another_server` |
+| `server` | the name of the server the call was for, as the CLI reports it, or from the tool name when it reports none |
+| `source` | where the CLI says that server is from, for example `project` or `user`; `null` when it does not say |
+
+Both texts are ready to be shown: signs that are not seen are marked `<U+XXXX>`, and they are cut after 200 and 40
+characters. Escape them for the place where you show them, as any text. The detail comes with the first such call to each
+server name in a session; later calls are denied without another one.
+
 **How the second check works here.** An ask rule of the CLI can name tools and can end in `*`, but it cannot say "except".
 The driver therefore writes rules for the beginnings of all other names (`A*`, `C*`, `Ba*` and so on without `Bash`), once per
 session, before the CLI starts. They cover names made of the letters `A-Z`, `a-z`, `0-9`, `_` and `-`, up to 200 long, that do
 not begin with a small letter, and MCP names of the same letters. A call with any other name is denied without a question.
-When a server other than the meant one has an excepted name, there is no rule for the call; the driver's answer to the first
-question then makes the CLI ask the second time.
+Nobody is asked about a name that none of the rules stands for, because there would be no second check. That is why a call
+to a server other than the meant one is denied when its name is excepted.
 
 The list grows with the number and length of the names. More than 40,000 rules are refused with an error before the CLI
 starts; except a whole server, or all MCP tools, instead of many long names. Measured on Windows, one machine, median of ten
@@ -1062,6 +1079,10 @@ Linux and macOS a missing CLI comes that way too. A host reads `error.startFailu
   [the table](#settings-that-switch-hooks-off).
   To keep a project's hooks out, pass `settingSources` without `project` and `local`; that also leaves out the project's
   other settings, its permission rules included.
+- **A project's settings can set environment variables for the commands that run.** With `BASH_ENV`, `PATH` or
+  `CLAUDE_CODE_SHELL_PREFIX` in `env` of `.claude/settings.json` or `.claude/settings.local.json`, an approved command can do
+  something else than its text says, and the question shows only the text. `settingSources` without `project` and `local` leaves them
+  out. Measured with 2.1.310 and 2.1.358 on Windows and Linux.
 - **With `tools`, only the named tools are asked about.** Name every tool that can change files or run something, `Write`
   and `Edit` included, or use `toolsExcept`. A file under `.claude/` can change what later calls do, so show such paths with care.
 - **The order of the CLI's messages matters.** The driver relies on the CLI announcing the other hooks of a call before it

@@ -994,6 +994,7 @@ export class ClaudeDriver {
           // While a cancelled turn has not ended nobody is asked: a yes would come too late for it.
           ready: () => !this.#cancelling && this.#approvalReady && this.#approvalInitVersion !== null && this.#approvalFailure === null && !this.#approvalStopped,
           confirm: () => this.#policyListed(),
+          notice: (message, mcpServer) => { try { this.#events.onProtocolError?.(message, { recoverable: true, mcpServer }); } catch { /* The host's reporter threw; the call is denied all the same. */ } },
           fault: (reason) => this.#refuseApprovals(reason),
         });
       }

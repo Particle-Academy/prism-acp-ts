@@ -47,6 +47,18 @@ export function approvalWithheldTools(tools: readonly string[]): readonly string
 /** An MCP server of the person's own, from the user scope of Claude Code. */
 export interface UserMcpServer { readonly name: string; readonly from: 'user' }
 
+/**
+ * Calls are denied because their names were excepted for another MCP server (`ProblemDetail.mcpServer`). The session goes on.
+ * Both texts are the CLI's, made safe to show: signs that are not seen are marked `<U+XXXX>`, and the length is bounded.
+ */
+export interface McpServerProblem {
+  readonly code: 'excepted_name_of_another_server';
+  /** The name of the server the calls go to; from the tool name when the CLI gave none. */
+  readonly server: string;
+  /** Where the CLI says the server is from, for example `project`; null when it did not say. */
+  readonly source: string | null;
+}
+
 /** The tools nobody is asked about; every other one is. */
 export interface ToolsExcept {
   /** Names of Claude Code's own tools. An earlier name and the present one stand for the same tool. */
@@ -54,15 +66,18 @@ export interface ToolsExcept {
   /**
    * `'all'`: no MCP tool is asked about, wherever its server comes from. Otherwise single servers and single tools by full
    * name (`mcp__docs__search`). A plain name counts only for a server the host passes in `mcpServers`, `from: 'user'` only
-   * for one in the person's user scope. A server of the project with such a name is asked about.
+   * for one in the person's user scope. Calls to another server with such a name are denied without a question.
    */
   readonly mcp?: 'all' | { readonly servers?: readonly (string | UserMcpServer)[]; readonly tools?: readonly string[] };
 }
 /** Tools that `toolsExcept` can hand to the model; they are asked about. */
 export type OfferedTool = 'EnterPlanMode' | 'ExitPlanMode';
 
-/** 'uncovered': no rule can stand for this name, so the call is denied. */
-export type ScopeVerdict = 'ask' | 'exempt' | 'uncovered';
+/**
+ * 'ask' only if one of the scope's own rules stands for the name. The other calls are denied: 'uncovered' when no rule can
+ * stand for the name, 'other-server' when the name was excepted for another MCP server.
+ */
+export type ScopeVerdict = 'ask' | 'exempt' | 'uncovered' | 'other-server';
 
 export interface ApprovalScope {
   /** The matcher of the callback; undefined: every call. */
@@ -71,6 +86,8 @@ export interface ApprovalScope {
   readonly rules: readonly string[];
   /** Whether a call of this tool can reach the callback. */
   includes(tool: string): boolean;
+  /** Whether one of `rules` stands for the name. */
+  covers(tool: string): boolean;
   /** What becomes of a call. `server` is what the CLI says about the MCP server behind it. */
   verdict(tool: string, server?: unknown): ScopeVerdict;
 }
@@ -110,6 +127,26 @@ function everyNameExcept(root: string, names: ReadonlySet<string>, closed: Reado
   }
 }
 
+/**
+ * Whether one of `rules` stands for the name of a tool. Read from the rules themselves, not from what they were made of:
+ * a question without a rule behind it is not checked a second time. Stricter than the CLI where the two could differ.
+ */
+function coveredBy(rules: readonly string[]): (tool: string) => boolean {
+  const exact = new Set<string>(), beginnings = new Set<string>(), inside: Array<readonly [string, string]> = [];
+  for (const rule of rules) {
+    const [start, middle, ...rest] = rule.split('*') as [string, ...string[]];
+    if (middle === undefined) exact.add(rule);
+    else if (middle === '') beginnings.add(start);
+    else if (rest.length === 1 && rest[0] === '') inside.push([start, middle]);
+  }
+  return tool => {
+    if (tool.length > MAX_NAME || !COVERED.test(tool)) return false;
+    if (exact.has(tool)) return true;
+    for (let length = 1; length <= tool.length; length++) if (beginnings.has(tool.slice(0, length))) return true;
+    return inside.some(([start, middle]) => tool.startsWith(start) && tool.includes(middle, start.length));
+  };
+}
+
 function listOf(value: unknown, where: string): readonly unknown[] {
   if (value === undefined) return [];
   if (!Array.isArray(value)) throw new Error(`permissionPrompts.${where} must be a list`);
@@ -123,10 +160,10 @@ function fields(value: unknown, known: readonly string[], where: string): Record
 
 /** The named tools. */
 export function namedTools(tools: readonly string[]): ApprovalScope {
-  const all = approvalTools(tools), set = new Set(all);
+  const all = approvalTools(tools), set = new Set(all), covered = coveredBy(all);
   return {
     matcher: all.join('|'), rules: all,
-    includes: tool => set.has(tool), verdict: tool => (set.has(tool) ? 'ask' : 'uncovered'),
+    includes: tool => set.has(tool), covers: covered, verdict: tool => (covered(tool) ? 'ask' : 'uncovered'),
   };
 }
 
@@ -183,6 +220,7 @@ export function everyToolExcept(except: ToolsExcept, offer: readonly OfferedTool
   if (rules.length > MAX_ASK_RULES) throw tooMany();
   Object.freeze(rules);
 
+  const covered = coveredBy(rules);
   const passed = new Set(hostServers);
   /** Where the CLI says the server is from. Nothing is read from the name of the tool alone. */
   const from = (server: unknown, name: string): 'host' | 'user' | 'other' => {
@@ -193,17 +231,21 @@ export function everyToolExcept(except: ToolsExcept, offer: readonly OfferedTool
   return {
     matcher: undefined, rules,
     includes: tool => tool !== '',
+    covers: covered,
     verdict: (tool, server) => {
       if (tool.startsWith('mcp__')) {
         if (all) return 'exempt';
         if (tool.length > MAX_NAME || !COVERED.test(tool)) return 'uncovered';
         const parts = MCP_TOOL.exec(tool);
-        if (parts === null) return 'ask';
-        const name = parts[1]!, source = from(server, name);
-        return (source === 'host' && (host.has(name) || fullNames.has(tool))) || (source === 'user' && user.has(name)) ? 'exempt' : 'ask';
+        if (parts !== null) {
+          const name = parts[1]!, source = from(server, name);
+          if ((source === 'host' && (host.has(name) || fullNames.has(tool))) || (source === 'user' && user.has(name))) return 'exempt';
+        }
+        // No rule stands for an excepted name, whichever server has it.
+        return covered(tool) ? 'ask' : 'other-server';
       }
       if (names.has(tool)) return 'exempt';
-      return tool.length <= MAX_NAME && COVERED.test(tool) ? 'ask' : 'uncovered';
+      return covered(tool) ? 'ask' : 'uncovered';
     },
   };
 }

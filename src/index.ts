@@ -177,7 +177,7 @@ export type {
   ClaudePermissionMode,
 } from './claude/driver.js';
 export { ShellLinesError } from './claude/approvals.js';
-export type { OfferedTool, ToolsExcept, UserMcpServer } from './claude/approval-scope.js';
+export type { McpServerProblem, OfferedTool, ToolsExcept, UserMcpServer } from './claude/approval-scope.js';
 export { PluginGuardError } from './claude/plugin-guard.js';
 export type { DroppedMarketplace, PluginGuardCode, PluginGuardReason, PluginMarketplace, PluginPermissions, PluginProblem, PluginUnprotected } from './claude/plugin-guard.js';
 export type { InputTooLong, ShellLines, ShellLinesErrorCode } from './claude/approvals.js';

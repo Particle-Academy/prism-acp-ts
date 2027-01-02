@@ -119,6 +119,8 @@ export interface ProblemDetail {
   readonly recoverable: boolean;
   /** Set when the session was ended because of its plugins, or with `recoverable: true` goes on without the launch policy. */
   readonly pluginGuard?: import('../claude/plugin-guard.js').PluginProblem;
+  /** Set, with `recoverable: true`, when calls to an MCP server are denied because their names were excepted for another one. */
+  readonly mcpServer?: import('../claude/approval-scope.js').McpServerProblem;
   /** Set when a Claude session ended before it was set up. */
   readonly startFailure?: StartFailure;
 }

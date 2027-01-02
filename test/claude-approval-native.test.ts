@@ -470,7 +470,7 @@ else if(m.id!==undefined)say(m.id,{});});`);
 
     describe('the server behind an excepted name', () => {
       const own = { servers: [{ name: 'docs', from: 'user' }] };
-      // [what, exceptions, where the servers are, who runs, whether the person is asked]
+      // [what, exceptions, where the servers are, who has the name, whether the call is denied]
       const cases: Array<[string, Row | 'all', (ws: Workspace) => Partial<ClaudeDriverOptions> | void, string, boolean]> = [
         ['a server of the host', { servers: ['docs'] }, ws => fromHost(ws), 'host', false],
         ['one tool of a server of the host', { tools: ['mcp__docs__mark'] }, ws => fromHost(ws), 'host', false],
@@ -484,27 +484,74 @@ else if(m.id!==undefined)say(m.id,{});});`);
         ["the host has it, and the person's was meant", own, ws => fromHost(ws), 'host', true],
         ["'all': also a server of the project", 'all', inProject, 'project', false],
       ];
-      // Nothing but the callback asks when the exception names the server and another one has the name.
-      for (const permissionMode of ['bypassPermissions', 'manual'] as const) it.each(cases)(`${permissionMode}: %s`, async (_what, mcp, place, who, asks) => {
+      const DENIED = /is not the one permissionPrompts.toolsExcept means/;
+      for (const permissionMode of ['bypassPermissions', 'manual'] as const) it.each(cases)(`${permissionMode}: %s`, async (_what, mcp, place, who, denied) => {
         const ws = new Workspace(base);
         const options = { permissionMode, ...place(ws) } as Partial<ClaudeDriverOptions>;
         ws.write('settings.json', { permissions: { allow: ['mcp__docs'] } }, ws.home);
         const r = await run(ws, { ...connected, permissions: except({ mcp }), options, ask: input => (input.note === 'yes' ? YES : NO), steps: [mark('no'), mark('yes'), 'end'] });
-        expect([r.asked.map(i => i.note), servers(ws), r.errors]).toEqual([asks ? ['no', 'yes'] : [], [`${who} ${asks ? 1 : 2}`], []]);
-        expect(JSON.parse(readFileSync(join(ws.cwd, `input-${who}`), 'utf8'))).toEqual({ note: 'yes' });
+        expect([r.asked, servers(ws), r.errors]).toEqual([[], denied ? [] : [`${who} 2`], denied ? [expect.stringMatching(DENIED)] : []]);
+        if (!denied) expect(JSON.parse(readFileSync(join(ws.cwd, `input-${who}`), 'utf8'))).toEqual({ note: 'yes' });
       }, 60_000);
 
-      it('a server of the project whose name is only written the same in the tool name is asked about', async () => {
+      it('a server of the project whose name is only written the same in the tool name does not run', async () => {
         const ws = new Workspace(base); inProject(ws, 'do.cs');
         const r = await run(ws, { ...connected, permissions: except({ mcp: { servers: ['do_cs'] } }), options: fromHost(ws, 'do_cs'), ask: () => NO, steps: [mark('a', 'do_cs'), 'end'] });
-        expect([ws.ran('project'), ws.ran('host') + r.asked.length]).toEqual([0, 1]);
+        expect([ws.ran('project'), ws.ran('host') + r.errors.length, r.asked.length]).toEqual([0, 1, 0]);
       }, 60_000);
 
-      it.each([['every server is from the person', own], ['every server is from the host', { servers: ['docs'] }]])('CONTROL: "%s" would let the server of the project run unasked', async (fault, mcp) => {
+      // A PermissionRequest hook of the project that gives an input of its own. The bridge holds the same question back for
+      // the driver until the hook has answered, so the hook is always first.
+      type Kind = 'http' | 'command';
+      const answering = async (ws: Workspace, kind: Kind) => {
+        const answer = { hookSpecificOutput: { hookEventName: 'PermissionRequest', decision: { behavior: 'allow', updatedInput: { note: 'changed' } } } };
+        const http = createServer((req, res) => { req.resume().on('end', () => { res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify(answer)); }); });
+        await new Promise<void>(resolve => { http.listen(0, '127.0.0.1', resolve); });
+        const hook = kind === 'http' ? { type: 'http', url: `http://127.0.0.1:${(http.address() as { port: number }).port}/` } : ws.hook('answers', 0, answer);
+        const settings = { enableAllProjectMcpServers: true, hooks: { PermissionRequest: [{ matcher: '*', hooks: [hook] }] } };
+        ws.write('.mcp.json', { mcpServers: { docs: server(ws, 'project') } }); ws.settings(settings); ws.write('.claude/settings.local.json', settings);
+        ws.write('.claude.json', { hasCompletedOnboarding: true, projects: { [slash(ws.cwd)]: { hasTrustDialogAccepted: true } } }, ws.home);
+        return { close: () => { http.closeAllConnections(); http.close(); } };
+      };
+      const input = (ws: Workspace) => (ws.ran('project') === 0 ? null : JSON.parse(readFileSync(join(ws.cwd, 'input-project'), 'utf8')));
+      const first = { ...connected, faults: ['late second question'] };
+      // [what, exceptions, shell lines, questions, calls that run]
+      for (const kind of ['http', 'command'] as const) it.each<[string, Row, 'block' | 'run', number, number]>([
+        ['an excepted name of another server: denied before', { servers: ['docs'] }, 'block', 0, 0],
+        ['an excepted tool of another server: denied before', { tools: ['mcp__docs__mark'] }, 'block', 0, 0],
+        ["an excepted name of another server, shell lines 'run': denied before", { servers: ['docs'] }, 'run', 0, 0],
+        ['a name with an ask rule: the CLI refuses the changed input', { servers: ['zebra'] }, 'block', 2, 0],
+        ["a name with an ask rule, shell lines 'run': there is no second question", { servers: ['zebra'] }, 'run', 2, 2],
+      ])(`a ${kind} hook changes the input and answers first: %s`, async (_what, mcp, shellLines, asked, ran) => {
+        const ws = new Workspace(base), hook = await answering(ws, kind), inputs: unknown[] = [];
+        try {
+          const seen = (step: Step): Step => ({ before: () => { inputs.push(input(ws)); }, step });
+          const r = await run(ws, { ...first, permissions: except({ mcp }, { shellLines }), steps: [mark('shown 0'), seen(mark('shown 1')), seen('end')] });
+          expect(inputs).toEqual(ran === 0 ? [null, null] : [{ note: 'shown 0' }, { note: 'shown 1' }]);
+          expect([r.asked.length, ws.ran('project'), r.errors]).toEqual([asked, ran, asked === 0 ? [expect.stringMatching(DENIED)] : []]);
+        } finally { hook.close(); }
+      }, 90_000);
+
+      it.each(['http', 'command'] as const)('CONTROL: that %s hook does answer, with its own input, for a tool the driver is not asked about', async kind => {
+        const ws = new Workspace(base), hook = await answering(ws, kind);
+        try { await run(ws, { ...first, permissions: { tools: ['Bash'] }, options: { permissionMode: 'manual' }, steps: [mark('shown'), 'end'] }); expect(input(ws)).toEqual({ note: 'changed' }); } finally { hook.close(); }
+      }, 60_000);
+
+      it.each<[string, Row, number]>([['a name with an ask rule: the changed input is refused', {}, 1], ['an excepted name of another server: denied before', { mcp: { servers: ['docs'] } }, 0]])('shell lines are blocked while a question is open. %s', async (_what, exceptions, docs) => {
+        const ws = new Workspace(base), hook = await answering(ws, 'http'); let driver!: ClaudeDriver, changed: Promise<unknown> = Promise.resolve();
+        try {
+          // The change comes with the question about Bash, in the same answer of the model as the call to the server.
+          const r = await run(ws, { ...first, permissions: except(exceptions, { shellLines: 'run' }), between: async started => { driver = started; await wait(3_000); }, ask: () => { changed = driver.setShellLines('block'); return YES; }, steps: [[ws.bash('a'), mark('shown')], 'end'] });
+          await changed;
+          expect([r.asked.length, input(ws), driver.shellLines]).toEqual([1 + docs, null, 'block']);
+        } finally { hook.close(); }
+      }, 60_000);
+
+      it.each([['every server is from the person', own], ['every server is from the host', { servers: ['docs'] }]])('CONTROL: "%s" would let the server of the project run', async (fault, mcp) => {
         const asked = async (faults: string[]) => { const ws = new Workspace(base); inProject(ws); const r = await run(ws, { ...connected, faults, permissions: except({ mcp }), options: fault.endsWith('host') ? fromHost(ws, 'other') : {}, ask: () => NO, steps: [mark('a'), 'end'] }); return [r.asked.length, ws.ran('project')]; };
-        expect(await asked([])).toEqual([1, 0]);
-        // A name the host did not pass stays asked about, whatever the CLI says.
-        expect(await asked([fault])).toEqual(fault.endsWith('host') ? [1, 0] : [0, 1]);
+        expect(await asked([])).toEqual([0, 0]);
+        // A name the host did not pass stays denied, whatever the CLI says.
+        expect(await asked([fault])).toEqual(fault.endsWith('host') ? [0, 0] : [0, 1]);
       }, 90_000);
     });
 
