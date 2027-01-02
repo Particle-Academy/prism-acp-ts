@@ -12,11 +12,13 @@ const native = spawn(config.binary, own, { env, stdio: ['pipe', 'pipe', 'pipe'],
 const fault = name => (config.faults ?? []).includes(name);
 const send = frame => native.stdin.write(JSON.stringify(frame) + '\n');
 const ids = new Set();
+let rulesSent = 0;
 createInterface({ input: process.stdin }).on('line', line => {
   const frame = JSON.parse(line), request = frame.request;
   if (frame.type === 'user') appendFileSync(config.frames, JSON.stringify({ kind: 'prompt' }) + '\n');
   if (fault('no callback') && request?.subtype === 'initialize') { delete request.hooks; send(frame); return; }
   if (fault('no settings') && request?.subtype === 'apply_flag_settings') { process.stdout.write(JSON.stringify({ type: 'control_response', response: { subtype: 'success', request_id: frame.request_id } }) + '\n'); return; }
+  if (request?.subtype === 'apply_flag_settings') { rulesSent = request.settings.permissions?.ask?.length ?? 0; if (fault('no ask rules')) { request.settings.permissions = null; send(frame); return; } }
   if (fault('empty callback answer') && ids.has(frame.response?.request_id)) { send({ ...frame, response: { ...frame.response, response: {} } }); return; }
   native.stdin.write(line + '\n');
 }).on('close', () => native.stdin.end());
@@ -28,6 +30,10 @@ createInterface({ input: native.stdout }).on('line', line => {
   if (frame.type === 'system' && frame.hook_event === 'PreToolUse') appendFileSync(config.frames, JSON.stringify({ kind: frame.subtype, tool: frame.hook_name, id: frame.hook_id }) + '\n');
   if (frame.type === 'system' && frame.subtype === 'init') appendFileSync(config.frames, JSON.stringify({ kind: 'init', tools: frame.tools, plugins: frame.plugins, version: frame.claude_code_version }) + '\n');
   if (frame.type === 'control_request' && frame.request.subtype === 'hook_callback') ids.add(frame.request_id);
+  const listed = frame.response?.response?.state?.rules;
+  if (Array.isArray(listed)) appendFileSync(config.frames, JSON.stringify({ kind: 'rules', sent: rulesSent, listed: listed.filter(rule => rule.behavior === 'ask' && rule.source === 'flagSettings').length, denied: listed.filter(rule => rule.behavior === 'deny').map(rule => rule.rule) }) + '\n');
+  if (fault('every server is from the person') && frame.request?.input?.mcp_server) frame.request.input.mcp_server.source = 'user';
+  if (fault('every server is from the host') && frame.request?.input?.mcp_server) frame.request.input.mcp_server.source = 'dynamic';
   if (fault('no second check') && frame.type === 'control_request' && frame.request.subtype === 'can_use_tool') { send({ type: 'control_response', response: { subtype: 'success', request_id: frame.request_id, response: { behavior: 'allow', updatedInput: frame.request.input, toolUseID: frame.request.tool_use_id } } }); return; }
   const version = frame.response?.response?.claude_code_version;
   if (version !== undefined && fault('old version')) frame.response.response.claude_code_version = '2.1.309';

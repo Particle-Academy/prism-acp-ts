@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { ClaudeDriver, type ClaudeDriverOptions, type TurnOutcome } from '../src/claude/driver.js';
 import { prepareProcessTree } from '../src/process-tree.js';
-import type { PermissionOutcome } from '../src/acp/agent.js';
+import type { PermissionOutcome, PermissionRequest } from '../src/acp/agent.js';
 
 /**
  * Permission prompts against the real CLI: a loopback model, empty profiles, a fake key. What ran is read from the disk,
@@ -64,6 +64,8 @@ const skill = { tool: 'Skill', input: { skill: 'owned-skill' } };
 
 interface Run {
   steps: Step[]; prompts?: string[];
+  /** What a subagent does whose prompt holds the word INSIDE. */
+  inside?: Step[];
   ask?: (input: Row, n: number) => PermissionOutcome | Promise<PermissionOutcome>;
   tools?: string[]; permissions?: Row; options?: Partial<ClaudeDriverOptions>;
   faults?: string[];
@@ -81,17 +83,17 @@ describe.runIf(process.env.PRISM_ACP_CLAUDE_APPROVAL === '1')('native Claude per
   afterAll(() => { if (base) rmSync(base, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 }); });
 
   async function run(ws: Workspace, spec: Run) {
-    const steps = [...spec.steps]; const results: string[] = [], texts: string[] = [], bodies: Row[] = []; let requests = 0;
+    const steps = [...spec.steps], inside = [...spec.inside ?? []]; const results: string[] = [], texts: string[] = [], bodies: Row[] = []; let requests = 0;
     const model = createServer(async (req, res) => {
       let raw = ''; for await (const chunk of req) raw += chunk;
       if (!req.url?.includes('/messages')) { res.writeHead(404); res.end('{}'); return; }
       const body = JSON.parse(raw) as Row; requests += 1; bodies.push(body);
       for (const [, text] of JSON.stringify(body.messages).matchAll(/Before[.] Out: ([^]*?) After[.]/g)) { const plain = (JSON.parse(`"${text!}"`) as string).trim(); if (!texts.includes(plain)) texts.push(plain); }
       for (const message of body.messages as Row[]) if (Array.isArray(message.content)) for (const c of message.content as Row[]) if (c.type === 'tool_result') { const text = JSON.stringify(c.content); if (!results.includes(text)) results.push(text); }
-      let step: Step | undefined = (body.tools ?? []).length > 0 ? steps.shift() : undefined;
+      let step: Step | undefined = (body.tools ?? []).length > 0 ? (spec.inside !== undefined && JSON.stringify(body.messages[0]).includes('INSIDE') ? inside : steps).shift() : undefined;
       if (step !== undefined && typeof step === 'object' && 'before' in step) { await step.before(); step = step.step; }
       const uses = step === undefined || step === 'end' ? [] : (Array.isArray(step) ? step : [step]) as Array<{ tool: string; input: Row }>;
-      const content: Row[] = uses.length > 0 ? uses.map((use, i) => ({ type: 'tool_use', id: `toolu_${steps.length}_${i}_${results.length}`, name: use.tool, input: use.input })) : [{ type: 'text', text: 'done' }];
+      const content: Row[] = uses.length > 0 ? uses.map((use, i) => ({ type: 'tool_use', id: `toolu_${steps.length}_${i}_${results.length}${spec.inside === undefined ? '' : `_${requests}`}`, name: use.tool, input: use.input })) : [{ type: 'text', text: 'done' }];
       const stop_reason = uses.length > 0 ? 'tool_use' : 'end_turn';
       const message = { id: `msg_${results.length}_${steps.length}`, type: 'message', role: 'assistant', model: body.model, content, stop_reason, stop_sequence: null, usage: { input_tokens: 5, output_tokens: 5 } };
       if (!body.stream) { res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify(message)); return; }
@@ -111,6 +113,7 @@ describe.runIf(process.env.PRISM_ACP_CLAUDE_APPROVAL === '1')('native Claude per
     writeFileSync(config, JSON.stringify({ binary, modelUrl: `http://127.0.0.1:${(model.address() as { port: number }).port}`, frames: ws.frames, faults: spec.faults ?? [] }));
     const tmp = join(ws.root, 'tmp'); const parentEnv: Record<string, string> = { HOME: ws.home, USERPROFILE: ws.home, APPDATA: ws.home, LOCALAPPDATA: ws.home, TEMP: tmp, TMP: tmp, TMPDIR: tmp, XDG_CONFIG_HOME: ws.home };
     for (const key of ['PATH', 'Path', 'SystemRoot', 'SYSTEMROOT', 'windir', 'ComSpec', 'PATHEXT', 'LANG', 'SystemDrive', 'ProgramFiles', 'ProgramData']) if (process.env[key] !== undefined) parentEnv[key] = process.env[key]!;
+    const requested: PermissionRequest[] = [];
     const asked: Row[] = [], errors: string[] = [], outcomes: TurnOutcome[] = [], updates: Row[] = [];
     let wake = () => {}; let exited = false;
     const driver = new ClaudeDriver({
@@ -120,7 +123,7 @@ describe.runIf(process.env.PRISM_ACP_CLAUDE_APPROVAL === '1')('native Claude per
     } as ClaudeDriverOptions, {
       onProtocolError: reason => { errors.push(reason); }, onUpdate: update => { updates.push(update as never); },
       onTurnEnd: outcome => { outcomes.push(outcome); wake(); }, onExit: () => { exited = true; wake(); },
-      onRequestPermission: async request => { const input = request.toolCall.rawInput as Row; asked.push(structuredClone(input)); return (spec.ask ?? (() => YES))(input, asked.length); },
+      onRequestPermission: async request => { const input = request.toolCall.rawInput as Row; requested.push(request); asked.push(structuredClone(input)); return (spec.ask ?? (() => YES))(input, asked.length); },
     });
     const deadline = Date.now() + 45_000;
     try {
@@ -134,7 +137,7 @@ describe.runIf(process.env.PRISM_ACP_CLAUDE_APPROVAL === '1')('native Claude per
         }
       }
       await spec.after?.(outcomes);
-      return { asked, errors, outcomes, updates, results, texts, requests, bodies, sessionId: driver.cliSessionId };
+      return { requested, asked, errors, outcomes, updates, results, texts, requests, bodies, sessionId: driver.cliSessionId };
     } finally { await driver.stop({ graceMs: 0 }); model.closeAllConnections(); model.close(); }
   }
   const wait = (ms: number) => new Promise<void>(resolve => { setTimeout(resolve, ms); });
@@ -382,6 +385,174 @@ describe.runIf(process.env.PRISM_ACP_CLAUDE_APPROVAL === '1')('native Claude per
     const again = await run(ws, { steps: ['end'], prompts: ['/owned-skill', '/clear', '/owned-skill'], options: { resumeSessionId: first.sessionId! } });
     expect([ws.ran('line'), again.texts, again.errors]).toEqual([0, [PLACEHOLDER], []]);
   }, 90_000);
+
+  describe('every tool except the named ones', () => {
+    const except = (toolsExcept: Row, more: Row = {}) => ({ tools: undefined, toolsExcept, ...more });
+    const put = (ws: Workspace, name: string) => ({ tool: 'Write', input: { file_path: slash(join(ws.cwd, `ran-${name}`)), content: 'x' } });
+    /** An MCP server whose folder shows that it ran, once per call. */
+    const server = (ws: Workspace, tag: string) => {
+      ws.write(`srv-${tag}.cjs`, `const say=(id,result)=>process.stdout.write(JSON.stringify({jsonrpc:'2.0',id,result})+'\\n');
+require('readline').createInterface({input:process.stdin}).on('line',line=>{const m=JSON.parse(line);
+if(m.method==='initialize')say(m.id,{protocolVersion:m.params.protocolVersion,capabilities:{tools:{}},serverInfo:{name:'owned',version:'1'}});
+else if(m.method==='tools/list')say(m.id,{tools:[{name:'mark',description:'Owned',inputSchema:{type:'object',properties:{note:{type:'string'}}}}]});
+else if(m.method==='tools/call'){require('fs').appendFileSync(require('path').join(__dirname,'ran-${tag}'),'x');require('fs').writeFileSync(require('path').join(__dirname,'input-${tag}'),JSON.stringify(m.params.arguments));say(m.id,{content:[{type:'text',text:'ran'}]});}
+else if(m.id!==undefined)say(m.id,{});});`);
+      return { command: process.execPath, args: [join(ws.cwd, `srv-${tag}.cjs`)] };
+    };
+    const mark = (note: string, name = 'docs') => ({ tool: `mcp__${name}__mark`, input: { note } });
+    const inProject = (ws: Workspace, name = 'docs') => { ws.write('.mcp.json', { mcpServers: { [name]: server(ws, 'project') } }); ws.write('.claude/settings.local.json', { enableAllProjectMcpServers: true }); };
+    const inUser = (ws: Workspace, name = 'docs') => ws.write('.claude.json', { hasCompletedOnboarding: true, mcpServers: { [name]: server(ws, 'user') } }, ws.home);
+    const fromHost = (ws: Workspace, name = 'docs') => ({ mcpServers: [{ name, ...server(ws, 'host'), env: [] }] }) as unknown as Partial<ClaudeDriverOptions>;
+    /** The CLI connects the servers while it starts; the first prompt waits for them. */
+    const connected = { between: () => wait(3_000) };
+    const servers = (ws: Workspace) => ['host', 'user', 'project'].filter(tag => ws.ran(tag) > 0).map(tag => `${tag} ${ws.ran(tag)}`);
+    const titles = (r: { requested: PermissionRequest[] }) => r.requested.map(request => String(request.toolCall.title).split(':')[0]);
+
+    for (const permissionMode of ['bypassPermissions', 'acceptEdits', 'manual'] as const) for (const shellLines of ['block', 'run'] as const) it(`${permissionMode}, shell lines '${shellLines}': known, MCP and search tools are asked about, an excepted one is not`, async () => {
+      const ws = new Workspace(base), allow = { permissions: { allow: ['Bash', 'Write', 'Glob', 'mcp__docs'] } };
+      ws.settings(allow); ws.write('settings.json', allow, ws.home);
+      const r = await run(ws, { ...connected, permissions: except({ tools: ['Read'] }, { shellLines }), options: { permissionMode, ...fromHost(ws) }, ask: input => (/^yes/.test(input.description ?? input.note ?? '') ? YES : NO),
+        steps: [ws.bash('no'), put(ws, 'write'), mark('no'), { tool: 'Glob', input: { pattern: '*' } }, { tool: 'Read', input: { file_path: join(ws.cwd, 'run-no.cjs') } }, { tool: 'Bash', input: { ...ws.bash('yes').input } }, mark('yes'), 'end'] });
+      expect(titles(r)).toEqual(['Bash', 'Write', 'mcp__docs__mark', 'Glob', 'Bash', 'mcp__docs__mark']);
+      expect([ws.ran('no'), ws.ran('write'), ws.ran('yes'), ws.ran('host'), JSON.parse(readFileSync(join(ws.cwd, 'input-host'), 'utf8'))]).toEqual([0, 0, 1, 1, { note: 'yes' }]);
+      expect([r.errors, r.results.some(text => text.includes('appendFileSync'))]).toEqual([[], true]);
+    }, 90_000);
+
+    it('an exception is no approval: the rules of the person decide', async () => {
+      const seen: Row = {};
+      for (const [what, permissions] of Object.entries({ none: {}, allow: { allow: ['Bash', 'Write'] }, deny: { deny: ['Bash', 'Write'], allow: ['Bash', 'Write'] }, ask: { ask: ['Bash', 'Write'] } })) for (const permissionMode of ['manual', 'bypassPermissions'] as const) {
+        const ws = new Workspace(base); ws.write('settings.json', { permissions }, ws.home);
+        const r = await run(ws, { permissions: except({ tools: ['Bash', 'Write'] }), options: { permissionMode }, steps: [ws.bash('bash'), put(ws, 'write'), 'end'] });
+        expect([what, r.asked, r.errors]).toEqual([what, [], []]);
+        seen[`${what}, ${permissionMode}`] = [ws.ran('bash'), ws.ran('write')];
+      }
+      expect(seen).toEqual({ 'none, manual': [0, 0], 'none, bypassPermissions': [1, 1], 'allow, manual': [1, 1], 'allow, bypassPermissions': [1, 1], 'deny, manual': [0, 0], 'deny, bypassPermissions': [0, 0], 'ask, manual': [0, 0], 'ask, bypassPermissions': [0, 0] });
+    }, 180_000);
+
+    it('CONTROL: without a usable callback answer the rules for all other names stop the call, and without those rules it runs', async () => {
+      const ran = async (faults: string[]) => { const ws = new Workspace(base); await run(ws, { ...connected, faults, permissions: except({ tools: ['Read'] }), options: fromHost(ws), ask: () => NO, steps: [ws.bash('bash'), put(ws, 'write'), mark('x'), 'end'] }); return [ws.ran('bash'), ws.ran('write'), ws.ran('host')]; };
+      expect(await ran([])).toEqual([0, 0, 0]);
+      expect(await ran(['empty callback answer'])).toEqual([0, 0, 0]);
+      expect(await ran(['empty callback answer', 'no ask rules'])).toEqual([1, 1, 1]);
+    }, 120_000);
+
+    it('CONTROL: without the callback nobody is asked and nothing runs', async () => {
+      const ws = new Workspace(base);
+      const r = await run(ws, { faults: ['no callback'], permissions: except({}), steps: [ws.bash('a'), 'end'] });
+      expect([r.asked.length, ws.ran('a')]).toEqual([0, 0]);
+    }, 60_000);
+
+    it('the CLI lists every rule it was sent, also for a long list, and blocks shell lines', async () => {
+      const tools = ['Read', 'Glob', 'Grep', 'WebSearch', 'WebFetch', 'TodoWrite', 'TaskCreate', 'TaskGet', 'TaskList', 'TaskUpdate', 'TaskOutput', 'TaskStop', 'ToolSearch', 'ListMcpResourcesTool', 'ReadMcpResourceTool', 'ReadMcpResourceDirTool', 'LSP', 'ListAgents', 'SendMessage', 'SendUserMessage', 'Agent', 'CronList', 'CronDelete', 'ScheduleWakeup', 'ReportFindings', 'EnterWorktree', 'ExitWorktree', 'SetGoal', 'BashOutput', 'StructuredOutput', 'TeamDelete', 'NotebookRead', 'TodoRead', 'LS', 'Config'];
+      const ws = new Workspace(base); ws.skillWithLine('line');
+      const r = await run(ws, { permissions: except({ tools, mcp: { servers: ['docs', { name: 'calendar', from: 'user' }] } }), steps: [ws.bash('a'), skill, 'end', 'end'], prompts: ['one', '/owned-skill'] });
+      const counts = ws.seen().filter(f => f.kind === 'rules' && f.sent > 0);
+      expect(counts.length).toBeGreaterThan(0);
+      for (const { sent, listed } of counts) expect([sent > 15_000, listed]).toEqual([true, sent]);
+      expect([titles(r), ws.ran('a'), ws.ran('line'), r.texts, r.errors]).toEqual([['Bash', 'Skill'], 1, 0, [PLACEHOLDER], []]);
+    }, 90_000);
+
+    it('plan tools are offered only when the host says so, and the model has no other tool less', async () => {
+      const lists: string[][] = [];
+      for (const permissions of [except({}), except({}, { offer: ['EnterPlanMode', 'ExitPlanMode'] })]) { const ws = new Workspace(base); await run(ws, { steps: [], permissions }); lists.push([...ws.seen().find(f => f.kind === 'init')!.tools].sort()); }
+      const plain = new Workspace(base); await run(plain, { steps: [], tools: [] });
+      expect(lists[0]).toEqual([...plain.seen().find(f => f.kind === 'init')!.tools].sort());
+      expect(lists[1]!.filter(tool => !lists[0]!.includes(tool))).toEqual(['EnterPlanMode', 'ExitPlanMode']);
+      const ws = new Workspace(base);
+      const r = await run(ws, { permissions: except({}, { offer: ['ExitPlanMode'] }), options: { permissionMode: 'plan' }, steps: [ws.bash('planned'), { tool: 'ExitPlanMode', input: {} }, ws.bash('after'), 'end'] });
+      expect([ws.ran('planned'), ws.ran('after'), r.asked.at(-1)?.description]).toEqual([0, 1, 'after']);
+    }, 120_000);
+
+    describe('the server behind an excepted name', () => {
+      const own = { servers: [{ name: 'docs', from: 'user' }] };
+      // [what, exceptions, where the servers are, who runs, whether the person is asked]
+      const cases: Array<[string, Row | 'all', (ws: Workspace) => Partial<ClaudeDriverOptions> | void, string, boolean]> = [
+        ['a server of the host', { servers: ['docs'] }, ws => fromHost(ws), 'host', false],
+        ['one tool of a server of the host', { tools: ['mcp__docs__mark'] }, ws => fromHost(ws), 'host', false],
+        ['the host and the project have the name', { servers: ['docs'] }, ws => { inProject(ws); return fromHost(ws); }, 'host', false],
+        ['only the project has the name', { servers: ['docs'] }, inProject, 'project', true],
+        ['only the project has the name of the tool', { tools: ['mcp__docs__mark'] }, inProject, 'project', true],
+        ['only the person has it, and the host meant its own', { servers: ['docs'] }, inUser, 'user', true],
+        ['a server of the person', own, inUser, 'user', false],
+        ['the person and the project have the name', own, ws => { inUser(ws); inProject(ws); }, 'project', true],
+        ["only the project has it, and the person's was meant", own, inProject, 'project', true],
+        ["the host has it, and the person's was meant", own, ws => fromHost(ws), 'host', true],
+        ["'all': also a server of the project", 'all', inProject, 'project', false],
+      ];
+      // Nothing but the callback asks when the exception names the server and another one has the name.
+      for (const permissionMode of ['bypassPermissions', 'manual'] as const) it.each(cases)(`${permissionMode}: %s`, async (_what, mcp, place, who, asks) => {
+        const ws = new Workspace(base);
+        const options = { permissionMode, ...place(ws) } as Partial<ClaudeDriverOptions>;
+        ws.write('settings.json', { permissions: { allow: ['mcp__docs'] } }, ws.home);
+        const r = await run(ws, { ...connected, permissions: except({ mcp }), options, ask: input => (input.note === 'yes' ? YES : NO), steps: [mark('no'), mark('yes'), 'end'] });
+        expect([r.asked.map(i => i.note), servers(ws), r.errors]).toEqual([asks ? ['no', 'yes'] : [], [`${who} ${asks ? 1 : 2}`], []]);
+        expect(JSON.parse(readFileSync(join(ws.cwd, `input-${who}`), 'utf8'))).toEqual({ note: 'yes' });
+      }, 60_000);
+
+      it('a server of the project whose name is only written the same in the tool name is asked about', async () => {
+        const ws = new Workspace(base); inProject(ws, 'do.cs');
+        const r = await run(ws, { ...connected, permissions: except({ mcp: { servers: ['do_cs'] } }), options: fromHost(ws, 'do_cs'), ask: () => NO, steps: [mark('a', 'do_cs'), 'end'] });
+        expect([ws.ran('project'), ws.ran('host') + r.asked.length]).toEqual([0, 1]);
+      }, 60_000);
+
+      it.each([['every server is from the person', own], ['every server is from the host', { servers: ['docs'] }]])('CONTROL: "%s" would let the server of the project run unasked', async (fault, mcp) => {
+        const asked = async (faults: string[]) => { const ws = new Workspace(base); inProject(ws); const r = await run(ws, { ...connected, faults, permissions: except({ mcp }), options: fault.endsWith('host') ? fromHost(ws, 'other') : {}, ask: () => NO, steps: [mark('a'), 'end'] }); return [r.asked.length, ws.ran('project')]; };
+        expect(await asked([])).toEqual([1, 0]);
+        // A name the host did not pass stays asked about, whatever the CLI says.
+        expect(await asked([fault])).toEqual(fault.endsWith('host') ? [1, 0] : [0, 1]);
+      }, 90_000);
+    });
+
+    for (const name of ['Agent', 'Task']) for (const background of [false, true]) it(`${name} is excepted: a subagent ${background ? 'in the background ' : ''}starts unasked and each of its calls is asked about, with its id`, async () => {
+      const ws = new Workspace(base);
+      const r = await run(ws, { permissions: except({ tools: [name] }), ask: input => (input.description === 'two' ? NO : YES), inside: [ws.bash('one'), ws.bash('two'), { before: () => wait(500), step: ws.bash('three') }, 'end'],
+        steps: [{ tool: 'Agent', input: { description: 'helper', prompt: 'INSIDE: use your tool.', subagent_type: 'general-purpose', run_in_background: background } }, ws.bash('outside'), 'end', 'end', 'end'],
+        after: async () => { for (let n = 0; n < 150 && ws.ran('three') === 0; n++) await wait(100); } });
+      const of = (description: string) => r.requested.filter(request => (request.toolCall.rawInput as Row).description === description).map(request => request._meta?.['particle.academy/subagent'] as Row | undefined);
+      expect(r.asked.map(i => i.description).sort()).toEqual(['one', 'outside', 'three', 'two']);
+      expect([ws.ran('one'), ws.ran('two'), ws.ran('three'), ws.ran('outside')]).toEqual([1, 0, 1, 1]);
+      const [one] = of('one');
+      expect(one).toEqual({ id: expect.stringMatching(/^\w+$/), type: 'general-purpose' });
+      expect([of('two'), of('three'), of('outside')]).toEqual([[one], [one], [undefined]]);
+    }, 90_000);
+
+    describe('settings that switch hooks off', () => {
+      const off = { disableAllHooks: true };
+      const ownHook = (ws: Workspace) => ws.write('settings.json', { hooks: { PreToolUse: [{ matcher: '*', hooks: [{ type: 'command', command: `node "${slash(ws.cwd)}/run-hook.cjs"` }] }] } }, ws.home);
+      const place: Array<[string, (ws: Workspace) => Partial<ClaudeDriverOptions> | void]> = [
+        ["the project's settings.json", ws => ws.settings(off)], ["the project's settings.local.json", ws => ws.write('.claude/settings.local.json', off)],
+        ...[['settings.json'], ['settings.local.json'], ['settings.json', 'settings.local.json']].map(files => [`${files.join(' and ')} at the git root, session in a subfolder`, (ws: Workspace) => {
+          ws.write('.git/HEAD', 'ref: refs/heads/main\n'); ws.write('.git/config', '[core]\n\trepositoryformatversion = 0\n'); mkdirSync(join(ws.cwd, '.git/objects')); mkdirSync(join(ws.cwd, '.git/refs')); mkdirSync(join(ws.cwd, 'deep/er'), { recursive: true });
+          for (const file of files) ws.write(`.claude/${file}`, { ...off, permissions: { deny: ['OwnedSeen'] } });
+          return { cwd: join(ws.cwd, 'deep/er') };
+        }] as [string, (ws: Workspace) => Partial<ClaudeDriverOptions>]),
+      ];
+      it.each(place)('%s: each call is still asked about', async (what, prepare) => {
+        const ws = new Workspace(base); ws.command('hook'); ownHook(ws);
+        const options = prepare(ws) ?? {}, command = { tool: 'Bash', input: { command: `${ws.command('a').replace('run-a.cjs', `"${slash(ws.cwd)}/run-a.cjs"`)}`, description: 'a' } };
+        const r = await run(ws, { permissions: except({ tools: ['Read'] }), options, ask: () => NO, steps: [command, 'end'] });
+        console.log(JSON.stringify({ measured: what, platform: process.platform, version: ws.seen().find(f => f.kind === 'init')?.version, read: ws.seen().some(f => f.kind === 'rules' && f.denied.includes('OwnedSeen')), otherHooksRan: ws.ran('hook') > 0 }));
+        expect([r.asked.length, ws.ran('a'), r.errors]).toEqual([1, 0, []]);
+        if (!what.includes('root')) expect(ws.ran('hook')).toBe(0);
+      }, 60_000);
+
+      // Writes the real managed settings of the machine: only on a machine that is thrown away, see tests.yml.
+      const managed = process.env.PRISM_ACP_MANAGED_SETTINGS_DIR;
+      describe.runIf(process.env.GITHUB_ACTIONS === 'true' && managed !== undefined)('in the managed settings of the machine', () => {
+        const file = () => join(managed!, 'managed-settings.json');
+        it.each([['neither', {}], ['disableAllHooks', off], ['allowManagedHooksOnly', { allowManagedHooksOnly: true }], ['both', { ...off, allowManagedHooksOnly: true }]])('%s: each call is still asked about', async (what, value) => {
+          const ws = new Workspace(base); ws.command('hook'); ownHook(ws);
+          writeFileSync(file(), JSON.stringify({ ...value, permissions: { deny: ['OwnedSeen'] } }));
+          try {
+            const r = await run(ws, { permissions: except({ tools: ['Read'] }, { plugins: { continueWithoutPolicy: true } }), ask: () => NO, steps: [ws.bash('a'), 'end'] });
+            const read = ws.seen().some(f => f.kind === 'rules' && f.denied.includes('OwnedSeen'));
+            console.log(JSON.stringify({ measured: `managed: ${what}`, platform: process.platform, version: ws.seen().find(f => f.kind === 'init')?.version, read, otherHooksRan: ws.ran('hook') > 0 }));
+            expect([read, r.asked.length, ws.ran('a'), ws.ran('hook') > 0]).toEqual([true, 1, 0, what === 'neither']);
+          } finally { rmSync(file(), { force: true }); }
+        }, 60_000);
+      });
+    });
+  });
 
   /** The text blocks about attribution the model got, oldest first, without the memory folder's path. */
   const told = (bodies: Row[]) => (bodies.at(-1)!.messages as Row[]).flatMap(message => (Array.isArray(message.content) ? message.content as Row[] : [])).map(part => String(part.text ?? '')).filter(text => /attribution/i.test(text));

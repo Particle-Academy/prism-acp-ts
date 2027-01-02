@@ -28,7 +28,8 @@ import { isValidCliSessionId } from '../session-id.js';
 import { randomBytes, randomUUID } from 'node:crypto';
 import type { PermissionOutcome, PermissionRequest, ProblemDetail, StartFailure } from '../acp/agent.js';
 export type { ProblemDetail, StartFailure } from '../acp/agent.js';
-import { APPROVAL_CLAUDE_VERSION, ClaudeApprovals, ShellLinesError, approvalCliVersion, approvalHooks, approvalSettingsRequest, approvalShellLines, approvalTools, approvalWaitSeconds, approvalWithheldTools, type ShellLines } from './approvals.js';
+import { APPROVAL_CLAUDE_VERSION, ClaudeApprovals, ShellLinesError, approvalCliVersion, approvalHooks, approvalSettingsRequest, approvalShellLines, approvalWaitSeconds, type ShellLines } from './approvals.js';
+import { approvalWithheldTools, everyToolExcept, namedTools, type ApprovalScope, type OfferedTool, type ToolsExcept } from './approval-scope.js';
 import { NdjsonFramer, encodeLine } from '../ndjson.js';
 import { ModelListError, claudeModelsOf, type SessionModelState } from '../models.js';
 import { ShellLinesSwitch } from './shell-lines.js';
@@ -139,10 +140,21 @@ export interface ClaudeDriverOptions {
    * Ask a person before these tools run (issue #1): each matching call raises `onRequestPermission`, the same request
    * CodexDriver raises, and runs only on an explicit "allow once", with the input the request carried. The
    * questions travel on the CLI's own control stream; anything but an explicit allow denies. Tool names are single
-   * identifiers (`Bash`, `WebFetch`, `Write`, ...). Requires Claude Code 2.1.310 or later.
+   * identifiers (`Bash`, `WebFetch`, `Write`, ...). Give either `tools` or `toolsExcept`. Requires Claude Code 2.1.310 or
+   * later.
    */
-  readonly permissionPrompts?: {
+  readonly permissionPrompts?: ({
+    /** The tools that are asked about. */
     readonly tools: readonly string[];
+    readonly toolsExcept?: undefined;
+    readonly offer?: undefined;
+  } | {
+    readonly tools?: undefined;
+    /** Every tool is asked about except these, future and MCP tools included. An excepted tool follows the person's own rules. */
+    readonly toolsExcept: ToolsExcept;
+    /** Hand these to the model as well; they are asked about. Left out, the model does not have them. */
+    readonly offer?: readonly OfferedTool[];
+  }) & {
     /** @deprecated Accepted and checked for shape, otherwise ignored. */
     readonly nodePath?: string;
     /** Approval deadline in seconds (1–86400); default 86400. Expiry denies the call. */
@@ -318,7 +330,7 @@ export function claudeArgs(options: ClaudeDriverOptions, mcpConfigPath?: string,
   if (allowedTools.length > 0) args.push('--allowed-tools', ...allowedTools);
   // The host answers the CLI's permission requests on the control stream and sees when other hooks start and end.
   const prompts = options.permissionPrompts;
-  const denied = [...disallowedTools, ...(prompts === undefined ? [] : approvalWithheldTools(prompts.tools))];
+  const denied = [...disallowedTools, ...(prompts === undefined ? [] : prompts.tools === undefined ? approvalWithheldTools(prompts.offer ?? []) : approvalWithheldTools(prompts.tools))];
   if (denied.length > 0) args.push('--disallowed-tools', ...denied);
   if (prompts !== undefined) args.push('--include-hook-events', '--permission-prompt-tool', 'stdio', '--managed-settings', pluginPolicyJson(guard, (shellLines ?? prompts.shellLines) !== 'run'));
   if (((options.mcpServers?.length ?? 0) > 0 || restricted) && mcpConfigPath === undefined) {
@@ -330,6 +342,14 @@ export function claudeArgs(options: ClaudeDriverOptions, mcpConfigPath?: string,
   args.push('--settings', settingsPath ?? claudeForcedSettingsJson(settings));
 
   return args;
+}
+
+/** The tools a session asks about. Checked and worked out once, before the CLI starts. */
+function approvalScope(prompts: NonNullable<ClaudeDriverOptions['permissionPrompts']>, hostServers: readonly string[]): ApprovalScope {
+  if ((prompts.tools === undefined) === (prompts.toolsExcept === undefined)) throw new Error('permissionPrompts needs either tools or toolsExcept');
+  if (prompts.toolsExcept !== undefined) return everyToolExcept(prompts.toolsExcept, prompts.offer, hostServers);
+  if (prompts.offer !== undefined) throw new Error('permissionPrompts.offer belongs to toolsExcept; with tools, name the tool there');
+  return namedTools(prompts.tools!);
 }
 
 /** The settings a launch adds beside the forced ones. */
@@ -753,6 +773,8 @@ export class ClaudeDriver {
   /** The private launch settings file; null when the launch needs none. */
   #settingsDirectory: string | null = null;
   #settingsPath: string | null = null;
+  /** Which tools are asked about; null without `permissionPrompts`. */
+  #scope: ApprovalScope | null = null;
   /** The open questions and approvals of this session (issue #1); null without `permissionPrompts`. */
   #approvals: ClaudeApprovals | null = null;
   #approvalVersion: string | null = null;
@@ -816,7 +838,6 @@ export class ClaudeDriver {
     }
     let plugins: PluginPermissions = {};
     if (options.permissionPrompts !== undefined) {
-      approvalTools(options.permissionPrompts.tools);
       approvalWaitSeconds(options.permissionPrompts.timeoutSeconds);
       plugins = pluginPermissions(options.permissionPrompts.plugins);
       this.#lines = new ShellLinesSwitch(approvalShellLines(options.permissionPrompts.shellLines), {
@@ -831,7 +852,8 @@ export class ClaudeDriver {
       if (options.credentials?.mode === 'apiKey') throw new Error('configDir cannot be combined with API-key credentials, which bring their own home');
     }
     this.#mcpServers = readMcpServers(options.mcpServers);
-    this.#options = { ...options, ...(options.binaryArgs === undefined ? {} : { binaryArgs: Object.freeze([...options.binaryArgs]) }), allowedTools, disallowedTools, appendSystemPromptFile, pluginDirs, attribution, ...(settingSources === undefined ? {} : { settingSources }), ...(options.permissionPrompts === undefined ? {} : { permissionPrompts: { ...options.permissionPrompts, tools: [...options.permissionPrompts.tools], plugins } }), mcpServers: this.#mcpServers, disabledMcpServers: readDisabledMcpServers(options.disabledMcpServers, this.#mcpServers) };
+    if (options.permissionPrompts !== undefined) this.#scope = approvalScope(options.permissionPrompts, this.#mcpServers.map(server => server.name));
+    this.#options = { ...options, ...(options.binaryArgs === undefined ? {} : { binaryArgs: Object.freeze([...options.binaryArgs]) }), allowedTools, disallowedTools, appendSystemPromptFile, pluginDirs, attribution, ...(settingSources === undefined ? {} : { settingSources }), ...(options.permissionPrompts === undefined ? {} : { permissionPrompts: { ...options.permissionPrompts, ...(options.permissionPrompts.tools === undefined ? { offer: [...options.permissionPrompts.offer ?? []] } : { tools: [...options.permissionPrompts.tools] }), plugins } as ClaudeDriverOptions['permissionPrompts'] }), mcpServers: this.#mcpServers, disabledMcpServers: readDisabledMcpServers(options.disabledMcpServers, this.#mcpServers) };
     if (options.processTree?.windowsStdio === 'local-pipes' && ((!restricted && this.#mcpServers.length > 0) || options.permissionPrompts !== undefined || this.#options.disabledMcpServers!.length > 0)) {
       throw new ProcessTreeError('LOCAL transport does not support generated Claude MCP configuration or permission hooks');
     }
@@ -955,7 +977,7 @@ export class ClaudeDriver {
       const prompts = this.#options.permissionPrompts;
       if (prompts !== undefined) {
         this.#approvals = new ClaudeApprovals({
-          tools: prompts.tools,
+          tools: this.#scope!,
           ...(prompts.timeoutSeconds === undefined ? {} : { timeoutSeconds: prompts.timeoutSeconds }),
           send: (frame) => {
             const stdin = this.#io?.stdin;
@@ -1015,7 +1037,7 @@ export class ClaudeDriver {
     const prompts = this.#options.permissionPrompts;
     this.#models = this.#control({
       subtype: 'initialize',
-      ...(prompts === undefined ? {} : { hooks: approvalHooks(prompts.tools, prompts.timeoutSeconds) }),
+      ...(prompts === undefined ? {} : { hooks: approvalHooks(this.#scope!, prompts.timeoutSeconds) }),
     }).then(async (response) => {
       // The control_response's `response` is the envelope ({ subtype, request_id, response }); the models are inside.
       if (this.#options.nativeTools === 'none' && (this.#approvalFailure !== null || this.#approvalStopped)) throw new ModelListError('restricted Claude initialization has stopped');
@@ -1165,7 +1187,7 @@ export class ClaudeDriver {
 
   /** Send the approval settings and wait for the CLI's confirmation. */
   async #sendSettings(shellLines: ShellLines, timeoutMs: number): Promise<void> {
-    const response = await this.#control(approvalSettingsRequest(this.#options.permissionPrompts!.tools, shellLines), timeoutMs);
+    const response = await this.#control(approvalSettingsRequest(this.#scope!, shellLines), timeoutMs);
     if (response.subtype !== 'success') throw new ShellLinesError('shell_lines_refused', 'the Claude CLI refused the approval settings');
     if (shellLines === 'block' && !await this.#shellLinesHeld()) throw new ShellLinesError('shell_lines_unavailable', 'shell lines cannot be blocked in this session');
   }

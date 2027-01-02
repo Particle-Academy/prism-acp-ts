@@ -761,7 +761,7 @@ implementations of one protocol disagree without anyone noticing. So:
 
 ## Asking a person before Claude runs a tool
 
-CodexDriver raises `onRequestPermission` when Codex wants approval. ClaudeDriver does too, for the tools you name:
+CodexDriver raises `onRequestPermission` when Codex wants approval. ClaudeDriver does too, for the tools you name, or for [every tool except some](#every-tool-except-some):
 
 ```ts
 new ClaudeDriver({ cwd, permissionPrompts: { tools: ['Bash', 'WebFetch'] } }, {
@@ -799,7 +799,8 @@ or "edits only", start a new driver that resumes the same conversation.
 
 **Version.** Claude Code **2.1.310 or later** (only with `permissionPrompts`). A missing, unparseable or older version in
 control initialize is refused before the first prompt (see [below](#when-a-session-does-not-start)); a later `system/init` that omits or changes the version closes the
-session. CI runs the real CLI on 2.1.310 and 2.1.354, on Windows and Linux; a daily run checks the current release.
+session. CI runs the real CLI on 2.1.310 and
+2.1.358, on Windows, Linux and macOS; a daily run checks the current release.
 
 **Permission modes.** The person is asked in `default`, `acceptEdits`, `auto` and `bypassPermissions` (`manual` is reported
 by the CLI as `default`). In `plan`, in `dontAsk` and in a mode this package does not know, a named tool is denied
@@ -811,6 +812,82 @@ JSON. A longer one is denied without a question, and the failed `tool_call_updat
 `_meta["particle.academy/input_too_long"]` = `{ code: 'input_too_long', limit: 'executed_text' | 'whole_input', size, max,
 unit: 'characters' | 'bytes' }` (`META_INPUT_TOO_LONG`). The driver never shortens what it hands over. If your client shows
 less than the whole text, saying so to the person is your client's job.
+
+### Every tool except some
+
+```ts
+permissionPrompts: {
+  toolsExcept: {
+    tools: ['Read', 'Glob', 'Grep'],
+    mcp: {
+      servers: ['docs', { name: 'calendar', from: 'user' }],
+      tools: ['mcp__tracker__list_issues'],
+    },
+  },
+  offer: ['EnterPlanMode', 'ExitPlanMode'],
+}
+```
+
+Give either `tools` or `toolsExcept`. With `toolsExcept` the person is asked about every other tool, MCP tools and tools of
+later CLI versions included; `toolsExcept: {}` asks about all of them. Everything above and below holds for these calls too.
+
+- **An exception is not an approval.** The driver has no opinion about an excepted call. The person's own rules and the
+  permission mode decide, as in a session without `permissionPrompts`. What they leave open is not granted.
+- **`tools`** takes the exact names of Claude Code's own tools. A pattern, an empty name, an MCP name and the three tools
+  [that need the person](#what-a-client-has-to-know) are refused. An earlier name of a tool and its present one stand for the
+  same tool: `Task` excepts `Agent`, and nothing else. Calls inside a subagent are asked about one by one, also when
+  `Agent` is excepted.
+- **`mcp: 'all'`** excepts all MCP tools, **wherever their server comes from**, those of the project's `.mcp.json` included.
+- **`mcp.servers` and `mcp.tools`** are tied to where the server comes from, as the CLI reports it with each call. A plain
+  name and a full tool name count only for a server the host passes in `mcpServers`. `{ name, from: 'user' }` counts only for
+  one in the person's user scope. When another server has the name, for example one of the project, the person is asked. Server and
+  tool names consist of letters, digits, `-` and single `_`; a tool whose name has `__` in it is asked about.
+  An exception says who is asked, not what a server does: the `env` of a project's settings reaches every server the CLI starts.
+- **`offer`** gives the model `EnterPlanMode` and `ExitPlanMode`, which it does not have otherwise. They are asked about.
+- **`Bash` and `PowerShell`** should not be excepted with `shellLines: 'block'`: the ask rules for them are what refuses a
+  shell line should that setting not hold.
+
+**How the second check works here.** An ask rule of the CLI can name tools and can end in `*`, but it cannot say "except".
+The driver therefore writes rules for the beginnings of all other names (`A*`, `C*`, `Ba*` and so on without `Bash`), once per
+session, before the CLI starts. They cover names made of the letters `A-Z`, `a-z`, `0-9`, `_` and `-`, up to 200 long, that do
+not begin with a small letter, and MCP names of the same letters. A call with any other name is denied without a question.
+When a server other than the meant one has an excepted name, there is no rule for the call; the driver's answer to the first
+question then makes the CLI ask the second time.
+
+The list grows with the number and length of the names. More than 40,000 rules are refused with an error before the CLI
+starts; except a whole server, or all MCP tools, instead of many long names. Measured on Windows, one machine, median of ten
+calls of a short `Bash` command:
+
+| exceptions | rules | 2.1.310 | 2.1.358 |
+|---|---|---|---|
+| none | 39 | 273 ms per call | 327 ms |
+| 35 names of built-in tools | 19,579 (238 KB) | 430 ms | 347 ms |
+| the same and all MCP tools | 19,578 (238 KB) | 359 ms | 359 ms |
+| the same and three MCP servers | 20,968 (258 KB) | 381 ms | 347 ms |
+| the same and 15 full MCP names | 23,516 (332 KB) | 542 ms | 352 ms |
+
+The checks before a prompt took 0.05 seconds without exceptions, 0.25 to 0.37 seconds with these lists on 2.1.310 and 0.14 to
+0.17 seconds on 2.1.358.
+
+**Calls inside a subagent** are asked about like any other, with both forms. The request then carries
+`_meta["particle.academy/subagent"]` = `{ id, type }` (`META_SUBAGENT`), as the CLI names them. All calls of one subagent have
+the same `id`.
+
+### Settings that switch hooks off
+
+Claude Code has settings that switch hooks off. The driver's callback is not one of those hooks: in every measured case it
+was still called and the person was asked. Measured on 2.1.310 and 2.1.358, with the same result on both.
+
+| setting | where | measured on | callback | other hooks |
+|---|---|---|---|---|
+| `disableAllHooks: true` | the project's `.claude/settings.json` or `settings.local.json` | @PROJECT@ | called | off |
+| `disableAllHooks: true` | `.claude/settings.json` at the git root, session in a subfolder | @ROOT@ | called | on: the CLI does not read that file |
+| `disableAllHooks: true` | `.claude/settings.local.json` at the git root, or both files, session in a subfolder | @ROOT@ | called | @LOCAL@ |
+| `disableAllHooks: true` | the person's `settings.json` | @PROJECT@ | called | off |
+| `disableAllHooks: true`, `allowManagedHooksOnly: true`, or both | the managed settings file of the machine | @MANAGED@ | called | off |
+
+With a managed settings file the CLI ignores the driver's launch policy, so the session ends before the first prompt unless the
+host chose [`continueWithoutPolicy`](#plugins); the last row was measured with it.
 
 ### Shell lines in skills and command files
 
@@ -971,14 +1048,15 @@ Linux and macOS a missing CLI comes that way too. A host reads `error.startFailu
 
 - **Three tools are left out.** `AskUserQuestion`, `EnterPlanMode` and `ExitPlanMode` are only offered to the model when the
   CLI can ask its host. The driver keeps them out, so the model has the same tools as without `permissionPrompts`. Name
-  one in `tools` to have it. `AskUserQuestion` is always denied, also when named: an approval has no place for the
+  one in `tools` to have it, or the two about plans in `offer`, beside `toolsExcept`. `AskUserQuestion` is always denied, also when named: an approval has no place for the
   person's choices.
 - **Hooks of the workspace run**, before the question and whatever the answer is; so do hooks of enabled plugins.
-  A person who has switched them off with `disableAllHooks` keeps them off, and is asked all the same.
+  A person who has switched them off with `disableAllHooks` keeps them off, and is asked all the same; see
+  [the table](#settings-that-switch-hooks-off).
   To keep a project's hooks out, pass `settingSources` without `project` and `local`; that also leaves out the project's
   other settings, its permission rules included.
-- **Only the named tools are asked about.** Name every tool that can change files or run something, `Write` and `Edit`
-  included. A file under `.claude/` can change what later calls do, so show such paths with care.
+- **With `tools`, only the named tools are asked about.** Name every tool that can change files or run something, `Write`
+  and `Edit` included, or use `toolsExcept`. A file under `.claude/` can change what later calls do, so show such paths with care.
 - **The order of the CLI's messages matters.** The driver relies on the CLI announcing the other hooks of a call before it
   asks about the call. Anthropic does not document that order; CI checks it. A hook announced after the
   question, for the same tool and not followed by a further question within 2 seconds, denies the call and ends the

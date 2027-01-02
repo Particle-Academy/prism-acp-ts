@@ -1,17 +1,23 @@
 import { randomBytes } from 'node:crypto';
 import type { PermissionOutcome, PermissionRequest } from '../acp/agent.js';
+import { META_SUBAGENT } from '../meta.js';
 import { ALLOW_ONCE_OR_DENY, permissionDecision } from '../permissions.js';
+import { namedTools, type ApprovalScope } from './approval-scope.js';
 
 /**
  * PERMISSION PROMPTS FOR CLAUDE (issue #1): a person approves a tool call before it runs, as CodexDriver already
  * allows. Everything travels on the CLI's own stdin and stdout.
  *
- *  1. The control `initialize` request registers a PreToolUse callback for the named tools (`onFailure: 'block'`).
+ *  1. The control `initialize` request registers a PreToolUse callback for the tools in scope (`onFailure: 'block'`).
  *  2. The callback waits until the other PreToolUse hooks announced for the call have ended, takes the input they leave
  *     behind as the final one, and asks the person about that input.
  *  3. A yes is stored by the call's id with the input that was shown. The callback answers `ask` with that input.
  *  4. An ask rule for the same tools makes the CLI ask the host once more (`can_use_tool`). Only a stored id is allowed,
  *     once, and always with the stored input.
+ *
+ * Which tools those are is the {@link ApprovalScope}: the named ones, or every tool except the named ones. In the second
+ * form the callback sees every call and has no opinion about an excepted one. An MCP tool whose name is excepted, but
+ * whose server is not the one the host meant, has no ask rule; the callback's `ask` brings the CLI to step 4 all the same.
  *
  * With `shellLines: 'run'` there is no ask rule and step 3 answers `allow`; see the README for what that leaves out.
  * Measured on claude-code 2.1.310 and 2.1.354.
@@ -23,6 +29,11 @@ export interface HookInput {
   readonly tool_input?: unknown;
   readonly tool_use_id?: unknown;
   readonly permission_mode?: unknown;
+  /** Only for an MCP tool: the server's name as configured, and where the CLI has it from. */
+  readonly mcp_server?: unknown;
+  /** Only inside a subagent. */
+  readonly agent_id?: unknown;
+  readonly agent_type?: unknown;
   readonly [key: string]: unknown;
 }
 
@@ -85,36 +96,14 @@ export function approvalShellLines(value: unknown): ShellLines {
   return value;
 }
 
-/** A tool name that could widen the callback's matcher (a regex) is refused. */
-const TOOL_NAME = /^[A-Za-z][A-Za-z0-9_]*$/;
-
-/**
- * Earlier names of tools of the CLI. A call, its hooks and `can_use_tool` carry the present name, whichever the model used.
- * There are two kinds. Names the CLI rewrites in a rule, found by giving every name in the files of 2.1.310 and 2.1.354 as
- * an ask rule and reading back the CLI's list: all but the last pair, the same on both, except `ProposeGoal`, which only
- * 2.1.354 rewrites. And aliases a tool declares, which count for a call and not for a rule: `RunWorkflow` is the only one
- * that is not of the first kind as well. Found by reading the declarations in the file of 2.1.310, whose code is readable,
- * and by letting a model call every one of those names on both. The list can be incomplete: a tool that was not available
- * in those sessions can have an alias on 2.1.354 that neither way shows.
- */
-const RENAMED_TOOLS: ReadonlyMap<string, string> = new Map([
-  ['Task', 'Agent'], ['KillShell', 'TaskStop'], ['KillBash', 'TaskStop'], ['ListPeers', 'ListAgents'], ['Brief', 'SendUserMessage'], ['ProposeGoal', 'SetGoal'],
-  ['ListMcpResources', 'ListMcpResourcesTool'], ['ReadMcpResource', 'ReadMcpResourceTool'], ['ReadMcpResourceDir', 'ReadMcpResourceDirTool'],
-  ['RunWorkflow', 'Workflow'],
-]);
-
-/** The tools that are asked about: those the host names, and the present name of each that was renamed. Each once. */
-export function approvalTools(tools: readonly string[]): readonly string[] {
-  if (!Array.isArray(tools) || tools.length === 0) throw new Error('permission prompts need at least one tool name');
-  for (const t of tools) if (typeof t !== 'string' || !TOOL_NAME.test(t)) throw new Error(`refusing tool name ${JSON.stringify(t)}: a tool name is a single identifier`);
-  return Object.freeze([...new Set([...tools, ...tools.flatMap(tool => RENAMED_TOOLS.get(tool) ?? [])])]);
-}
+const scopeOf = (tools: readonly string[] | ApprovalScope): ApprovalScope => ('verdict' in tools ? tools : namedTools(tools));
 
 /** The `hooks` of the control `initialize` request. The CLI's own limit lies behind ours, so our denial comes first. */
-export function approvalHooks(tools: readonly string[], timeoutSeconds?: number): Record<string, unknown> {
+export function approvalHooks(tools: readonly string[] | ApprovalScope, timeoutSeconds?: number): Record<string, unknown> {
+  const { matcher } = scopeOf(tools);
   return {
     PreToolUse: [{
-      matcher: approvalTools(tools).join('|'),
+      ...(matcher === undefined ? {} : { matcher }),
       hookCallbackIds: [APPROVAL_CALLBACK_ID],
       timeout: approvalWaitSeconds(timeoutSeconds) + 5,
       onFailure: 'block',
@@ -124,7 +113,7 @@ export function approvalHooks(tools: readonly string[], timeoutSeconds?: number)
 
 /**
  * The control request with this package's settings; they hold from the next call on. Its values are constants and the
- * host's tool names, never anything a call, a hook or a file supplied. null takes a value back.
+ * host's tool names, or what follows from them, never anything a call, a hook or a file supplied. null takes a value back.
  *
  * The sandbox value belongs to both settings: a command in Claude's sandbox is a tool call like any other, and a person
  * decides about it. The PreToolUse callback is what asks; this value is defence in depth. For a command in the sandbox it
@@ -134,13 +123,13 @@ export function approvalHooks(tools: readonly string[], timeoutSeconds?: number)
  * and the command did not run. As shipped (forced false) a no was honoured in all eight cells on both CLIs, sixteen runs per
  * CLI, two per cell.
  */
-export function approvalSettingsRequest(tools: readonly string[], shellLines: ShellLines): Record<string, unknown> {
+export function approvalSettingsRequest(tools: readonly string[] | ApprovalScope, shellLines: ShellLines): Record<string, unknown> {
   const block = shellLines === 'block';
   return {
     subtype: 'apply_flag_settings',
     settings: {
       disableSkillShellExecution: block ? true : null,
-      permissions: block ? { ask: [...approvalTools(tools)] } : null,
+      permissions: block ? { ask: scopeOf(tools).rules } : null,
       sandbox: { autoAllowBashIfSandboxed: false },
     },
   };
@@ -162,11 +151,13 @@ export function permissionRequestFor(input: HookInput): PermissionRequest {
       rawInput: input.tool_input ?? null,
     },
     options: ALLOW_ONCE_OR_DENY,
+    ...(typeof input.agent_id === 'string' && input.agent_id !== '' ? { _meta: { [META_SUBAGENT]: { id: input.agent_id, type: typeof input.agent_type === 'string' ? input.agent_type : null } } } : {}),
   };
 }
 
-/** Every answer this driver can give the CLI about a call. There is no empty one. */
+/** Every answer this driver can give the CLI about a call. Only 'none' is empty: it leaves an excepted call to the person's rules. */
 export type ApprovalAnswer =
+  | { readonly to: 'callback'; readonly decision: 'none' }
   | { readonly to: 'callback'; readonly decision: 'deny'; readonly reason: string }
   | { readonly to: 'callback'; readonly decision: 'ask' | 'allow'; readonly reason: string; readonly input: Record<string, unknown> }
   | { readonly to: 'permission'; readonly decision: 'deny'; readonly reason: string; readonly toolUseId?: string }
@@ -179,6 +170,7 @@ export function approvalAnswerFrame(requestId: string, answer: ApprovalAnswer): 
   const hook = (permissionDecision: 'allow' | 'ask' | 'deny', permissionDecisionReason: string, updatedInput?: Record<string, unknown>) =>
     success({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision, permissionDecisionReason, ...(updatedInput === undefined ? {} : { updatedInput }) } });
   if (answer.to === 'callback') {
+    if (answer.decision === 'none') return success({});
     if ((answer.decision === 'ask' || answer.decision === 'allow') && isRecord(answer.input)) return hook(answer.decision, answer.reason, answer.input);
     return hook('deny', answer.decision === 'deny' && answer.reason ? answer.reason : NO_APPROVAL);
   }
@@ -187,15 +179,6 @@ export function approvalAnswerFrame(requestId: string, answer: ApprovalAnswer): 
     return success({ behavior: 'deny', message: answer.decision === 'deny' && answer.reason ? answer.reason : NO_APPROVAL, ...(answer.toolUseId === undefined ? {} : { toolUseID: answer.toolUseId }) });
   }
   return { type: 'control_response', response: { subtype: 'error', request_id: requestId, error: 'this host does not answer this request' } };
-}
-
-/**
- * Tools the CLI offers only to a host that answers `can_use_tool`. They stay out of the model's list, as without
- * permission prompts, unless the host names them in `permissionPrompts.tools`.
- */
-const HOST_ONLY_TOOLS = ['AskUserQuestion', 'EnterPlanMode', 'ExitPlanMode'] as const;
-export function approvalWithheldTools(tools: readonly string[]): readonly string[] {
-  return HOST_ONLY_TOOLS.filter(tool => !tools.includes(tool));
 }
 
 const NO_APPROVAL = 'No valid approval was received; the tool call is blocked.';
@@ -235,7 +218,7 @@ interface Call {
 }
 
 export interface ClaudeApprovalsOptions {
-  readonly tools: readonly string[];
+  readonly tools: readonly string[] | ApprovalScope;
   readonly timeoutSeconds?: number;
   /** Write one frame to the CLI. */
   readonly send: (frame: Record<string, unknown>) => void;
@@ -253,7 +236,7 @@ export interface ClaudeApprovalsOptions {
 /** The approvals of one session: which calls are open, which were approved and with which input. */
 export class ClaudeApprovals {
   readonly #options: ClaudeApprovalsOptions;
-  readonly #tools: ReadonlySet<string>;
+  readonly #scope: ApprovalScope;
   readonly #wait: number;
   readonly #calls = new Map<string, Call>();
   /** Ids that were asked about once are never asked about again. */
@@ -266,7 +249,7 @@ export class ClaudeApprovals {
 
   constructor(options: ClaudeApprovalsOptions) {
     this.#options = options;
-    this.#tools = new Set(approvalTools(options.tools));
+    this.#scope = scopeOf(options.tools);
     this.#wait = approvalWaitSeconds(options.timeoutSeconds) * 1000;
   }
 
@@ -330,7 +313,7 @@ export class ClaudeApprovals {
   #announced(id: string, name: unknown): void {
     if (this.#closed || this.#hooks.has(id)) return;
     const tool = typeof name === 'string' && name.startsWith('PreToolUse:') ? name.slice('PreToolUse:'.length) : '';
-    if (!this.#tools.has(tool)) return;
+    if (!this.#scope.includes(tool)) return;
     const hook: Announced = { tool, at: ++this.#sequence, call: null, ended: false, output: undefined, claim: null };
     this.#hooks.set(id, hook);
     if ([...this.#calls.values()].some(call => call.tool === tool)) this.#watch(hook);
@@ -377,12 +360,20 @@ export class ClaudeApprovals {
     for (const [, hook] of mine) if (hook.claim !== null) clearTimeout(hook.claim);
     const refuse = (reason: string) => { for (const [key] of mine) this.#hooks.delete(key); deny(reason); this.#explained(); };
 
-    if (request.callback_id !== APPROVAL_CALLBACK_ID || typeof tool !== 'string' || !this.#tools.has(tool) || !isRecord(input.tool_input)
+    if (request.callback_id !== APPROVAL_CALLBACK_ID || typeof tool !== 'string' || !this.#scope.includes(tool) || !isRecord(input.tool_input)
       || typeof id !== 'string' || id === '' || (request.tool_use_id !== undefined && request.tool_use_id !== id)) return refuse(NO_APPROVAL);
     if (this.#closed || !this.#options.ready()) return refuse(ENDED);
     if (this.#used.has(id)) return refuse('This tool call was already decided; the tool call is blocked.');
     // Its yes would be an answer without the person's choices.
     if (tool === 'AskUserQuestion') return refuse('A permission prompt cannot answer a question to the person; the tool call is blocked.');
+    const verdict = this.#scope.verdict(tool, input.mcp_server);
+    if (verdict === 'uncovered') return refuse('Nobody can be asked about a tool with this name; the tool call is blocked.');
+    if (verdict === 'exempt') {
+      for (const [key] of mine) this.#hooks.delete(key);
+      this.#send(requestId, { to: 'callback', decision: 'none' });
+      this.#explained();
+      return;
+    }
     if (!ASKING_MODES.has(input.permission_mode) && !(tool === 'ExitPlanMode' && input.permission_mode === 'plan')) return refuse(typeof input.permission_mode === 'string'
       ? `Tool calls that need approval do not run in permission mode ${JSON.stringify(input.permission_mode.slice(0, 40))}.`
       : 'The permission mode of this call is unknown; the tool call is blocked.');
@@ -440,8 +431,8 @@ export class ClaudeApprovals {
     const id = request.tool_use_id;
     const tool = typeof request.tool_name === 'string' && /^[\w-]{1,200}$/.test(request.tool_name) ? request.tool_name : 'this tool';
     const deny = (reason: string) => this.#send(requestId, { to: 'permission', decision: 'deny', reason, ...(typeof id === 'string' ? { toolUseId: id } : {}) });
-    if (!this.#tools.has(tool)) return deny(`Claude requested permissions to use ${tool}, but you haven't granted it yet.`);
     const call = typeof id === 'string' ? this.#calls.get(id) : undefined;
+    if (call === undefined && this.#scope.verdict(tool, request.mcp_server) !== 'ask') return deny(`Claude requested permissions to use ${tool}, but you haven't granted it yet.`);
     if (call === undefined || call.state !== 'approved' || call.tool !== tool || call.second !== null || this.#closed || !this.#options.ready()) return deny(NO_APPROVAL);
     call.second = requestId;
     this.#allow(call);
