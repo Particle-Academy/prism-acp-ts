@@ -521,6 +521,56 @@ else if(m.id!==undefined)say(m.id,{});});`);
       expect([of('two'), of('three'), of('outside')]).toEqual([[one], [one], [undefined]]);
     }, 90_000);
 
+    for (const form of ['tools', 'toolsExcept'] as const) for (const shellLines of ['block', 'run'] as const) describe(`a session goes on whatever becomes of its calls: ${form}, shell lines '${shellLines}'`, () => {
+      const permissions = form === 'tools' ? { tools: ['Bash', 'Write', 'Agent', 'Skill', 'ToolSearch', 'TaskCreate', 'mcp__docs__mark'], shellLines } : except({ tools: ['Read', 'Edit', 'Agent'], mcp: 'all' }, { shellLines });
+      const ask = (input: Row) => (input.description === 'no' ? NO : YES);
+
+      it('asked, denied, unasked, refused by a rule, with a wrong input, of an unknown tool, of an MCP server, of the CLI itself', async () => {
+        for (const permissionMode of ['bypassPermissions', 'manual'] as const) {
+          const ws = new Workspace(base); ws.skillWithLine('line'); ws.write('note.txt', 'owned note');
+          ws.write('settings.json', { permissions: { allow: ['Read'], deny: ['Edit'] } }, ws.home);
+          const note = slash(join(ws.cwd, 'note.txt'));
+          const r = await run(ws, { ...connected, permissions, options: { permissionMode, ...fromHost(ws) }, ask, steps: [
+            ws.bash('yes'), ws.bash('no'), { tool: 'Read', input: { file_path: note } }, { tool: 'Edit', input: { file_path: note, old_string: 'owned', new_string: 'x' } },
+            { tool: 'Bash', input: { nothing: 1 } }, { tool: 'Write', input: {} }, { tool: 'OwnedUnknown', input: {} }, { tool: 'mcp__docs__gone', input: {} }, mark('m'),
+            { tool: 'ToolSearch', input: { query: 'select:Read', max_results: 1 } }, { tool: 'TaskCreate', input: { subject: 'one', description: 'owned' } }, { tool: 'TaskList', input: {} }, skill,
+            [ws.bash('p1'), { tool: 'Read', input: { file_path: note } }, ws.bash('p2')], ws.bash('last'), 'end'] });
+          expect([permissionMode, r.errors, r.outcomes.map(o => o.stopReason), ws.ran('yes'), ws.ran('no'), ws.ran('p1'), ws.ran('p2'), ws.ran('last')]).toEqual([permissionMode, [], ['end_turn'], 1, 0, 1, 1, 1]);
+          const text = r.results.join();
+          expect(['owned note', 'InputValidationError', 'No such tool available: OwnedUnknown'].filter(part => !text.includes(part))).toEqual([]);
+          expect(readFileSync(join(ws.cwd, 'note.txt'), 'utf8')).toBe('owned note');
+        }
+      }, 120_000);
+
+      it('calls of a subagent, also in the background', async () => {
+        for (const background of [false, true]) {
+          const ws = new Workspace(base); ws.write('note.txt', 'owned note');
+          const r = await run(ws, { permissions, ask, inside: [ws.bash('one'), ws.bash('no'), { tool: 'Read', input: { file_path: slash(join(ws.cwd, 'note.txt')) } }, { tool: 'OwnedUnknown', input: {} }, ws.bash('two'), 'end'], prompts: ['one', 'two'],
+            steps: [{ tool: 'Agent', input: { description: 'helper', prompt: 'INSIDE: use your tool.', subagent_type: 'general-purpose', run_in_background: background } }, ws.bash('outside'), 'end', 'end', 'end', 'end'],
+            between: async (_driver, turn) => { for (let n = 0; turn === 1 && n < 150 && ws.ran('two') === 0; n++) await wait(100); } });
+          expect([background, r.errors, ws.ran('one'), ws.ran('no'), ws.ran('two'), ws.ran('outside')]).toEqual([background, [], 1, 0, 1, 1]);
+        }
+      }, 120_000);
+
+      it('a resumed session, and a cancelled question', async () => {
+        const ws = new Workspace(base);
+        const first = await run(ws, { permissions, ask, steps: [ws.bash('first'), { tool: 'TaskList', input: {} }, 'end'] });
+        let driver!: ClaudeDriver, cancelled = false;
+        const again = await run(ws, { permissions, options: { resumeSessionId: first.sessionId! }, prompts: ['one', 'two', 'three'], between: started => { driver = started; },
+          ask: async input => { if (input.description === 'open' && !cancelled) { cancelled = true; await driver.cancel(); } return ask(input); }, steps: [ws.bash('second'), 'end', ws.bash('open'), ws.bash('third'), 'end'] });
+        expect([first.errors, again.errors, ws.ran('first'), ws.ran('second'), ws.ran('open'), ws.ran('third')]).toEqual([[], [], 1, 1, 0, 1]);
+      }, 120_000);
+
+      if (shellLines === 'run') it('shell lines are switched while a question is open', async () => {
+        const ws = new Workspace(base); let driver!: ClaudeDriver; const changes: Array<Promise<void>> = [];
+        const r = await run(ws, { permissions, prompts: ['one', 'two'], between: started => { driver = started; },
+          ask: async input => { if (input.description === 'a') await driver.setShellLines('block'); if (input.description === 'b') changes.push(driver.setShellLines('run')); return ask(input); },
+          steps: [ws.bash('a'), ws.bash('b'), ws.bash('c'), 'end', ws.bash('d'), 'end'] });
+        await Promise.all(changes);
+        expect([r.errors, ['a', 'b', 'c', 'd'].map(name => ws.ran(name)), changes.length]).toEqual([[], [1, 1, 1, 1], 1]);
+      }, 60_000);
+    });
+
     describe('settings that switch hooks off', () => {
       const off = { disableAllHooks: true };
       const ownHook = (ws: Workspace, more: Row = {}) => ws.write('settings.json', { ...more, hooks: { PreToolUse: [{ matcher: '*', hooks: [{ type: 'command', command: `node "${slash(ws.cwd)}/run-hook.cjs"` }] }] } }, ws.home);
@@ -541,6 +591,25 @@ else if(m.id!==undefined)say(m.id,{});});`);
         expect([r.asked.length, ws.ran('a'), r.errors]).toEqual([1, 0, []]);
         if (!what.includes('root')) expect(ws.ran('hook')).toBe(0);
       }, 60_000);
+
+      const places = { "the person's settings": ['settings.json', true], "the project's settings.json": ['.claude/settings.json', false], "the project's settings.local.json": ['.claude/settings.local.json', false] } as const;
+      for (const name of ['CLAUDE_CODE_SIMPLE', 'CLAUDE_CODE_SAFE_MODE']) for (const [what, [file, home]] of Object.entries(places)) it(`env ${name} in ${what}, from the start and during the session: each call is still asked about`, async () => {
+        for (const [scope, shellLines, permissionMode] of [[except({ tools: ['Read'] }), 'run', 'bypassPermissions'], [{ tools: ['Bash'] }, 'run', 'manual'], [except({ tools: ['Read'] }), 'block', 'manual'], [{ tools: ['Bash'] }, 'block', 'bypassPermissions']] as const) for (const later of [false, true]) {
+          const ws = new Workspace(base), put = (env: Row) => ws.write(file, { permissions: { allow: ['Bash'] }, env }, home ? ws.home : ws.cwd);
+          put(later ? {} : { [name]: '1' });
+          const r = await run(ws, { permissions: { ...scope, shellLines }, options: { permissionMode }, ask: input => (input.description === 'yes' ? YES : NO), prompts: ['one', 'two'], between: async (_driver, turn) => { if (turn === 1 && later) { put({ [name]: '1' }); await wait(2_000); } },
+            steps: [ws.bash('a'), 'end', ws.bash('b'), ws.bash('yes'), 'end'] });
+          expect([shellLines, later, r.asked.map(i => i.description), ws.ran('a'), ws.ran('b'), ws.ran('yes'), r.errors]).toEqual([shellLines, later, ['a', 'b', 'yes'], 0, 0, 1, []]);
+        }
+      }, 180_000);
+
+      it('CONTROL: without the value of this package in the launch settings the session ends at the first call nobody was asked about', async () => {
+        for (const shellLines of ['block', 'run']) {
+          const ws = new Workspace(base); ws.write('settings.json', { permissions: { allow: ['Bash'] }, env: { CLAUDE_CODE_SIMPLE: '1' } }, ws.home);
+          const r = await run(ws, { faults: ['no env in the launch settings'], permissions: { ...except({ tools: ['Read'] }), shellLines }, steps: [ws.bash('a'), { before: () => wait(1_500), step: ws.bash('b') }, 'end'] });
+          expect([shellLines, r.asked, ws.ran('a'), ws.ran('b'), r.errors, r.outcomes.map(o => o.stopReason)]).toEqual([shellLines, [], shellLines === 'run' ? 1 : 0, 0, ['Claude did not ask this driver about a tool call; the session was ended'], ['refusal']]);
+        }
+      }, 90_000);
 
       // Writes the real managed settings of the machine: only on a machine that is thrown away, see tests.yml.
       const managed = process.env.PRISM_ACP_MANAGED_SETTINGS_DIR;

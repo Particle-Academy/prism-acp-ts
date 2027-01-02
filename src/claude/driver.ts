@@ -345,17 +345,22 @@ export function claudeArgs(options: ClaudeDriverOptions, mcpConfigPath?: string,
 }
 
 /** The tools a session asks about. Checked and worked out once, before the CLI starts. */
-function approvalScope(prompts: NonNullable<ClaudeDriverOptions['permissionPrompts']>, hostServers: readonly string[]): ApprovalScope {
+function approvalScope(prompts: NonNullable<ClaudeDriverOptions['permissionPrompts']>, hostServers: readonly string[], allowEnv?: readonly string[]): ApprovalScope {
+  if (allowEnv?.some(name => name.toUpperCase() === SIMPLE_MODE)) throw new Error(`allowEnv cannot name ${SIMPLE_MODE} together with permissionPrompts: Claude Code calls no hooks in that mode, so nobody would be asked`);
   if ((prompts.tools === undefined) === (prompts.toolsExcept === undefined)) throw new Error('permissionPrompts needs either tools or toolsExcept');
   if (prompts.toolsExcept !== undefined) return everyToolExcept(prompts.toolsExcept, prompts.offer, hostServers);
   if (prompts.offer !== undefined) throw new Error('permissionPrompts.offer belongs to toolsExcept; with tools, name the tool there');
   return namedTools(prompts.tools!);
 }
 
+const SIMPLE_MODE = 'CLAUDE_CODE_SIMPLE';
+
 /** The settings a launch adds beside the forced ones. */
 function launchSettings(options: ClaudeDriverOptions, guard?: PluginGuard | null): Record<string, unknown> {
   const attribution = claudeAttribution(options.attribution);
-  return { ...pluginLaunchSettings(guard), ...(attribution === undefined ? {} : { attribution }) };
+  // In the simple mode the CLI calls no hooks. Only a value in these settings holds against the person's settings, the
+  // environment and a settings file that changes while the session runs (measured on 2.1.310 and 2.1.358).
+  return { ...pluginLaunchSettings(guard), ...(attribution === undefined ? {} : { attribution }), ...(options.permissionPrompts === undefined ? {} : { env: { [SIMPLE_MODE]: '0' } }) };
 }
 
 export class ClaudeToolRuleError extends Error {
@@ -852,7 +857,7 @@ export class ClaudeDriver {
       if (options.credentials?.mode === 'apiKey') throw new Error('configDir cannot be combined with API-key credentials, which bring their own home');
     }
     this.#mcpServers = readMcpServers(options.mcpServers);
-    if (options.permissionPrompts !== undefined) this.#scope = approvalScope(options.permissionPrompts, this.#mcpServers.map(server => server.name));
+    if (options.permissionPrompts !== undefined) this.#scope = approvalScope(options.permissionPrompts, this.#mcpServers.map(server => server.name), options.allowEnv);
     this.#options = { ...options, ...(options.binaryArgs === undefined ? {} : { binaryArgs: Object.freeze([...options.binaryArgs]) }), allowedTools, disallowedTools, appendSystemPromptFile, pluginDirs, attribution, ...(settingSources === undefined ? {} : { settingSources }), ...(options.permissionPrompts === undefined ? {} : { permissionPrompts: { ...options.permissionPrompts, ...(options.permissionPrompts.tools === undefined ? { offer: [...options.permissionPrompts.offer ?? []] } : { tools: [...options.permissionPrompts.tools] }), plugins } as ClaudeDriverOptions['permissionPrompts'] }), mcpServers: this.#mcpServers, disabledMcpServers: readDisabledMcpServers(options.disabledMcpServers, this.#mcpServers) };
     if (options.processTree?.windowsStdio === 'local-pipes' && ((!restricted && this.#mcpServers.length > 0) || options.permissionPrompts !== undefined || this.#options.disabledMcpServers!.length > 0)) {
       throw new ProcessTreeError('LOCAL transport does not support generated Claude MCP configuration or permission hooks');

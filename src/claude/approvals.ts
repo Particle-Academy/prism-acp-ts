@@ -183,6 +183,7 @@ export function approvalAnswerFrame(requestId: string, answer: ApprovalAnswer): 
 
 const NO_APPROVAL = 'No valid approval was received; the tool call is blocked.';
 const ENDED = 'The request was cancelled.';
+const NOT_CALLED = 'Claude did not ask this driver about a tool call; the session was ended';
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -239,6 +240,9 @@ export class ClaudeApprovals {
   readonly #scope: ApprovalScope;
   readonly #wait: number;
   readonly #calls = new Map<string, Call>();
+  /** The tool of each call the CLI reported, until its result, and the ids the callback was called for. */
+  readonly #reported = new Map<string, string>();
+  readonly #called = new Set<string>();
   /** Ids that were asked about once are never asked about again. */
   readonly #used = new Set<string>();
   readonly #hooks = new Map<string, Announced>();
@@ -266,6 +270,7 @@ export class ClaudeApprovals {
       for (const call of this.#calls.values()) if (call.requestId === frame.request_id || call.second === frame.request_id) this.#close(call);
       return true;
     }
+    if (frame.type === 'assistant') { this.#uses(frame); return false; }
     if (frame.type === 'user') { this.#results(frame); return false; }
     if (frame.type !== 'control_request') return false;
     const requestId = frame.request_id;
@@ -355,6 +360,7 @@ export class ClaudeApprovals {
     const tool = input.tool_name;
     const id = input.tool_use_id;
     const deny = (reason: string) => this.#send(requestId, { to: 'callback', decision: 'deny', reason });
+    if (typeof id === 'string') this.#called.add(id);
     // The announcements before this callback belong to its call, whatever becomes of it.
     const mine = [...this.#hooks].filter(([, hook]) => hook.call === null && hook.tool === tool);
     for (const [, hook] of mine) if (hook.claim !== null) clearTimeout(hook.claim);
@@ -433,6 +439,7 @@ export class ClaudeApprovals {
     const deny = (reason: string) => this.#send(requestId, { to: 'permission', decision: 'deny', reason, ...(typeof id === 'string' ? { toolUseId: id } : {}) });
     const call = typeof id === 'string' ? this.#calls.get(id) : undefined;
     if (call === undefined && this.#scope.verdict(tool, request.mcp_server) !== 'ask') return deny(`Claude requested permissions to use ${tool}, but you haven't granted it yet.`);
+    if (typeof id === 'string' && !this.#called.has(id) && !this.#closed) { deny(NO_APPROVAL); return this.#options.fault(NOT_CALLED); }
     if (call === undefined || call.state !== 'approved' || call.tool !== tool || call.second !== null || this.#closed || !this.#options.ready()) return deny(NO_APPROVAL);
     call.second = requestId;
     this.#allow(call);
@@ -455,13 +462,25 @@ export class ClaudeApprovals {
     for (const call of [...this.#calls.values()]) this.#allow(call);
   }
 
-  /** A call whose result is in is over. */
+  #uses(frame: Record<string, unknown>): void {
+    const content = isRecord(frame.message) ? frame.message.content : undefined;
+    if (!Array.isArray(content)) return;
+    for (const entry of content) if (isRecord(entry) && entry.type === 'tool_use' && typeof entry.id === 'string' && typeof entry.name === 'string') this.#reported.set(entry.id, entry.name);
+  }
+
+  /**
+   * A call whose result is in is over. If it succeeded and the callback was never called for it, the CLI does not ask this
+   * driver, and the session ends. A call can fail before its hooks, for example one of an unknown tool.
+   */
   #results(frame: Record<string, unknown>): void {
     const content = isRecord(frame.message) ? frame.message.content : undefined;
     if (!Array.isArray(content)) return;
     for (const entry of content) {
-      const call = isRecord(entry) && entry.type === 'tool_result' && typeof entry.tool_use_id === 'string' ? this.#calls.get(entry.tool_use_id) : undefined;
+      if (!isRecord(entry) || entry.type !== 'tool_result' || typeof entry.tool_use_id !== 'string') continue;
+      const id = entry.tool_use_id, call = this.#calls.get(id), tool = this.#reported.get(id);
+      this.#reported.delete(id);
       if (call !== undefined) this.#close(call);
+      if (tool !== undefined && entry.is_error !== true && this.#scope.includes(tool) && !this.#called.has(id) && !this.#closed) return this.#options.fault(NOT_CALLED);
     }
   }
 

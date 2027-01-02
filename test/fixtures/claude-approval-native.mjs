@@ -7,6 +7,7 @@ if (process.env.ANTHROPIC_API_KEY !== 'prism-fake-not-a-real-key' || new URL(con
 const env = { ...process.env, ANTHROPIC_BASE_URL: config.modelUrl, CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1', DISABLE_AUTOUPDATER: '1', DISABLE_TELEMETRY: '1', HTTP_PROXY: config.modelUrl, HTTPS_PROXY: config.modelUrl, NO_PROXY: '127.0.0.1,localhost' };
 const own = process.argv.slice(3);
 if ((config.faults ?? []).includes('no block in the policy')) { const at = own.indexOf('--managed-settings') + 1, { disableSkillShellExecution, ...policy } = JSON.parse(own[at]); own[at] = JSON.stringify(policy); }
+if ((config.faults ?? []).includes('no env in the launch settings')) { const at = own.indexOf('--settings') + 1, { env: _env, ...settings } = JSON.parse(own[at]); own[at] = JSON.stringify(settings); }
 const native = spawn(config.binary, own, { env, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
 // Faults the suite asks for by name; without one every line passes unchanged.
 const fault = name => (config.faults ?? []).includes(name);

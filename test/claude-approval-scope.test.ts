@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { ClaudeDriver, claudeArgs, type ClaudeDriverOptions } from '../src/claude/driver.js';
 import { ClaudeApprovals, approvalHooks, approvalSettingsRequest, permissionRequestFor } from '../src/claude/approvals.js';
-import { MAX_ASK_RULES, everyToolExcept, type ToolsExcept } from '../src/claude/approval-scope.js';
+import { MAX_ASK_RULES, everyToolExcept, namedTools, type ToolsExcept } from '../src/claude/approval-scope.js';
 import type { PermissionRequest } from '../src/acp/agent.js';
 
 /**
@@ -110,6 +110,12 @@ describe('what a host may give', () => {
     ['offering another tool', { toolsExcept: {}, offer: ['AskUserQuestion'] }],
   ])('refused: %s', (_what, prompts) => { expect(() => driver(prompts)).toThrow(/permissionPrompts|refusing/); });
 
+  it('CLAUDE_CODE_SIMPLE in allowEnv is refused with permissionPrompts, whatever its case, and accepted without', () => {
+    for (const permissionPrompts of [{ tools: ['Bash'] }, { toolsExcept: {} }]) for (const name of ['CLAUDE_CODE_SIMPLE', 'claude_code_simple']) expect(() => new ClaudeDriver({ cwd: process.cwd(), allowEnv: ['LANG', name], permissionPrompts })).toThrow('allowEnv cannot name CLAUDE_CODE_SIMPLE together with permissionPrompts');
+    expect(() => new ClaudeDriver({ cwd: process.cwd(), allowEnv: ['LANG'], permissionPrompts: { toolsExcept: {} } })).not.toThrow();
+    expect(() => new ClaudeDriver({ cwd: process.cwd(), allowEnv: ['CLAUDE_CODE_SIMPLE'] })).not.toThrow();
+  });
+
   it('the three tools that need the person are kept out, unless two of them are offered', () => {
     const denied = (permissionPrompts: unknown) => { const args = claudeArgs({ cwd: process.cwd(), permissionPrompts } as ClaudeDriverOptions); return args.slice(args.indexOf('--disallowed-tools') + 1).slice(0, 4).filter(arg => /^[A-Z]/.test(arg)); };
     expect(denied({ toolsExcept: {} })).toEqual(['AskUserQuestion', 'EnterPlanMode', 'ExitPlanMode']);
@@ -146,6 +152,38 @@ function cli(except: ToolsExcept, host: string[], answer: (input: Row, tool: str
   }
   return { call, asked };
 }
+
+describe('a call the callback was never called for', () => {
+  const scopes = { tools: namedTools(['Bash']), toolsExcept: everyToolExcept({ tools: ['Read'] }, undefined, []) };
+  function watch(form: keyof typeof scopes) {
+    const faults: string[] = [], sent: Row[] = [];
+    const approvals = new ClaudeApprovals({ tools: scopes[form], send: frame => { sent.push((frame.response as Row).response); }, ask: async () => ({ outcome: 'selected', optionId: 'allow_once' }), strict: () => false, ready: () => true, confirm: async () => true, fault: reason => { faults.push(reason); } });
+    return {
+      faults, sent, close: () => approvals.close(),
+      use: (id: string, name: string, type = 'tool_use') => approvals.handle({ type: 'assistant', message: { content: [{ type: 'text', text: 'x' }, { type, id, name, input: {} }] } }),
+      result: (id: string, is_error?: boolean) => approvals.handle({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: id, content: 'x', ...(is_error === undefined ? {} : { is_error }) }] } }),
+      callback: (id: string, tool: string) => approvals.handle({ type: 'control_request', request_id: `cb-${id}`, request: { subtype: 'hook_callback', callback_id: 'prism-acp-approval', input: { tool_name: tool, tool_input: {}, tool_use_id: id, permission_mode: 'manual' } } }),
+      second: (id: string, tool: string) => approvals.handle({ type: 'control_request', request_id: `can-${id}`, request: { subtype: 'can_use_tool', tool_name: tool, input: {}, tool_use_id: id } }),
+    };
+  }
+  const NOT_CALLED = ['Claude did not ask this driver about a tool call; the session was ended'];
+
+  it.each(['tools', 'toolsExcept'] as const)('%s: a successful result, or the second check, ends the session', form => {
+    const a = watch(form); a.use('1', 'Bash'); expect(a.faults).toEqual([]); a.result('1'); expect(a.faults).toEqual(NOT_CALLED);
+    const b = watch(form); b.second('1', 'Bash'); expect([b.faults, b.sent.map(answer => answer.behavior)]).toEqual([NOT_CALLED, ['deny']]);
+  });
+
+  it.each(['tools', 'toolsExcept'] as const)('%s: nothing else does', form => {
+    const s = watch(form);
+    s.use('1', 'Bash'); s.result('1', true); // failed before its hooks
+    s.use('2', 'Bash'); s.callback('2', 'Bash'); s.result('2'); // asked about
+    s.use('3', 'Read'); if (form === 'toolsExcept') s.callback('3', 'Read'); s.result('3', false); // not in scope, or excepted
+    s.result('4'); s.result('1'); // a result of an earlier session, and one that comes again
+    s.use('5', 'Bash', 'server_tool_use'); s.result('5'); // run by the model's provider
+    s.use('6', 'Bash'); s.close(); s.result('6'); // the session is over
+    expect(s.faults).toEqual([]);
+  });
+});
 
 describe('calls', () => {
   it('only a tool the host excepted runs unasked; every other one runs once after its own yes, with the input shown', async () => {

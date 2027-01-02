@@ -54,12 +54,17 @@ describe('the launch settings with permissionPrompts', () => {
   it.each(PATHS)('state no hook, no permission rule and no hook switch: %s', async (_name, options) => {
     const { count, settings } = await launched(options);
     expect(count).toBe(1);
-    expect(settings).toEqual({ ...(options.disabledMcpServers === undefined ? {} : { deniedMcpServers: [{ serverName: 'tynn' }] }), disableRemoteControl: true });
+    expect(settings).toEqual({ env: { CLAUDE_CODE_SIMPLE: '0' }, ...(options.disabledMcpServers === undefined ? {} : { deniedMcpServers: [{ serverName: 'tynn' }] }), disableRemoteControl: true });
   }, 30_000);
 
   it('no other option adds one', async () => {
     const stray = { permissionPrompts: { tools: ['Bash'], disableAllHooks: true }, disabledMcpServers: ['tynn'], disableAllHooks: true, hooks: {}, permissions: { allow: ['Bash'] } } as Partial<ClaudeDriverOptions>;
     const { settings } = await launched(stray);
-    expect(Object.keys(settings)).toEqual(['deniedMcpServers', 'disableRemoteControl']);
+    expect(Object.keys(settings)).toEqual(['env', 'deniedMcpServers', 'disableRemoteControl']);
+  }, 30_000);
+
+  it('without permissionPrompts they have no env', async () => {
+    expect((await launched({})).settings).toEqual({ disableRemoteControl: true });
+    expect((await launched({ disabledMcpServers: ['tynn'] })).settings).toEqual({ deniedMcpServers: [{ serverName: 'tynn' }], disableRemoteControl: true });
   }, 30_000);
 });

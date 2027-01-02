@@ -162,12 +162,12 @@ describe('what the launch and the initialization carry', () => {
   });
   it('the launch settings state no hook, no rule and no hook switch, and the environment has no variable about approvals', async () => {
     const s = await session();
-    expect(s.settings).toEqual({ disableRemoteControl: true });
+    expect(s.settings).toEqual({ env: { CLAUDE_CODE_SIMPLE: '0' }, disableRemoteControl: true });
     expect(Object.keys(s.env).filter(key => /approv/i.test(key))).toEqual([]);
   });
   it('a settings file for another option carries only that option, and goes away with the session', async () => {
     const s = await session({ options: { disabledMcpServers: ['tynn'] } });
-    expect(s.settings).toEqual({ deniedMcpServers: [{ serverName: 'tynn' }], disableRemoteControl: true });
+    expect(s.settings).toEqual({ env: { CLAUDE_CODE_SIMPLE: '0' }, deniedMcpServers: [{ serverName: 'tynn' }], disableRemoteControl: true });
     const file = s.args[s.args.indexOf('--settings') + 1]!;
     expect(existsSync(file)).toBe(true);
     s.child.close();
@@ -281,8 +281,8 @@ describe('plugins of the session', () => {
   it('plugins the host names are switched off by the launch policy, and end the session when loaded all the same', async () => {
     const options = inBase(), plugins = { disabled, allowed: [{ path: folder('p'), source: 'p@mk' }] };
     const s = await session({ options, prompts: { plugins }, plugins: null });
-    expect([policy(s.args), s.settings]).toEqual([NONE, { disableRemoteControl: true, enabledPlugins: { 'p@mk': false, 'q@other': false } }]);
-    expect((await session({ options: { ...options, disabledMcpServers: ['tynn'] }, prompts: { plugins } })).settings).toEqual({ disableRemoteControl: true, deniedMcpServers: [{ serverName: 'tynn' }], enabledPlugins: { 'p@mk': false, 'q@other': false } });
+    expect([policy(s.args), s.settings]).toEqual([NONE, { env: { CLAUDE_CODE_SIMPLE: '0' }, disableRemoteControl: true, enabledPlugins: { 'p@mk': false, 'q@other': false } }]);
+    expect((await session({ options: { ...options, disabledMcpServers: ['tynn'] }, prompts: { plugins } })).settings).toEqual({ env: { CLAUDE_CODE_SIMPLE: '0' }, disableRemoteControl: true, deniedMcpServers: [{ serverName: 'tynn' }], enabledPlugins: { 'p@mk': false, 'q@other': false } });
     s.cli.init([entry('p', folder('p'), 'p@mk')]);
     await flush();
     expect(s.details[0]?.pluginGuard).toEqual({ code: 'plugin_not_allowed', plugin: entry('p', folder('p'), 'p@mk') });
