@@ -889,13 +889,12 @@ was still called and the person was asked. Measured on 2.1.310 and 2.1.358, with
 With a managed settings file the CLI ignores the driver's launch policy, so the session ends before the first prompt unless the
 host chose [`continueWithoutPolicy`](#plugins); the last row was measured with it.
 
-A settings file can also set environment variables. With `CLAUDE_CODE_SIMPLE` the CLI calls no hooks at all, the driver's
-callback included. With `permissionPrompts` the driver therefore states `CLAUDE_CODE_SIMPLE=0` in its launch settings, which
-outrank the person's settings, the environment and a settings file that changes during the session, and a host that names it in
-`allowEnv` gets an error. `CLAUDE_CODE_SAFE_MODE` leaves the callback as it is.
+The simple mode of Claude Code (`CLAUDE_CODE_SIMPLE`) has no hooks, and the prompts need one. With `permissionPrompts` the
+launch settings therefore state `CLAUDE_CODE_SIMPLE=0`. They outrank the person's settings, the environment and a settings file
+that changes during the session. `allowEnv` cannot name it then. `CLAUDE_CODE_SAFE_MODE` leaves the callback as it is.
 
-**If the CLI does not call the callback all the same**, the session ends with `onProtocolError`: at the second check, before
-the call runs, or with `shellLines: 'run'`, which has no second check, at the first successful result of such a call.
+Should the CLI not call back for a tool call, the session ends with `onProtocolError`: at the second check, or with
+`shellLines: 'run'`, which has none, at the first successful result of such a call.
 
 ### Shell lines in skills and command files
 
