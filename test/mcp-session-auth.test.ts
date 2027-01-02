@@ -182,7 +182,7 @@ describe('Claude selective MCP deny has one private settings file, with and with
       const driver = new ClaudeDriver(options); drivers.push(driver); driver.start();
       expect(settings?.deniedMcpServers).toEqual([{ serverName: 'tynn' }]);
       expect(args.filter((arg) => arg === '--settings')).toHaveLength(1);
-      expect(Object.keys(settings)).toEqual(['deniedMcpServers', 'disableRemoteControl']);
+      expect(Object.keys(settings)).toEqual([...(prompts ? ['env'] : []), 'deniedMcpServers', 'disableRemoteControl']);
       if (process.platform !== 'win32') expect(statSync(path!).mode & 0o777).toBe(0o600);
       driver.kill(); expect(existsSync(path!)).toBe(false);
     });

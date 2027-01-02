@@ -162,12 +162,12 @@ describe('what the launch and the initialization carry', () => {
   });
   it('the launch settings state no hook, no rule and no hook switch, and the environment has no variable about approvals', async () => {
     const s = await session();
-    expect(s.settings).toEqual({ disableRemoteControl: true });
+    expect(s.settings).toEqual({ env: { CLAUDE_CODE_SIMPLE: '0' }, disableRemoteControl: true });
     expect(Object.keys(s.env).filter(key => /approv/i.test(key))).toEqual([]);
   });
   it('a settings file for another option carries only that option, and goes away with the session', async () => {
     const s = await session({ options: { disabledMcpServers: ['tynn'] } });
-    expect(s.settings).toEqual({ deniedMcpServers: [{ serverName: 'tynn' }], disableRemoteControl: true });
+    expect(s.settings).toEqual({ env: { CLAUDE_CODE_SIMPLE: '0' }, deniedMcpServers: [{ serverName: 'tynn' }], disableRemoteControl: true });
     const file = s.args[s.args.indexOf('--settings') + 1]!;
     expect(existsSync(file)).toBe(true);
     s.child.close();
@@ -281,8 +281,8 @@ describe('plugins of the session', () => {
   it('plugins the host names are switched off by the launch policy, and end the session when loaded all the same', async () => {
     const options = inBase(), plugins = { disabled, allowed: [{ path: folder('p'), source: 'p@mk' }] };
     const s = await session({ options, prompts: { plugins }, plugins: null });
-    expect([policy(s.args), s.settings]).toEqual([NONE, { disableRemoteControl: true, enabledPlugins: { 'p@mk': false, 'q@other': false } }]);
-    expect((await session({ options: { ...options, disabledMcpServers: ['tynn'] }, prompts: { plugins } })).settings).toEqual({ disableRemoteControl: true, deniedMcpServers: [{ serverName: 'tynn' }], enabledPlugins: { 'p@mk': false, 'q@other': false } });
+    expect([policy(s.args), s.settings]).toEqual([NONE, { env: { CLAUDE_CODE_SIMPLE: '0' }, disableRemoteControl: true, enabledPlugins: { 'p@mk': false, 'q@other': false } }]);
+    expect((await session({ options: { ...options, disabledMcpServers: ['tynn'] }, prompts: { plugins } })).settings).toEqual({ env: { CLAUDE_CODE_SIMPLE: '0' }, disableRemoteControl: true, deniedMcpServers: [{ serverName: 'tynn' }], enabledPlugins: { 'p@mk': false, 'q@other': false } });
     s.cli.init([entry('p', folder('p'), 'p@mk')]);
     await flush();
     expect(s.details[0]?.pluginGuard).toEqual({ code: 'plugin_not_allowed', plugin: entry('p', folder('p'), 'p@mk') });
@@ -1750,6 +1750,29 @@ describe('changing shellLines on the running session', () => {
     await change;
     expect(s.ruleRequests()).toHaveLength(3);
   });
+  it('the host is told about a server with an excepted name, in fields, and the session goes on when its reporter throws', async () => {
+    const s = await session({ prompts: { tools: undefined, toolsExcept: { mcp: { servers: ['docs'] } } } as never, problem: () => { throw new Error('the host threw'); } });
+    const call = (id: string, tool_name: string) => s.cli.say({ type: 'control_request', request_id: `cb-${id}`, request: { subtype: 'hook_callback', callback_id: 'prism-acp-approval', tool_use_id: id, input: { tool_name, tool_input: {}, tool_use_id: id, permission_mode: 'default', mcp_server: { name: 'docs', source: 'project' } } } });
+    for (const id of ['m1', 'm2']) call(id, 'mcp__docs__mark');
+    await flush();
+    expect(['m1', 'm2'].map(id => s.hookAnswer(`cb-${id}`)?.permissionDecision)).toEqual(['deny', 'deny']);
+    expect(s.details).toEqual([{ recoverable: true, mcpServer: { code: 'excepted_name_of_another_server', server: 'docs', source: 'project' } }]);
+    expect([s.errors.length, s.asks.length, s.child.killed ?? false]).toEqual([1, 0, false]);
+  });
+  it("to 'run': a call that comes in during the change is answered by the setting that holds then", async () => {
+    const s = await blocked({ rule: (_settings, n) => (n <= 2 ? 'success' : 'silent') });
+    const change = s.driver.setShellLines('run');
+    await flush();
+    const request = s.child.sent.filter(f => f.request?.subtype === 'apply_flag_settings').at(-1)!;
+    expect(request.request.settings.permissions).toBeNull();
+    const open = s.cli.callback('t1', cmd('x'));
+    await flush();
+    s.cli.say({ type: 'control_response', response: { subtype: 'success', request_id: request.request_id } });
+    await change;
+    s.asks[0]!.answer(YES);
+    await flush();
+    expect(s.hookAnswer(open)).toMatchObject({ permissionDecision: 'allow', updatedInput: cmd('x') });
+  });
   it("to 'block': an open question gets the stricter setting, and prompts wait for the confirmation", async () => {
     const s = await session({ prompts: { shellLines: 'run' }, rule: (_settings, n) => (n === 1 ? 'success' : 'silent') });
     const open = s.cli.callback('t1', cmd('x'));
@@ -1818,6 +1841,133 @@ describe('changing shellLines on the running session', () => {
     const s = await session();
     await expect(s.driver.setShellLines('allow' as never)).rejects.toThrow(/'run' or 'block'/);
   });
+});
+
+describe('changes of shellLines and open calls', () => {
+  const settle = async (ms = 0) => { await vi.advanceTimersByTimeAsync(ms); };
+  /** A call comes in under 'run'; the host changes to 'block' and back while its question is open. */
+  const waiting = async () => {
+    vi.useFakeTimers();
+    const s = await session({ prompts: { shellLines: 'run' } });
+    s.driver.prompt('go'); await settle();
+    const call = s.cli.callback('t1', cmd('x')); await settle();
+    await s.driver.setShellLines('block');
+    let end = 'waits';
+    void s.driver.setShellLines('run').then(() => { end = 'done'; }, cause => { end = cause.code; });
+    await settle(1_000);
+    return { ...s, call, end: () => end };
+  };
+  it("a call that came in under 'run' keeps the rules as well: the change back waits for its second check", async () => {
+    const s = await waiting();
+    expect([s.end(), s.ruleRequests().length]).toEqual(['waits', 2]);
+    s.asks[0]!.answer(YES); await settle();
+    expect([s.hookAnswer(s.call)?.permissionDecision, s.end()]).toEqual(['ask', 'waits']);
+    const second = s.cli.permission('t1', cmd('x')); await settle();
+    expect([s.hostAnswer(second), s.end(), s.driver.shellLines]).toEqual([expect.objectContaining({ behavior: 'allow', updatedInput: cmd('x') }), 'done', 'run']);
+    expect(s.ruleRequests().at(-1)).toEqual(RUN);
+  });
+  it("a call that was approved under 'run' keeps them until its result", async () => {
+    vi.useFakeTimers();
+    const s = await session({ prompts: { shellLines: 'run' } });
+    const call = s.cli.callback('t1', cmd('x')); await settle(); s.asks[0]!.answer(YES); await settle();
+    expect(s.hookAnswer(call)?.permissionDecision).toBe('allow');
+    await s.driver.setShellLines('block');
+    let end = 'waits'; void s.driver.setShellLines('run').then(() => { end = 'done'; }, cause => { end = cause.code; }); await settle(500);
+    expect([end, s.ruleRequests().length]).toEqual(['waits', 2]);
+    s.cli.say({ type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 't1', content: 'x' }] } }); await settle();
+    expect([end, s.driver.shellLines]).toEqual(['done', 'run']);
+  });
+  it.each<[string, string, (s: Awaited<ReturnType<typeof waiting>>) => unknown]>([
+    ['the person says no', 'done', s => { s.asks[0]!.answer(NO); }],
+    ['the CLI takes the call back', 'done', s => { s.cli.say({ type: 'control_cancel_request', request_id: s.call }); }],
+    ['cancel()', 'done', s => { void s.driver.cancel().catch(() => {}); }],
+    ['stop()', 'shell_lines_unavailable', s => { void s.driver.stop({ graceMs: 0 }); }],
+    ['kill()', 'shell_lines_unavailable', s => { s.driver.kill(); }],
+    ['the CLI ends', 'shell_lines_unavailable', s => { s.child.close(); }],
+    ['the CLI closes its input', 'shell_lines_unavailable', s => { s.child.stdin.emit('error', new Error('EPIPE')); }],
+    ['nothing for 10 seconds', 'shell_lines_question_open', () => {}],
+  ])('a change that waits for an open call does not hang: %s', async (what, end, act) => {
+    const s = await waiting();
+    act(s); await settle(what === 'nothing for 10 seconds' ? 9_000 : 100);
+    expect(s.end()).toBe(end);
+  });
+
+  const numbers = (seed: number) => () => { seed = (seed + 0x6D2B79F5) | 0; let t = Math.imul(seed ^ (seed >>> 15), seed | 1); t ^= t + Math.imul(t ^ (t >>> 7), t | 61); return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
+  interface Played { id: string; tool: string; second?: string; over: boolean; began: number }
+  /**
+   * A CLI that reads what the driver writes in order, each line `lag` ms after it was written. `host` 'any' changes the
+   * setting at any time; 'app' changes to 'block' at any time and to 'run' only while no question is open. `broken` counts
+   * the moments in which a second question was open and no rule covered the name.
+   */
+  async function play(seed: number, host: 'any' | 'app') {
+    vi.useFakeTimers();
+    const next = numbers(seed), pick = <T,>(...list: T[]) => list[Math.floor(next() * list.length)]!, lag = pick(0, 1, 5, 30, 60);
+    let rules = false, names: string[] = [], ids = 0, clock = 0, blockedAt = Infinity, broken = 0; const check = () => { if (calls.some(c => c.second !== undefined && !c.over && !names.includes(c.tool))) broken++; }; const ran: string[] = [], single: string[] = [], refused: string[] = [], calls: Played[] = [];
+    const s = await session({ prompts: { shellLines: 'run', tools: ['Bash', 'propose_skills'] } });
+    const write = (frame: Row) => { if (s.child.exitCode === null) s.child.stdout.write(encodeLine(frame)); };
+    const answer = (id: string, response?: Row) => write({ type: 'control_response', response: { subtype: 'success', request_id: id, ...(response === undefined ? {} : { response }) } });
+    const over = (call: Played, error: boolean, after = 0) => { call.over = true; setTimeout(() => write({ type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: call.id, content: 'x', ...(error ? { is_error: true } : {}) }] } }), after); };
+    const launched = vi.mocked(launchProvider).mock.calls.at(-1)![1] as string[];
+    const policy = { behavior: 'deny', source: 'policySettings', rule: JSON.parse(launched[launched.indexOf('--managed-settings') + 1]!).permissions.deny[0], editability: 'readonly' };
+    const read = (frame: Row) => {
+      const request = frame.request;
+      if (request?.subtype === 'apply_flag_settings') { rules = request.settings.permissions !== null; names = request.settings.permissions?.ask ?? []; check(); answer(frame.request_id); }
+      if (request?.subtype === 'get_settings') answer(frame.request_id, { effective: { ...(rules ? { disableSkillShellExecution: true } : {}), sandbox: { autoAllowBashIfSandboxed: false } } });
+      if (request?.subtype === 'list_permission_rules') answer(frame.request_id, { state: { rules: [policy], workspaceDirectories: [], originalCwd: '/', managedOnly: false } });
+      if (frame.type !== 'control_response') return;
+      const call = calls.find(c => frame.response.request_id === `cb-${c.id}` || frame.response.request_id === c.second);
+      if (call === undefined || call.over) return;
+      const said = frame.response.response;
+      if (call.second !== undefined) { if (said.behavior === 'allow') ran.push(`${call.id} ${said.updatedInput.command}`); else refused.push(call.id); over(call, said.behavior !== 'allow', pick(0, 3, 40)); return; }
+      const { permissionDecision, updatedInput } = said.hookSpecificOutput;
+      if (permissionDecision === 'deny') { refused.push(call.id); over(call, true); return; }
+      if (permissionDecision === 'allow' && !rules) { ran.push(`${call.id} ${updatedInput.command}`); if (call.began > blockedAt) single.push(call.id); over(call, false, pick(0, 3, 40)); return; }
+      const second = call.second = `can-${call.id}`; check();
+      write({ type: 'control_request', request_id: second, request: { subtype: 'can_use_tool', tool_name: call.tool, input: updatedInput, tool_use_id: call.id } });
+      setTimeout(() => {
+        if (call.over) return;
+        // The CLI takes its question back.
+        refused.push(call.id); write({ type: 'control_cancel_request', request_id: second }); over(call, true);
+      }, pick(0, 2, lag, 2 * lag + 1));
+    };
+    s.child.stdin.removeAllListeners('data');
+    const queue: string[] = []; // read in order, also when the clock fires two timers the other way round
+    let rest = ''; s.child.stdin.on('data', chunk => { const lines = (rest + chunk).split('\n'); rest = lines.pop()!; for (const line of lines) if (line) { queue.push(line); setTimeout(() => read(JSON.parse(queue.shift()!)), lag); } });
+    const changes: string[] = []; let last: 'run' | 'block' = 'run', answered = 0; const yes = new Set<string>();
+    const reply = (good: boolean) => { const ask = s.asks[answered]; if (ask === undefined) return; answered++; if (good) yes.add(ask.request.toolCall.toolCallId); ask.answer(good ? YES : NO); };
+    const change = (to: 'run' | 'block') => {
+      last = to; if (to === 'run') blockedAt = Infinity;
+      const at = changes.push('open') - 1; s.driver.setShellLines(to).then(() => { changes[at] = 'done'; if (to === 'block' && last === 'block') blockedAt = clock; }, cause => { changes[at] = cause.code; });
+    };
+    for (let step = 0; step < 14; step++) {
+      clock++;
+      pick(() => { const id = `t${++ids}`, tool = pick('Bash', 'propose_skills'); calls.push({ id, tool, over: false, began: clock }); write({ type: 'control_request', request_id: `cb-${id}`, request: { subtype: 'hook_callback', callback_id: 'prism-acp-approval', tool_use_id: id, input: { hook_event_name: 'PreToolUse', tool_name: tool, tool_input: cmd(`shown ${id}`), tool_use_id: id, permission_mode: 'bypassPermissions' } } }); },
+        () => reply(next() < 0.8),
+        () => { const to = pick('run' as const, 'block' as const); if (host === 'app' && to === 'run' && s.asks.length > answered) return; change(to); })();
+      await settle(pick(0, 0, 1, lag, lag + 1, 3 * lag, 70));
+    }
+    const leave = next() < 0.2;
+    if (!leave) for (let round = 0; round < 3; round++) { while (answered < s.asks.length) reply(true); await settle(1_000); }
+    await settle(31_000);
+    const result = { ran, broken, single, refused, yes, changes, last, mode: s.driver.shellLines, rules, errors: s.errors, stopped: s.stop.mock.calls.length, leave };
+    vi.useRealTimers(); for (const driver of drivers.splice(0)) driver.kill();
+    return result;
+  }
+  it.each(['any', 'app'] as const)("an answer 'ask' is only sent while a rule covers the name, and the rule stays until the second question is over; changes: %s", async host => {
+    let shown = 0, refusals = 0, waited = 0;
+    for (let seed = 1; seed <= 500; seed++) {
+      const r = await play(seed, host);
+      for (const entry of r.ran) { const id = entry.split(' ')[0]!; expect([seed, entry, r.yes.has(id)]).toEqual([seed, `${id} shown ${id}`, true]); }
+      // After a confirmed change to 'block' every new call has its second check.
+      expect([seed, r.broken, r.errors, r.stopped, r.single]).toEqual([seed, 0, [], 0, []]);
+      expect([seed, r.changes.filter(c => !['done', 'shell_lines_unavailable', 'shell_lines_question_open'].includes(c))]).toEqual([seed, []]);
+      const open = r.changes.at(-1) === 'shell_lines_question_open';
+      if (open) expect([seed, r.leave]).toEqual([seed, true]);
+      expect([seed, r.mode, r.rules]).toEqual([seed, open ? 'block' : r.last, open || r.last === 'block']);
+      shown += r.ran.length; refusals += r.refused.length; if (open) waited++;
+    }
+    expect([shown > 300, refusals > 300, host === 'app' || waited > 5]).toEqual([true, true, true]);
+  }, 120_000);
 });
 
 describe('any order of changes of shellLines', () => {

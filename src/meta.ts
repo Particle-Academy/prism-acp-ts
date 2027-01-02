@@ -412,6 +412,12 @@ export const META_LOCAL_COMMAND = metaKey('local_command');
 export const META_INPUT_TOO_LONG = metaKey('input_too_long');
 
 /**
+ * On a permission request: the call was made inside a subagent. `{ id, type }`, as the CLI names them; `id` is the same for
+ * every call of one subagent, `type` the kind of agent, or null. Absent for a call of the main agent.
+ */
+export const META_SUBAGENT = metaKey('subagent');
+
+/**
  * On a `session/request_permission` RESPONSE: the client's reason for its decision, as a string -- what the agent reads
  * instead of the default text, for a refusal or an allow. ACP's outcome union has no reason field, so over the wire it
  * rides here; a library caller sets `PermissionOutcome.reason` instead. It never changes the decision.

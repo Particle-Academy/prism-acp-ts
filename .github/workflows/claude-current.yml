@@ -13,7 +13,7 @@ jobs:
   claude-current:
     name: Permission prompts, current release, ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -24,6 +24,9 @@ jobs:
           - os: windows-latest
             platform: win32-x64
             binary: claude.exe
+          - os: macos-latest
+            platform: darwin-arm64
+            binary: claude
     steps:
       - uses: actions/checkout@v4
         with:
@@ -33,6 +36,19 @@ jobs:
           node-version: 24
           cache: npm
       - run: npm ci
+      # The suite writes the managed settings of this machine, which is thrown away afterwards.
+      - name: A folder for managed settings (Linux, macOS)
+        if: runner.os != 'Windows'
+        run: |
+          dir=$([ "$RUNNER_OS" = macOS ] && echo '/Library/Application Support/ClaudeCode' || echo /etc/claude-code)
+          sudo mkdir -p "$dir" && sudo chown "$(id -u)" "$dir"
+          echo "PRISM_ACP_MANAGED_SETTINGS_DIR=$dir" >> "$GITHUB_ENV"
+      - name: A folder for managed settings (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force 'C:\Program Files\ClaudeCode' | Out-Null
+          'PRISM_ACP_MANAGED_SETTINGS_DIR=C:\Program Files\ClaudeCode' >> $env:GITHUB_ENV
       # Native test executable only; no install scripts, real login or model traffic.
       - run: npm install --prefix .claude-current-cli --ignore-scripts --no-package-lock @anthropic-ai/claude-code-${{ matrix.platform }}@latest
       - run: npx vitest run test/claude-approval-native.test.ts

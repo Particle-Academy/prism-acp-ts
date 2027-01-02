@@ -1,20 +1,32 @@
 import { randomBytes } from 'node:crypto';
 import type { PermissionOutcome, PermissionRequest } from '../acp/agent.js';
+import { META_SUBAGENT } from '../meta.js';
 import { ALLOW_ONCE_OR_DENY, permissionDecision } from '../permissions.js';
+import { boundProviderText } from '../text.js';
+import { namedTools, type ApprovalScope, type McpServerProblem } from './approval-scope.js';
 
 /**
  * PERMISSION PROMPTS FOR CLAUDE (issue #1): a person approves a tool call before it runs, as CodexDriver already
  * allows. Everything travels on the CLI's own stdin and stdout.
  *
- *  1. The control `initialize` request registers a PreToolUse callback for the named tools (`onFailure: 'block'`).
+ *  1. The control `initialize` request registers a PreToolUse callback for the tools in scope (`onFailure: 'block'`).
  *  2. The callback waits until the other PreToolUse hooks announced for the call have ended, takes the input they leave
  *     behind as the final one, and asks the person about that input.
  *  3. A yes is stored by the call's id with the input that was shown. The callback answers `ask` with that input.
  *  4. An ask rule for the same tools makes the CLI ask the host once more (`can_use_tool`). Only a stored id is allowed,
  *     once, and always with the stored input.
  *
+ * Which tools those are is the {@link ApprovalScope}: the named ones, or every tool except the named ones. In the second
+ * form the callback sees every call and has no opinion about an excepted one.
+ *
+ * The second check is the ask rule and step 4 together. So the callback answers `ask` only for a name that one of the rules
+ * stands for, which is looked up when the answer is sent, and the rules stay as long as a call is open. An input that a
+ * `PermissionRequest` hook of the workspace changes in step 4 is looked up in the rules again, and refused. An MCP tool
+ * whose name is excepted, but whose server is not the one the host meant, has no rule and is denied without a question; so
+ * it is with `shellLines: 'run'`, where the same call could be asked about, to have one rule for both.
+ *
  * With `shellLines: 'run'` there is no ask rule and step 3 answers `allow`; see the README for what that leaves out.
- * Measured on claude-code 2.1.310 and 2.1.354.
+ * Measured on claude-code 2.1.310 and 2.1.358.
  */
 
 /** A PreToolUse input, as Claude Code sends it (the fields this package reads). */
@@ -23,6 +35,11 @@ export interface HookInput {
   readonly tool_input?: unknown;
   readonly tool_use_id?: unknown;
   readonly permission_mode?: unknown;
+  /** Only for an MCP tool: the server's name as configured, and where the CLI has it from. */
+  readonly mcp_server?: unknown;
+  /** Only inside a subagent. */
+  readonly agent_id?: unknown;
+  readonly agent_type?: unknown;
   readonly [key: string]: unknown;
 }
 
@@ -85,36 +102,14 @@ export function approvalShellLines(value: unknown): ShellLines {
   return value;
 }
 
-/** A tool name that could widen the callback's matcher (a regex) is refused. */
-const TOOL_NAME = /^[A-Za-z][A-Za-z0-9_]*$/;
-
-/**
- * Earlier names of tools of the CLI. A call, its hooks and `can_use_tool` carry the present name, whichever the model used.
- * There are two kinds. Names the CLI rewrites in a rule, found by giving every name in the files of 2.1.310 and 2.1.354 as
- * an ask rule and reading back the CLI's list: all but the last pair, the same on both, except `ProposeGoal`, which only
- * 2.1.354 rewrites. And aliases a tool declares, which count for a call and not for a rule: `RunWorkflow` is the only one
- * that is not of the first kind as well. Found by reading the declarations in the file of 2.1.310, whose code is readable,
- * and by letting a model call every one of those names on both. The list can be incomplete: a tool that was not available
- * in those sessions can have an alias on 2.1.354 that neither way shows.
- */
-const RENAMED_TOOLS: ReadonlyMap<string, string> = new Map([
-  ['Task', 'Agent'], ['KillShell', 'TaskStop'], ['KillBash', 'TaskStop'], ['ListPeers', 'ListAgents'], ['Brief', 'SendUserMessage'], ['ProposeGoal', 'SetGoal'],
-  ['ListMcpResources', 'ListMcpResourcesTool'], ['ReadMcpResource', 'ReadMcpResourceTool'], ['ReadMcpResourceDir', 'ReadMcpResourceDirTool'],
-  ['RunWorkflow', 'Workflow'],
-]);
-
-/** The tools that are asked about: those the host names, and the present name of each that was renamed. Each once. */
-export function approvalTools(tools: readonly string[]): readonly string[] {
-  if (!Array.isArray(tools) || tools.length === 0) throw new Error('permission prompts need at least one tool name');
-  for (const t of tools) if (typeof t !== 'string' || !TOOL_NAME.test(t)) throw new Error(`refusing tool name ${JSON.stringify(t)}: a tool name is a single identifier`);
-  return Object.freeze([...new Set([...tools, ...tools.flatMap(tool => RENAMED_TOOLS.get(tool) ?? [])])]);
-}
+const scopeOf = (tools: readonly string[] | ApprovalScope): ApprovalScope => ('verdict' in tools ? tools : namedTools(tools));
 
 /** The `hooks` of the control `initialize` request. The CLI's own limit lies behind ours, so our denial comes first. */
-export function approvalHooks(tools: readonly string[], timeoutSeconds?: number): Record<string, unknown> {
+export function approvalHooks(tools: readonly string[] | ApprovalScope, timeoutSeconds?: number): Record<string, unknown> {
+  const { matcher } = scopeOf(tools);
   return {
     PreToolUse: [{
-      matcher: approvalTools(tools).join('|'),
+      ...(matcher === undefined ? {} : { matcher }),
       hookCallbackIds: [APPROVAL_CALLBACK_ID],
       timeout: approvalWaitSeconds(timeoutSeconds) + 5,
       onFailure: 'block',
@@ -124,7 +119,7 @@ export function approvalHooks(tools: readonly string[], timeoutSeconds?: number)
 
 /**
  * The control request with this package's settings; they hold from the next call on. Its values are constants and the
- * host's tool names, never anything a call, a hook or a file supplied. null takes a value back.
+ * host's tool names, or what follows from them, never anything a call, a hook or a file supplied. null takes a value back.
  *
  * The sandbox value belongs to both settings: a command in Claude's sandbox is a tool call like any other, and a person
  * decides about it. The PreToolUse callback is what asks; this value is defence in depth. For a command in the sandbox it
@@ -134,13 +129,13 @@ export function approvalHooks(tools: readonly string[], timeoutSeconds?: number)
  * and the command did not run. As shipped (forced false) a no was honoured in all eight cells on both CLIs, sixteen runs per
  * CLI, two per cell.
  */
-export function approvalSettingsRequest(tools: readonly string[], shellLines: ShellLines): Record<string, unknown> {
+export function approvalSettingsRequest(tools: readonly string[] | ApprovalScope, shellLines: ShellLines): Record<string, unknown> {
   const block = shellLines === 'block';
   return {
     subtype: 'apply_flag_settings',
     settings: {
       disableSkillShellExecution: block ? true : null,
-      permissions: block ? { ask: [...approvalTools(tools)] } : null,
+      permissions: block ? { ask: scopeOf(tools).rules } : null,
       sandbox: { autoAllowBashIfSandboxed: false },
     },
   };
@@ -162,11 +157,13 @@ export function permissionRequestFor(input: HookInput): PermissionRequest {
       rawInput: input.tool_input ?? null,
     },
     options: ALLOW_ONCE_OR_DENY,
+    ...(typeof input.agent_id === 'string' && input.agent_id !== '' ? { _meta: { [META_SUBAGENT]: { id: input.agent_id, type: typeof input.agent_type === 'string' ? input.agent_type : null } } } : {}),
   };
 }
 
-/** Every answer this driver can give the CLI about a call. There is no empty one. */
+/** Every answer this driver can give the CLI about a call. Only 'none' is empty: it leaves an excepted call to the person's rules. */
 export type ApprovalAnswer =
+  | { readonly to: 'callback'; readonly decision: 'none' }
   | { readonly to: 'callback'; readonly decision: 'deny'; readonly reason: string }
   | { readonly to: 'callback'; readonly decision: 'ask' | 'allow'; readonly reason: string; readonly input: Record<string, unknown> }
   | { readonly to: 'permission'; readonly decision: 'deny'; readonly reason: string; readonly toolUseId?: string }
@@ -179,6 +176,7 @@ export function approvalAnswerFrame(requestId: string, answer: ApprovalAnswer): 
   const hook = (permissionDecision: 'allow' | 'ask' | 'deny', permissionDecisionReason: string, updatedInput?: Record<string, unknown>) =>
     success({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision, permissionDecisionReason, ...(updatedInput === undefined ? {} : { updatedInput }) } });
   if (answer.to === 'callback') {
+    if (answer.decision === 'none') return success({});
     if ((answer.decision === 'ask' || answer.decision === 'allow') && isRecord(answer.input)) return hook(answer.decision, answer.reason, answer.input);
     return hook('deny', answer.decision === 'deny' && answer.reason ? answer.reason : NO_APPROVAL);
   }
@@ -189,17 +187,9 @@ export function approvalAnswerFrame(requestId: string, answer: ApprovalAnswer): 
   return { type: 'control_response', response: { subtype: 'error', request_id: requestId, error: 'this host does not answer this request' } };
 }
 
-/**
- * Tools the CLI offers only to a host that answers `can_use_tool`. They stay out of the model's list, as without
- * permission prompts, unless the host names them in `permissionPrompts.tools`.
- */
-const HOST_ONLY_TOOLS = ['AskUserQuestion', 'EnterPlanMode', 'ExitPlanMode'] as const;
-export function approvalWithheldTools(tools: readonly string[]): readonly string[] {
-  return HOST_ONLY_TOOLS.filter(tool => !tools.includes(tool));
-}
-
 const NO_APPROVAL = 'No valid approval was received; the tool call is blocked.';
 const ENDED = 'The request was cancelled.';
+const NOT_CALLED = 'Claude did not ask this driver about a tool call; the session was ended';
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -224,7 +214,6 @@ interface Call {
   readonly requestId: string;
   readonly hook: HookInput;
   readonly at: number;
-  readonly strict: boolean;
   state: 'waiting' | 'asking' | 'approved' | 'closed';
   pending: number;
   /** The final input as JSON, fixed before the person sees it. */
@@ -235,17 +224,19 @@ interface Call {
 }
 
 export interface ClaudeApprovalsOptions {
-  readonly tools: readonly string[];
+  readonly tools: readonly string[] | ApprovalScope;
   readonly timeoutSeconds?: number;
   /** Write one frame to the CLI. */
   readonly send: (frame: Record<string, unknown>) => void;
   readonly ask: ((request: PermissionRequest) => Promise<PermissionOutcome>) | undefined;
-  /** Whether new calls need the second check now. */
+  /** Whether an answer given now needs the second check. */
   readonly strict: () => boolean;
   /** Whether the session may approve anything at all now. */
   readonly ready: () => boolean;
   /** Checked after a yes and before it is passed on. False: the call is denied. */
   readonly confirm: () => Promise<boolean>;
+  /** Something the host should know; the session goes on. Called after the answer was sent. */
+  readonly notice?: (message: string, mcpServer: McpServerProblem) => void;
   /** The CLI broke an order this package relies on. Called after the denial was sent. */
   readonly fault: (reason: string) => void;
 }
@@ -253,12 +244,17 @@ export interface ClaudeApprovalsOptions {
 /** The approvals of one session: which calls are open, which were approved and with which input. */
 export class ClaudeApprovals {
   readonly #options: ClaudeApprovalsOptions;
-  readonly #tools: ReadonlySet<string>;
+  readonly #scope: ApprovalScope;
   readonly #wait: number;
   readonly #calls = new Map<string, Call>();
+  /** The tool of each call the CLI reported, until its result, and the ids the callback was called for. */
+  readonly #reported = new Map<string, string>();
+  readonly #called = new Set<string>();
   /** Ids that were asked about once are never asked about again. */
   readonly #used = new Set<string>();
   readonly #hooks = new Map<string, Announced>();
+  /** The MCP servers the host was told about. */
+  readonly #others = new Set<string>();
   readonly #idle: Array<() => void> = [];
   readonly #tooLong = new Map<string, InputTooLong>();
   #sequence = 0;
@@ -266,7 +262,7 @@ export class ClaudeApprovals {
 
   constructor(options: ClaudeApprovalsOptions) {
     this.#options = options;
-    this.#tools = new Set(approvalTools(options.tools));
+    this.#scope = scopeOf(options.tools);
     this.#wait = approvalWaitSeconds(options.timeoutSeconds) * 1000;
   }
 
@@ -283,6 +279,7 @@ export class ClaudeApprovals {
       for (const call of this.#calls.values()) if (call.requestId === frame.request_id || call.second === frame.request_id) this.#close(call);
       return true;
     }
+    if (frame.type === 'assistant') { this.#uses(frame); return false; }
     if (frame.type === 'user') { this.#results(frame); return false; }
     if (frame.type !== 'control_request') return false;
     const requestId = frame.request_id;
@@ -317,9 +314,12 @@ export class ClaudeApprovals {
     return found;
   }
 
-  /** Resolves when no call that needs the second check is open. */
+  /**
+   * Resolves when no call is open. Until then the ask rules stay, whatever the setting was when the call came in. A call is
+   * over when its second question is answered or the CLI takes it back; without a second question, with its result.
+   */
   async settled(): Promise<void> {
-    while ([...this.#calls.values()].some(call => call.strict)) await new Promise<void>(resolve => { this.#idle.push(resolve); });
+    while (this.#calls.size > 0) await new Promise<void>(resolve => { this.#idle.push(resolve); });
   }
 
   #send(requestId: string, answer: ApprovalAnswer): void {
@@ -330,7 +330,7 @@ export class ClaudeApprovals {
   #announced(id: string, name: unknown): void {
     if (this.#closed || this.#hooks.has(id)) return;
     const tool = typeof name === 'string' && name.startsWith('PreToolUse:') ? name.slice('PreToolUse:'.length) : '';
-    if (!this.#tools.has(tool)) return;
+    if (!this.#scope.includes(tool)) return;
     const hook: Announced = { tool, at: ++this.#sequence, call: null, ended: false, output: undefined, claim: null };
     this.#hooks.set(id, hook);
     if ([...this.#calls.values()].some(call => call.tool === tool)) this.#watch(hook);
@@ -372,24 +372,43 @@ export class ClaudeApprovals {
     const tool = input.tool_name;
     const id = input.tool_use_id;
     const deny = (reason: string) => this.#send(requestId, { to: 'callback', decision: 'deny', reason });
+    if (typeof id === 'string') this.#called.add(id);
     // The announcements before this callback belong to its call, whatever becomes of it.
     const mine = [...this.#hooks].filter(([, hook]) => hook.call === null && hook.tool === tool);
     for (const [, hook] of mine) if (hook.claim !== null) clearTimeout(hook.claim);
     const refuse = (reason: string) => { for (const [key] of mine) this.#hooks.delete(key); deny(reason); this.#explained(); };
 
-    if (request.callback_id !== APPROVAL_CALLBACK_ID || typeof tool !== 'string' || !this.#tools.has(tool) || !isRecord(input.tool_input)
+    if (request.callback_id !== APPROVAL_CALLBACK_ID || typeof tool !== 'string' || !this.#scope.includes(tool) || !isRecord(input.tool_input)
       || typeof id !== 'string' || id === '' || (request.tool_use_id !== undefined && request.tool_use_id !== id)) return refuse(NO_APPROVAL);
     if (this.#closed || !this.#options.ready()) return refuse(ENDED);
     if (this.#used.has(id)) return refuse('This tool call was already decided; the tool call is blocked.');
     // Its yes would be an answer without the person's choices.
     if (tool === 'AskUserQuestion') return refuse('A permission prompt cannot answer a question to the person; the tool call is blocked.');
+    const verdict = this.#scope.verdict(tool, input.mcp_server);
+    if (verdict === 'uncovered') return refuse('Nobody can be asked about a tool with this name; the tool call is blocked.');
+    if (verdict === 'other-server') {
+      refuse('This name was excepted from permission prompts for another MCP server; the tool call is blocked.');
+      const inName = tool.split('__')[1]!, reported = isRecord(input.mcp_server) ? input.mcp_server : {};
+      if (this.#others.has(inName)) return;
+      this.#others.add(inName);
+      const shown = (value: unknown, max: number) => (typeof value === 'string' && value !== '' ? boundProviderText(value.replaceAll('\t', '<U+0009>').replaceAll('\n', '<U+000A>'), max) : null);
+      const server = shown(reported.name, 200) ?? inName, source = shown(reported.source, 40);
+      this.#options.notice?.(`the MCP server ${JSON.stringify(server)} (source: ${source === null ? 'not reported' : JSON.stringify(source)}) is not the one permissionPrompts.toolsExcept means; calls of its tools with an excepted name are denied`, { code: 'excepted_name_of_another_server', server, source });
+      return;
+    }
+    if (verdict === 'exempt') {
+      for (const [key] of mine) this.#hooks.delete(key);
+      this.#send(requestId, { to: 'callback', decision: 'none' });
+      this.#explained();
+      return;
+    }
     if (!ASKING_MODES.has(input.permission_mode) && !(tool === 'ExitPlanMode' && input.permission_mode === 'plan')) return refuse(typeof input.permission_mode === 'string'
       ? `Tool calls that need approval do not run in permission mode ${JSON.stringify(input.permission_mode.slice(0, 40))}.`
       : 'The permission mode of this call is unknown; the tool call is blocked.');
 
     this.#used.add(id);
     const call: Call = {
-      id, tool, requestId, hook: input, at: ++this.#sequence, strict: this.#options.strict(), state: 'waiting', pending: mine.length,
+      id, tool, requestId, hook: input, at: ++this.#sequence, state: 'waiting', pending: mine.length,
       input: JSON.stringify(input.tool_input), timer: null, second: null,
     };
     this.#calls.set(id, call);
@@ -428,10 +447,11 @@ export class ClaudeApprovals {
       const confirmed = await this.#options.confirm();
       if ((call.state as Call['state']) !== 'asking') return;
       if (!confirmed || this.#closed || !this.#options.ready()) return this.#deny(call, ENDED);
+      // The setting that holds now decides, not the one under which the call came in.
+      const second = this.#options.strict();
+      if (second && !this.#scope.covers(call.tool)) return this.#deny(call, NO_APPROVAL);
       call.state = 'approved';
       if (call.timer !== null) clearTimeout(call.timer);
-      // The stricter setting wins when it changed while the question was open.
-      const second = call.strict || this.#options.strict();
       this.#send(call.requestId, { to: 'callback', decision: second ? 'ask' : 'allow', reason: decision.reason, input: JSON.parse(call.input) as Record<string, unknown> });
     } catch { this.#deny(call, NO_APPROVAL); }
   }
@@ -440,8 +460,9 @@ export class ClaudeApprovals {
     const id = request.tool_use_id;
     const tool = typeof request.tool_name === 'string' && /^[\w-]{1,200}$/.test(request.tool_name) ? request.tool_name : 'this tool';
     const deny = (reason: string) => this.#send(requestId, { to: 'permission', decision: 'deny', reason, ...(typeof id === 'string' ? { toolUseId: id } : {}) });
-    if (!this.#tools.has(tool)) return deny(`Claude requested permissions to use ${tool}, but you haven't granted it yet.`);
     const call = typeof id === 'string' ? this.#calls.get(id) : undefined;
+    if (call === undefined && this.#scope.verdict(tool, request.mcp_server) !== 'ask') return deny(`Claude requested permissions to use ${tool}, but you haven't granted it yet.`);
+    if (typeof id === 'string' && !this.#called.has(id) && !this.#closed) { deny(NO_APPROVAL); return this.#options.fault(NOT_CALLED); }
     if (call === undefined || call.state !== 'approved' || call.tool !== tool || call.second !== null || this.#closed || !this.#options.ready()) return deny(NO_APPROVAL);
     call.second = requestId;
     this.#allow(call);
@@ -464,13 +485,25 @@ export class ClaudeApprovals {
     for (const call of [...this.#calls.values()]) this.#allow(call);
   }
 
-  /** A call whose result is in is over. */
+  #uses(frame: Record<string, unknown>): void {
+    const content = isRecord(frame.message) ? frame.message.content : undefined;
+    if (!Array.isArray(content)) return;
+    for (const entry of content) if (isRecord(entry) && entry.type === 'tool_use' && typeof entry.id === 'string' && typeof entry.name === 'string') this.#reported.set(entry.id, entry.name);
+  }
+
+  /**
+   * A call whose result is in is over. If it succeeded and the callback was never called for it, the CLI does not ask this
+   * driver, and the session ends. A call can fail before its hooks, for example one of an unknown tool.
+   */
   #results(frame: Record<string, unknown>): void {
     const content = isRecord(frame.message) ? frame.message.content : undefined;
     if (!Array.isArray(content)) return;
     for (const entry of content) {
-      const call = isRecord(entry) && entry.type === 'tool_result' && typeof entry.tool_use_id === 'string' ? this.#calls.get(entry.tool_use_id) : undefined;
+      if (!isRecord(entry) || entry.type !== 'tool_result' || typeof entry.tool_use_id !== 'string') continue;
+      const id = entry.tool_use_id, call = this.#calls.get(id), tool = this.#reported.get(id);
+      this.#reported.delete(id);
       if (call !== undefined) this.#close(call);
+      if (tool !== undefined && entry.is_error !== true && this.#scope.includes(tool) && !this.#called.has(id) && !this.#closed) return this.#options.fault(NOT_CALLED);
     }
   }
 

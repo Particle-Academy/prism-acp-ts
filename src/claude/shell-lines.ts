@@ -9,7 +9,7 @@ const ANSWER_MS = TOTAL_MS - STEP_MS;
 export interface ShellLinesSwitchOptions {
   /** Send the approval settings for `to`. Resolves when the CLI confirmed it; a refusal is a ShellLinesError `shell_lines_refused`. */
   readonly send: (to: ShellLines, timeoutMs: number) => Promise<void>;
-  /** Resolves when no call that needs the second check is open. */
+  /** Resolves when no call is open that could still need its second check, and with it the ask rules. */
   readonly settled: () => Promise<void>;
   /** Prompts may go out: called whenever {@link ShellLinesSwitch.holding} may have become false. */
   readonly release: () => void;
@@ -26,7 +26,8 @@ interface Request { readonly to: ShellLines; readonly until: number; readonly ti
  * there, one settings request at a time, and a request for the other setting replaces those that still wait.
  *
  *  - Asked for 'block': prompts are held until the CLI has confirmed it. A refusal ends the session.
- *  - Asked for 'run': waits for open calls first. A refusal leaves 'block'.
+ *  - Asked for 'run': waits for every open call first, whatever the setting was when it came in, because its second check
+ *    needs the ask rules that 'run' takes back. A refusal leaves 'block'.
  *  - Launched with 'block': 'run' is rejected, because the launch policy holds the block and cannot be taken back.
  *  - Frozen, because the launch policy is not in force: every change is rejected and the launch setting stays.
  *  - No answer ends the session in both cases: a request without an answer could still take effect later.
@@ -36,6 +37,9 @@ export class ShellLinesSwitch {
   #wanted: ShellLines;
   /** What the CLI has confirmed. 'unknown': nothing yet, or a change is on its way. */
   #confirmed: ShellLines | 'unknown' = 'unknown';
+  /** What the last settings request asked for; a refused one does not count. The CLI follows its requests in order. */
+  #sent: ShellLines | null = null;
+  #steady: Array<() => void> = [];
   #requests: Request[] = [];
   #launched = false;
   /** The setting at the launch. */
@@ -67,13 +71,26 @@ export class ShellLinesSwitch {
     this.#frozen = true;
     this.#wanted = this.#atLaunch;
     this.#reject('shell_lines_unavailable', FROZEN);
+    this.#wake();
   }
+
+  /**
+   * Resolves when it is known what the CLI answers a question about its settings with: no change to 'run' is on its way, and
+   * a change to 'block' that was asked for has been sent.
+   */
+  async steady(): Promise<void> {
+    while (this.#ready && !this.#ended && ((this.#sent === 'run' && this.#confirmed === 'unknown') || (this.#wanted === 'block' && this.#sent !== 'block'))) {
+      await new Promise<void>(resolve => { this.#steady.push(resolve); });
+    }
+  }
+
+  #wake(): void { for (const resolve of this.#steady.splice(0)) resolve(); }
 
   /** The CLI has answered `initialize`: send the settings, in every case, then follow the requests. Rejects unconfirmed. */
   async start(): Promise<void> {
     const to = this.#wanted;
     await this.#options.send(to, TOTAL_MS);
-    this.#confirmed = to;
+    this.#confirmed = this.#sent = to;
     this.#ready = true;
     void this.#work();
   }
@@ -100,6 +117,7 @@ export class ShellLinesSwitch {
     this.#ended = true;
     this.#abandon?.();
     this.#reject('shell_lines_unavailable', 'the Claude session is not running');
+    this.#wake();
   }
 
   async #work(): Promise<void> {
@@ -118,7 +136,10 @@ export class ShellLinesSwitch {
   async #block(): Promise<void> {
     this.#confirmed = 'unknown';
     try {
-      await this.#options.send('block', this.#left(STEP_MS));
+      const answer = this.#options.send('block', this.#left(STEP_MS));
+      this.#sent = 'block';
+      this.#wake();
+      await answer;
       this.#confirmed = 'block';
     } catch (cause) { this.#fail(codeOf(cause)); }
   }
@@ -130,16 +151,18 @@ export class ShellLinesSwitch {
     ]), this.#left(STEP_MS));
     this.#abandon = null;
     if (this.#ended || this.#wanted !== 'run') return;
-    if (waited === undefined) return this.#stayBlocked('shell_lines_question_open', 'a tool call is not decided yet; shell lines stay blocked');
+    if (waited === undefined) return this.#stayBlocked('shell_lines_question_open', 'a tool call is still open, it waits for an answer or still runs; shell lines stay blocked');
 
     this.#confirmed = 'unknown';
+    this.#sent = 'run';
     let code: ShellLinesErrorCode | null = null;
     try { await this.#options.send('run', this.#left(ANSWER_MS)); } catch (cause) { code = codeOf(cause); }
     if (this.#ended) return;
-    if (code === null) { this.#confirmed = 'run'; return; }
+    if (code === null) { this.#confirmed = 'run'; return this.#wake(); }
     if (code !== 'shell_lines_refused') return this.#fail(code);
-    this.#confirmed = 'block';
+    this.#confirmed = this.#sent = 'block';
     this.#stayBlocked(code, 'Claude refused the change; shell lines stay blocked');
+    this.#wake();
   }
 
   /** At most `step`, and no longer than until the oldest open request is due. */
@@ -166,6 +189,7 @@ export class ShellLinesSwitch {
     const open = this.#requests.splice(0);
     this.#ended = true;
     this.#options.fail(reason);
+    this.#wake();
     for (const request of open) { clearTimeout(request.timer); request.reject(new ShellLinesError(code, reason)); }
   }
 

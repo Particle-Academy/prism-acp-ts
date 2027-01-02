@@ -1,6 +1,7 @@
 import type { ChildProcess } from 'node:child_process';
 import { NdjsonFramer } from '../ndjson.js';
 import { assertNoRemoteControlArgs, encodeCodexFrame } from '../remote-control.js';
+import { SPAWN_FAILED, neverStarted } from '../never-started.js';
 import { nothingStartedVerdict } from '../stop-verdict.js';
 import { launchProvider, type ProcessTree, type ProcessTreeOptions, type ProviderIo, type ProviderProcess, type StopOptions, type StopVerdict } from '../process-tree.js';
 
@@ -85,7 +86,11 @@ export class StdioCodexTransport implements CodexTransport {
     });
     io.stderr?.setEncoding('utf8');
     io.stderr?.on('data', (chunk: string) => this.#onStderr(chunk));
-    child.on('error', (cause: Error) => this.#handlers.onProblem(`failed to spawn Codex (${cause.name})`));
+    child.on('error', (cause: Error) => {
+      const problem = `failed to spawn Codex (${cause.name})`;
+      if (neverStarted(cause)) this.#handlers.onProblem(problem, { recoverable: false, startFailure: SPAWN_FAILED });
+      else this.#handlers.onProblem(problem);
+    });
     const onClose = (code: number | null, signal: NodeJS.Signals | null) => {
       this.#closed = true;
       for (const frame of this.#framer.end()) {
